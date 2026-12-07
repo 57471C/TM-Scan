@@ -22,16 +22,6 @@ async fn main() -> Result<()> {
 
     let cfg = config::Config::load()?;
 
-    // Ensure directories exist
-    for dir in [&cfg.intake, &cfg.review, &cfg.processed, &cfg.templates] {
-        tokio::fs::create_dir_all(dir).await.ok();
-    }
-
-    tracing::info!("Intake: {:?}", cfg.intake);
-    tracing::info!("Review: {:?}", cfg.review);
-    tracing::info!("Processed: {:?}", cfg.processed);
-    tracing::info!("Templates: {:?}", cfg.templates);
-
     // Process anything already sitting in intake at startup
     tracing::info!("Checking for existing PDFs in intake...");
     if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
@@ -46,10 +36,10 @@ async fn main() -> Result<()> {
     // Track files we've already seen so we only process new ones going forward
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    tracing::info!("Polling {:?} every 5s", cfg.intake);
+    tracing::info!("Polling {:?} every {}s", cfg.intake, cfg.poll_interval_secs);
 
     loop {
-        sleep(Duration::from_secs(5)).await;
+        sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
 
         let mut current = HashSet::new();
         if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
@@ -57,9 +47,7 @@ async fn main() -> Result<()> {
                 let path = entry.path();
                 current.insert(path.clone());
 
-                if path.extension().map(|e| e == "pdf").unwrap_or(false)
-                    && !seen.contains(&path)
-                {
+                if path.extension().map(|e| e == "pdf").unwrap_or(false) && !seen.contains(&path) {
                     process_pdf(&path, &cfg.review).await;
                 }
             }
