@@ -16,27 +16,26 @@ fn ocr_preview(text: &str) -> String {
 async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Template]) {
     tracing::info!("Processing PDF: {:?}", path);
 
-    let (preview, template_id) = match ocr::ocr_pdf(path).await {
+    let sidecar = match ocr::ocr_pdf(path).await {
         Ok(text) => {
             let preview = ocr_preview(&text);
             tracing::info!("OCR preview for {:?}: {}", path, preview);
-            let matched = template::find_match(templates, &text);
-            let template_id = match matched {
+            match template::find_match(templates, &text) {
                 Some(template) => {
-                    tracing::info!("Matched template {}", template.id);
-                    Some(template.id.clone())
+                    let sidecar = template::ReviewSidecar::from_template(template, &text, preview);
+                    tracing::info!("Matched template {} ({})", template.id, sidecar.status);
+                    sidecar
                 }
                 None => {
                     tracing::info!("no match");
-                    None
+                    template::ReviewSidecar::unmatched(preview)
                 }
-            };
-            (preview, template_id)
+            }
         }
         Err(e) => {
             tracing::error!("OCR failed for {:?}: {:#}", path, e);
             tracing::info!("no match");
-            (String::new(), None)
+            template::ReviewSidecar::unmatched(String::new())
         }
     };
 
@@ -49,8 +48,6 @@ async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Te
         return;
     }
     tracing::info!("Moved to review: {:?}", dest);
-
-    let sidecar = template::ReviewSidecar::new(template_id, preview);
     match template::write_review_sidecar(&dest, &sidecar).await {
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),

@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 // Deserialized with each template. Classification uses `id` and `classification`.
@@ -26,11 +27,12 @@ pub struct Classification {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub struct Field {
     pub name: String,
     pub anchor: String,
     pub extract: String,
+    /// Present on templates. Extraction follows `extract`, not direction.
+    #[allow(dead_code)]
     pub direction: String,
     pub required: bool,
 }
@@ -43,26 +45,178 @@ pub struct Output {
     pub path: String,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ExtractedField {
+    pub value: Option<String>,
+    pub confidence: f64,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
 pub struct ReviewSidecar {
     pub template_id: Option<String>,
     pub status: String,
     pub ocr_preview: String,
+    pub fields: BTreeMap<String, ExtractedField>,
 }
 
 impl ReviewSidecar {
-    pub fn new(template_id: Option<String>, ocr_preview: String) -> Self {
-        let status = if template_id.is_some() {
-            "matched"
-        } else {
-            "unmatched"
-        };
+    pub fn unmatched(ocr_preview: String) -> Self {
         Self {
-            template_id,
-            status: status.to_string(),
+            template_id: None,
+            status: "unmatched".to_string(),
             ocr_preview,
+            fields: BTreeMap::new(),
         }
     }
+
+    pub fn from_template(template: &Template, text: &str, ocr_preview: String) -> Self {
+        let fields = extract_fields(template, text);
+        let incomplete = template.fields.iter().any(|field| {
+            field.required
+                && fields
+                    .get(&field.name)
+                    .map(field_is_missing)
+                    .unwrap_or(true)
+        });
+        Self {
+            template_id: Some(template.id.clone()),
+            status: if incomplete {
+                "matched_incomplete"
+            } else {
+                "matched"
+            }
+            .to_string(),
+            ocr_preview,
+            fields,
+        }
+    }
+}
+
+pub fn extract_fields(template: &Template, text: &str) -> BTreeMap<String, ExtractedField> {
+    let mut fields = BTreeMap::new();
+    for field in &template.fields {
+        fields.insert(field.name.clone(), extract_field(field, text));
+    }
+    fields
+}
+
+fn extract_field(field: &Field, text: &str) -> ExtractedField {
+    let Some(after) = find_anchor_end(text, &field.anchor) else {
+        return ExtractedField {
+            value: None,
+            confidence: 0.0,
+        };
+    };
+    let value = match field.extract.as_str() {
+        "numerals" => extract_numerals(text, after),
+        "next_line" => extract_next_line(text, after),
+        _ => extract_rest_of_line(text, after),
+    };
+    ExtractedField {
+        value: Some(value),
+        confidence: 1.0,
+    }
+}
+
+fn field_is_missing(field: &ExtractedField) -> bool {
+    match &field.value {
+        None => true,
+        Some(value) => value.trim().is_empty(),
+    }
+}
+
+/// Byte index just after the first anchor match. The search ignores case,
+/// and whitespace inside the anchor matches any whitespace in the OCR text.
+fn find_anchor_end(text: &str, anchor: &str) -> Option<usize> {
+    let anchor = anchor_pattern(anchor);
+    if anchor.is_empty() {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    (0..chars.len()).find_map(|start| match_anchor_at(&chars, start, &anchor))
+}
+
+fn anchor_pattern(anchor: &str) -> Vec<char> {
+    let mut pattern = Vec::new();
+    for ch in anchor.trim().chars() {
+        if ch.is_whitespace() {
+            if pattern.last().copied() != Some(' ') {
+                pattern.push(' ');
+            }
+        } else {
+            pattern.push(ch);
+        }
+    }
+    pattern
+}
+
+fn match_anchor_at(text: &[(usize, char)], start: usize, anchor: &[char]) -> Option<usize> {
+    let mut text_index = start;
+    let mut anchor_index = 0;
+    while anchor_index < anchor.len() {
+        if anchor[anchor_index] == ' ' {
+            if text_index >= text.len() || !text[text_index].1.is_whitespace() {
+                return None;
+            }
+            while text_index < text.len() && text[text_index].1.is_whitespace() {
+                text_index += 1;
+            }
+            anchor_index += 1;
+            continue;
+        }
+        if text_index >= text.len()
+            || !chars_eq_ignore_case(text[text_index].1, anchor[anchor_index])
+        {
+            return None;
+        }
+        text_index += 1;
+        anchor_index += 1;
+    }
+    let (byte, ch) = text[text_index - 1];
+    Some(byte + ch.len_utf8())
+}
+
+fn chars_eq_ignore_case(left: char, right: char) -> bool {
+    if left == right || left.eq_ignore_ascii_case(&right) {
+        return true;
+    }
+    let left: String = left.to_lowercase().collect();
+    let right: String = right.to_lowercase().collect();
+    left == right
+}
+
+/// Skip spaces and punctuation after the anchor, then take the following digits.
+fn extract_numerals(text: &str, after: usize) -> String {
+    let mut chars = text[after..].chars().peekable();
+    while let Some(ch) = chars.peek().copied() {
+        if ch.is_whitespace() || ch.is_ascii_punctuation() {
+            chars.next();
+            continue;
+        }
+        break;
+    }
+    chars.take_while(|ch| ch.is_ascii_digit()).collect()
+}
+
+fn extract_next_line(text: &str, after: usize) -> String {
+    let mut lines = text[after..].lines();
+    let _rest_of_anchor_line = lines.next();
+    for line in lines {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_rest_of_line(text: &str, after: usize) -> String {
+    text[after..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 pub fn load_templates(dir: &Path) -> Result<Vec<Template>> {
@@ -259,18 +413,109 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_status_follows_template_id() {
-        let matched = ReviewSidecar::new(Some("staff-form".to_string()), "preview".to_string());
-        let json = serde_json::to_value(&matched).unwrap();
-        assert_eq!(json["template_id"], "staff-form");
-        assert_eq!(json["status"], "matched");
-        assert_eq!(json["ocr_preview"], "preview");
+    fn extracts_numerals_next_line_and_rest_of_line() {
+        let template: Template = serde_json::from_str(&example_json()).unwrap();
+        let text = "\
+staff   number: 0042
+Employee Details
+Department: Payroll
 
-        let unmatched = ReviewSidecar::new(None, String::new());
+Name
+
+  Ada Lovelace  ";
+        let sidecar = ReviewSidecar::from_template(&template, text, "preview".to_string());
+        assert_eq!(sidecar.status, "matched");
+        assert_eq!(
+            sidecar.fields["staff_number"],
+            ExtractedField {
+                value: Some("0042".to_string()),
+                confidence: 1.0,
+            }
+        );
+        assert_eq!(
+            sidecar.fields["full_name"],
+            ExtractedField {
+                value: Some("Ada Lovelace".to_string()),
+                confidence: 1.0,
+            }
+        );
+
+        let mut with_note = template;
+        with_note.fields.push(Field {
+            name: "department".to_string(),
+            anchor: "Department:".to_string(),
+            extract: "line".to_string(),
+            direction: "right".to_string(),
+            required: false,
+        });
+        let sidecar = ReviewSidecar::from_template(&with_note, text, "preview".to_string());
+        assert_eq!(
+            sidecar.fields["department"].value.as_deref(),
+            Some("Payroll")
+        );
+        assert_eq!(sidecar.fields["department"].confidence, 1.0);
+    }
+
+    #[test]
+    fn numerals_skip_punctuation_then_stop_at_the_first_gap() {
+        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
+        template.fields.truncate(1);
+        let sidecar =
+            ReviewSidecar::from_template(&template, "Staff Number ... 12 99", String::new());
+        assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("12"));
+        assert_eq!(sidecar.fields["staff_number"].confidence, 1.0);
+    }
+
+    #[test]
+    fn missing_anchor_has_zero_confidence_and_incomplete_status() {
+        let template: Template = serde_json::from_str(&example_json()).unwrap();
+        let text = "Staff Number\nEmployee Details\n";
+        let sidecar = ReviewSidecar::from_template(&template, text, "preview".to_string());
+        assert_eq!(sidecar.status, "matched_incomplete");
+        assert_eq!(sidecar.template_id.as_deref(), Some("staff-form"));
+        assert_eq!(
+            sidecar.fields["staff_number"],
+            ExtractedField {
+                value: Some(String::new()),
+                confidence: 1.0,
+            }
+        );
+        assert_eq!(
+            sidecar.fields["full_name"],
+            ExtractedField {
+                value: None,
+                confidence: 0.0,
+            }
+        );
+
+        let json = serde_json::to_value(&sidecar).unwrap();
+        assert!(json["fields"]["full_name"]["value"].is_null());
+        assert_eq!(json["fields"]["full_name"]["confidence"], 0.0);
+        assert_eq!(json["status"], "matched_incomplete");
+    }
+
+    #[test]
+    fn optional_missing_field_stays_matched() {
+        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
+        template.fields[1].required = false;
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            "Staff Number: 7\nEmployee Details\n",
+            String::new(),
+        );
+        assert_eq!(sidecar.status, "matched");
+        assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("7"));
+        assert_eq!(sidecar.fields["full_name"].confidence, 0.0);
+    }
+
+    #[test]
+    fn sidecar_status_follows_template_id() {
+        let unmatched = ReviewSidecar::unmatched(String::new());
         let json = serde_json::to_value(&unmatched).unwrap();
         assert!(json["template_id"].is_null());
         assert_eq!(json["status"], "unmatched");
         assert_eq!(json["ocr_preview"], "");
+        assert!(json["fields"].as_object().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -278,7 +523,7 @@ mod tests {
         let dir = scratch_dir();
         let pdf = dir.join("scan.pdf");
         fs::write(&pdf, b"pdf").unwrap();
-        let sidecar = ReviewSidecar::new(None, "first page".to_string());
+        let sidecar = ReviewSidecar::unmatched("first page".to_string());
         let written = write_review_sidecar(&pdf, &sidecar).await.unwrap();
         assert_eq!(written, dir.join("scan.json"));
         let body = fs::read_to_string(&written).unwrap();
@@ -286,6 +531,7 @@ mod tests {
         assert!(json["template_id"].is_null());
         assert_eq!(json["status"], "unmatched");
         assert_eq!(json["ocr_preview"], "first page");
+        assert!(json["fields"].as_object().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }
