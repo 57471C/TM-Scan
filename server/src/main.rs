@@ -1,29 +1,24 @@
+mod config;
+
 use anyhow::Result;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    // Base directory — defaults to the SMB mount used on the Mint box.
-    // Override with TM_SCAN_ROOT if needed.
-    let root = std::env::var("TM_SCAN_ROOT")
-        .unwrap_or_else(|_| "/mnt/k_drive/Temp/TM-Scan".to_string());
-    let root = PathBuf::from(root);
-
-    let intake = root.join("intake");
-    let review = root.join("review");
-    let processed = root.join("processed");
+    let cfg = config::Config::load()?;
 
     // Ensure directories exist
-    for dir in [&intake, &review, &processed] {
+    for dir in [&cfg.intake, &cfg.review, &cfg.processed, &cfg.templates] {
         tokio::fs::create_dir_all(dir).await.ok();
     }
 
-    tracing::info!("Root: {:?}", root);
-    tracing::info!("Watching {:?}", intake);
+    tracing::info!("Intake: {:?}", cfg.intake);
+    tracing::info!("Review: {:?}", cfg.review);
+    tracing::info!("Processed: {:?}", cfg.processed);
+    tracing::info!("Templates: {:?}", cfg.templates);
 
     let (tx, mut rx) = mpsc::channel(32);
 
@@ -36,7 +31,9 @@ async fn main() -> Result<()> {
         Config::default(),
     )?;
 
-    watcher.watch(&intake, RecursiveMode::NonRecursive)?;
+    watcher.watch(&cfg.intake, RecursiveMode::NonRecursive)?;
+
+    tracing::info!("Watching {:?}", cfg.intake);
 
     while let Some(event) = rx.recv().await {
         for path in event.paths {
@@ -45,7 +42,7 @@ async fn main() -> Result<()> {
                 // TODO: classify, extract, route
                 // For now just move to review as a placeholder
                 if let Some(name) = path.file_name() {
-                    let dest = review.join(name);
+                    let dest = cfg.review.join(name);
                     if let Err(e) = tokio::fs::rename(&path, &dest).await {
                         tracing::error!("Move failed: {}", e);
                     } else {

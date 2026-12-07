@@ -6,7 +6,9 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
 
 ## Layout
 
-On the Linux Mint box the working directories live on the SMB share:
+**Code** lives on the Linux Mint box (anywhere, e.g. `~/TM-Scan` or `/opt/tm-scan`).
+
+**Data folders** live on the SMB share and are configured in `server/config.json`:
 
 ```
 /mnt/k_drive/Temp/TM-Scan/
@@ -16,20 +18,18 @@ On the Linux Mint box the working directories live on the SMB share:
   templates/       ← JSON template definitions
 ```
 
-The server binary can live anywhere; it reads the root path from the `TM_SCAN_ROOT` environment variable (defaults to `/mnt/k_drive/Temp/TM-Scan`).
-
 ## Server (Linux Mint)
 
 ```bash
-cd server
+git clone https://github.com/57471C/TM-Scan.git
+cd TM-Scan/server
 cargo build --release
 
-# default path is already the SMB mount
+# edit config.json if the SMB path differs
 ./target/release/tm-scan
-
-# or override
-TM_SCAN_ROOT=/mnt/k_drive/Temp/TM-Scan ./target/release/tm-scan
 ```
+
+Override the config file location with `TM_SCAN_CONFIG` if needed.
 
 Templates are JSON files describing classification rules and field extractors (anchor text + extraction type such as "numerals").
 
