@@ -1,5 +1,6 @@
 mod config;
 mod ocr;
+mod template;
 
 use anyhow::Result;
 use std::collections::HashSet;
@@ -12,22 +13,47 @@ fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
 
-async fn process_pdf(path: &PathBuf, review: &PathBuf) {
+async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Template]) {
     tracing::info!("Processing PDF: {:?}", path);
 
-    match ocr::ocr_pdf(path).await {
+    let (preview, template_id) = match ocr::ocr_pdf(path).await {
         Ok(text) => {
-            tracing::info!("OCR preview for {:?}: {}", path, ocr_preview(&text));
+            let preview = ocr_preview(&text);
+            tracing::info!("OCR preview for {:?}: {}", path, preview);
+            let matched = template::find_match(templates, &text);
+            let template_id = match matched {
+                Some(template) => {
+                    tracing::info!("Matched template {}", template.id);
+                    Some(template.id.clone())
+                }
+                None => {
+                    tracing::info!("no match");
+                    None
+                }
+            };
+            (preview, template_id)
         }
-        Err(e) => tracing::error!("OCR failed for {:?}: {:#}", path, e),
-    }
+        Err(e) => {
+            tracing::error!("OCR failed for {:?}: {:#}", path, e);
+            tracing::info!("no match");
+            (String::new(), None)
+        }
+    };
 
-    if let Some(name) = path.file_name() {
-        let dest = review.join(name);
-        match tokio::fs::rename(path, &dest).await {
-            Ok(_) => tracing::info!("Moved to review: {:?}", dest),
-            Err(e) => tracing::error!("Move failed for {:?}: {}", path, e),
-        }
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let dest = review.join(name);
+    if let Err(e) = tokio::fs::rename(path, &dest).await {
+        tracing::error!("Move failed for {:?}: {}", path, e);
+        return;
+    }
+    tracing::info!("Moved to review: {:?}", dest);
+
+    let sidecar = template::ReviewSidecar::new(template_id, preview);
+    match template::write_review_sidecar(&dest, &sidecar).await {
+        Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
+        Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
     }
 }
 
@@ -36,6 +62,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let cfg = config::Config::load()?;
+    let templates = template::load_templates(&cfg.templates)?;
 
     // Process anything already sitting in intake at startup
     tracing::info!("Checking for existing PDFs in intake...");
@@ -43,7 +70,7 @@ async fn main() -> Result<()> {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if path.extension().map(|e| e == "pdf").unwrap_or(false) {
-                process_pdf(&path, &cfg.review).await;
+                process_pdf(&path, &cfg.review, &templates).await;
             }
         }
     }
@@ -63,7 +90,7 @@ async fn main() -> Result<()> {
                 current.insert(path.clone());
 
                 if path.extension().map(|e| e == "pdf").unwrap_or(false) && !seen.contains(&path) {
-                    process_pdf(&path, &cfg.review).await;
+                    process_pdf(&path, &cfg.review, &templates).await;
                 }
             }
         }
