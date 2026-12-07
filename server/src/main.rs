@@ -19,7 +19,7 @@ async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Te
     let sidecar = match ocr::ocr_pdf(path).await {
         Ok(text) => {
             let preview = ocr_preview(&text);
-            tracing::info!("OCR preview for {:?}: {}", path, preview);
+            tracing::info!("Text preview for {:?}: {}", path, preview);
             match template::find_match(templates, &text) {
                 Some(template) => {
                     let sidecar = template::ReviewSidecar::from_template(template, &text, preview);

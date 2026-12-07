@@ -1,7 +1,8 @@
-//! OCR the first page of a scanned PDF with the system `tesseract` CLI.
+//! Read the text of a PDF, preferring an embedded text layer.
 //!
-//! Tesseract reads images, not PDFs, so the page is rendered with `pdftoppm`
-//! (poppler-utils) and that image is passed to `tesseract`.
+//! `pdftotext` pulls the existing text. When that text is empty or shorter
+//! than [`MIN_TEXT_LAYER_CHARS`] non-whitespace characters, the first page is
+//! rendered with `pdftoppm` and read with the `tesseract` CLI.
 
 use anyhow::{bail, Context, Result};
 use std::io::ErrorKind;
@@ -11,26 +12,88 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RENDER_DPI: &str = "300";
+/// Whitespace does not count. `pdftotext -layout` pads short pages with spaces.
+const MIN_TEXT_LAYER_CHARS: usize = 50;
 
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub async fn ocr_pdf(path: &Path) -> Result<String> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || ocr_pdf_sync(&path))
+    tokio::task::spawn_blocking(move || extract_text(&path))
         .await
-        .context("OCR task panicked")?
+        .context("Text extraction task panicked")?
 }
 
-fn ocr_pdf_sync(path: &Path) -> Result<String> {
+fn extract_text(path: &Path) -> Result<String> {
+    ensure_pdf_file(path)?;
+    match text_layer(path) {
+        Ok(text) if text_layer_is_usable(&text) => {
+            tracing::info!("Extraction method for {:?}: text-layer", path);
+            Ok(text)
+        }
+        Ok(text) => {
+            tracing::info!(
+                "Text layer for {:?} has {} non-whitespace characters; falling back to ocr",
+                path,
+                meaningful_chars(&text)
+            );
+            ocr_and_log(path)
+        }
+        Err(err) => {
+            tracing::warn!(
+                "pdftotext failed for {:?}: {:#}; falling back to ocr",
+                path,
+                err
+            );
+            ocr_and_log(path)
+        }
+    }
+}
+
+fn ocr_and_log(path: &Path) -> Result<String> {
+    let text = ocr_first_page(path)?;
+    tracing::info!("Extraction method for {:?}: ocr", path);
+    Ok(text)
+}
+
+fn text_layer_is_usable(text: &str) -> bool {
+    meaningful_chars(text) >= MIN_TEXT_LAYER_CHARS
+}
+
+fn meaningful_chars(text: &str) -> usize {
+    text.chars().filter(|ch| !ch.is_whitespace()).count()
+}
+
+fn text_layer(path: &Path) -> Result<String> {
+    let output = Command::new("pdftotext")
+        .args(["-layout", "-enc", "UTF-8", "-eol", "unix", "-nopgbrk"])
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run pdftotext (install poppler-utils)")?;
+    if !output.status.success() {
+        bail!(
+            "pdftotext failed ({}): {}",
+            output.status,
+            command_output(&output)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn ensure_pdf_file(path: &Path) -> Result<()> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {}
+        Ok(meta) if meta.is_file() => Ok(()),
         Ok(_) => bail!("PDF path is not a file: {}", path.display()),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             bail!("PDF not found: {}", path.display());
         }
         Err(e) => bail!("Cannot read PDF {}: {}", path.display(), e),
     }
+}
 
+fn ocr_first_page(path: &Path) -> Result<String> {
     let work = temp_work_dir()?;
     let _cleanup = RemoveDir(work.clone());
     let image = render_first_page(path, &work)?;
@@ -169,6 +232,37 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn text_layer_shorter_than_50_characters_is_not_usable() {
+        assert!(!text_layer_is_usable(""));
+        assert!(!text_layer_is_usable(" \n\t"));
+        assert!(!text_layer_is_usable("INVOICE 48291"));
+        assert!(!text_layer_is_usable(&"a".repeat(49)));
+        assert!(text_layer_is_usable(&"a".repeat(50)));
+        assert!(text_layer_is_usable(&format!(
+            "{}{}",
+            " ".repeat(80),
+            "b".repeat(50)
+        )));
+    }
+
+    #[tokio::test]
+    async fn uses_text_layer_when_it_has_enough_characters() {
+        let dir = scratch_dir();
+        let pdf = dir.join("form.pdf");
+        write_form_pdf(&pdf);
+
+        let embedded = text_layer(&pdf).expect("pdftotext");
+        assert!(
+            text_layer_is_usable(&embedded),
+            "fixture text layer was too short: {embedded:?}"
+        );
+        let text = ocr_pdf(&pdf).await.expect("extract");
+        assert_eq!(text, embedded);
+        assert!(text.contains("ZXQ-TEXTLAYER-7741"), "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn ocr_reads_text_from_first_page_when_tesseract_is_installed() {
         if !tesseract_available() {
@@ -178,6 +272,11 @@ mod tests {
         let dir = scratch_dir();
         let pdf = dir.join("invoice.pdf");
         write_text_pdf(&pdf, "INVOICE 48291");
+        let embedded = text_layer(&pdf).expect("pdftotext");
+        assert!(
+            !text_layer_is_usable(&embedded),
+            "short fixture should fall back to ocr: {embedded:?}"
+        );
 
         let text = ocr_pdf(&pdf).await.expect("ocr");
         let upper = text.to_uppercase();
@@ -197,6 +296,26 @@ mod tests {
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
+    }
+
+    fn write_form_pdf(path: &Path) {
+        let script = "\
+/Courier findfont 12 scalefont setfont
+72 720 moveto (Staff Number: 0042) show
+72 700 moveto (Employee Details) show
+72 680 moveto (Name) show
+72 660 moveto (Ada Lovelace) show
+72 640 moveto (ZXQ-TEXTLAYER-7741 the embedded text layer is long enough to skip OCR.) show
+showpage";
+        let status = Command::new("gs")
+            .args(["-q", "-o"])
+            .arg(path)
+            .args(["-sDEVICE=pdfwrite", "-sPAPERSIZE=letter", "-c"])
+            .arg(script)
+            .stdin(Stdio::null())
+            .status()
+            .expect("ghostscript (gs) is required to build the text-layer fixture");
+        assert!(status.success(), "gs failed: {status}");
     }
 
     fn write_text_pdf(path: &Path, text: &str) {
