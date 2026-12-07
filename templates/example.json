@@ -1,0 +1,28 @@
+{
+  "id": "staff-form",
+  "name": "Staff Form Example",
+  "classification": {
+    "keywords": ["Staff Number", "Employee Details"]
+  },
+  "fields": [
+    {
+      "name": "staff_number",
+      "anchor": "Staff Number",
+      "extract": "numerals",
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "full_name",
+      "anchor": "Name",
+      "extract": "next_line",
+      "direction": "below",
+      "required": true
+    }
+  ],
+  "output": {
+    "type": "csv",
+    "path": "../processed/staff.csv"
+  },
+  "confidence_threshold": 0.8
+}
