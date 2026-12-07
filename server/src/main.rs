@@ -9,6 +9,19 @@ use tokio::time::{sleep, Duration};
 
 const OCR_PREVIEW_CHARS: usize = 500;
 
+/// Where a PDF goes after matching. A template match that is incomplete,
+/// below the confidence threshold, or whose CSV write failed stays in review.
+/// No template match goes to exceptions.
+fn output_place(template_matched: bool, accepted_for_processed: bool) -> &'static str {
+    if accepted_for_processed {
+        "processed"
+    } else if template_matched {
+        "review"
+    } else {
+        "exceptions"
+    }
+}
+
 fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
@@ -17,26 +30,44 @@ async fn process_pdf(
     path: &PathBuf,
     review: &PathBuf,
     processed: &PathBuf,
+    exceptions: &PathBuf,
     templates_dir: &PathBuf,
     templates: &[template::Template],
 ) {
     tracing::info!("Processing PDF: {:?}", path);
 
+    let source_file = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
     let (sidecar, matched) = match ocr::ocr_pdf(path).await {
-        Ok(text) => {
-            let preview = ocr_preview(&text);
+        Ok(extracted) => {
+            let preview = ocr_preview(&extracted.text);
             tracing::info!("Text preview for {:?}: {}", path, preview);
-            match template::find_match(templates, &text) {
+            match template::find_match(templates, &extracted.text) {
                 Some(template) => (
-                    template::ReviewSidecar::from_template(template, &text, preview),
+                    template::ReviewSidecar::from_template(
+                        template,
+                        &extracted.text,
+                        preview,
+                        &source_file,
+                        extracted.method,
+                    ),
                     Some(template),
                 ),
-                None => (template::ReviewSidecar::unmatched(preview), None),
+                None => (
+                    template::ReviewSidecar::unmatched(preview, &source_file, extracted.method),
+                    None,
+                ),
             }
         }
         Err(e) => {
             tracing::error!("OCR failed for {:?}: {:#}", path, e);
-            (template::ReviewSidecar::unmatched(String::new()), None)
+            (
+                template::ReviewSidecar::unmatched(String::new(), &source_file, ocr::METHOD_OCR),
+                None,
+            )
         }
     };
     tracing::info!(
@@ -49,12 +80,12 @@ async fn process_pdf(
     let Some(name) = path.file_name() else {
         return;
     };
-    let dest_dir = match matched {
+    let accepted_for_processed = match matched {
         Some(template) if template::routes_to_processed(template, &sidecar) => {
             match template::append_output_csv(template, templates_dir, &sidecar).await {
                 Ok(csv_path) => {
                     tracing::info!("Appended CSV row to {}", csv_path.display());
-                    processed
+                    true
                 }
                 Err(e) => {
                     tracing::error!(
@@ -62,7 +93,7 @@ async fn process_pdf(
                         path,
                         e
                     );
-                    review
+                    false
                 }
             }
         }
@@ -73,14 +104,15 @@ async fn process_pdf(
                 sidecar.overall_confidence,
                 template.confidence_threshold
             );
-            review
+            false
         }
-        _ => review,
+        _ => false,
     };
-    let place = if dest_dir == processed {
-        "processed"
-    } else {
-        "review"
+    let place = output_place(matched.is_some(), accepted_for_processed);
+    let dest_dir = match place {
+        "processed" => processed,
+        "exceptions" => exceptions,
+        _ => review,
     };
     let dest = dest_dir.join(name);
     if let Err(e) = tokio::fs::rename(path, &dest).await {
@@ -111,6 +143,7 @@ async fn main() -> Result<()> {
                     &path,
                     &cfg.review,
                     &cfg.processed,
+                    &cfg.exceptions,
                     &cfg.templates,
                     &templates,
                 )
@@ -122,7 +155,20 @@ async fn main() -> Result<()> {
     // Track files we've already seen so we only process new ones going forward
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    tracing::info!("Polling {:?} every {}s", cfg.intake, cfg.poll_interval_secs);
+    tracing::info!(
+        "Config paths: intake={} review={} processed={} exceptions={} templates={}",
+        cfg.intake.display(),
+        cfg.review.display(),
+        cfg.processed.display(),
+        cfg.exceptions.display(),
+        cfg.templates.display()
+    );
+    tracing::info!(
+        "{} templates loaded; poll interval {}s",
+        templates.len(),
+        cfg.poll_interval_secs
+    );
+    tracing::info!("Ready");
 
     loop {
         sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
@@ -138,6 +184,7 @@ async fn main() -> Result<()> {
                         &path,
                         &cfg.review,
                         &cfg.processed,
+                        &cfg.exceptions,
                         &cfg.templates,
                         &templates,
                     )
@@ -165,5 +212,12 @@ mod tests {
     #[test]
     fn preview_keeps_short_text() {
         assert_eq!(ocr_preview("invoice"), "invoice");
+    }
+
+    #[test]
+    fn unmatched_documents_go_to_exceptions() {
+        assert_eq!(super::output_place(false, false), "exceptions");
+        assert_eq!(super::output_place(true, false), "review");
+        assert_eq!(super::output_place(true, true), "processed");
     }
 }

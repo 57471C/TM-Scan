@@ -15,21 +15,34 @@ const RENDER_DPI: &str = "300";
 /// Whitespace does not count. `pdftotext -layout` pads short pages with spaces.
 const MIN_TEXT_LAYER_CHARS: usize = 50;
 
+pub const METHOD_TEXT_LAYER: &str = "text-layer";
+pub const METHOD_OCR: &str = "ocr";
+
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub async fn ocr_pdf(path: &Path) -> Result<String> {
+/// Text from a PDF and the method that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedText {
+    pub text: String,
+    pub method: &'static str,
+}
+
+pub async fn ocr_pdf(path: &Path) -> Result<ExtractedText> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || extract_text(&path))
         .await
         .context("Text extraction task panicked")?
 }
 
-fn extract_text(path: &Path) -> Result<String> {
+fn extract_text(path: &Path) -> Result<ExtractedText> {
     ensure_pdf_file(path)?;
     match text_layer(path) {
         Ok(text) if text_layer_is_usable(&text) => {
-            tracing::info!("Extraction method for {:?}: text-layer", path);
-            Ok(text)
+            tracing::info!("Extraction method for {:?}: {}", path, METHOD_TEXT_LAYER);
+            Ok(ExtractedText {
+                text,
+                method: METHOD_TEXT_LAYER,
+            })
         }
         Ok(text) => {
             tracing::info!(
@@ -50,10 +63,13 @@ fn extract_text(path: &Path) -> Result<String> {
     }
 }
 
-fn ocr_and_log(path: &Path) -> Result<String> {
+fn ocr_and_log(path: &Path) -> Result<ExtractedText> {
     let text = ocr_first_page(path)?;
-    tracing::info!("Extraction method for {:?}: ocr", path);
-    Ok(text)
+    tracing::info!("Extraction method for {:?}: {}", path, METHOD_OCR);
+    Ok(ExtractedText {
+        text,
+        method: METHOD_OCR,
+    })
 }
 
 fn text_layer_is_usable(text: &str) -> bool {
@@ -257,9 +273,14 @@ mod tests {
             text_layer_is_usable(&embedded),
             "fixture text layer was too short: {embedded:?}"
         );
-        let text = ocr_pdf(&pdf).await.expect("extract");
-        assert_eq!(text, embedded);
-        assert!(text.contains("ZXQ-TEXTLAYER-7741"), "{text:?}");
+        let extracted = ocr_pdf(&pdf).await.expect("extract");
+        assert_eq!(extracted.method, METHOD_TEXT_LAYER);
+        assert_eq!(extracted.text, embedded);
+        assert!(
+            extracted.text.contains("ZXQ-TEXTLAYER-7741"),
+            "{:?}",
+            extracted.text
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -278,11 +299,13 @@ mod tests {
             "short fixture should fall back to ocr: {embedded:?}"
         );
 
-        let text = ocr_pdf(&pdf).await.expect("ocr");
-        let upper = text.to_uppercase();
+        let extracted = ocr_pdf(&pdf).await.expect("ocr");
+        assert_eq!(extracted.method, METHOD_OCR);
+        let upper = extracted.text.to_uppercase();
         assert!(
             upper.contains("INVOICE") && upper.contains("48291"),
-            "unexpected OCR text: {text:?}"
+            "unexpected OCR text: {:?}",
+            extracted.text
         );
         let _ = fs::remove_dir_all(&dir);
     }

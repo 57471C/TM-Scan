@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // Deserialized with each template. Classification uses `id` and `classification`.
 #[derive(Debug, Deserialize)]
@@ -57,20 +58,35 @@ pub struct ReviewSidecar {
     pub ocr_preview: String,
     pub fields: BTreeMap<String, ExtractedField>,
     pub overall_confidence: f64,
+    /// Original PDF filename, not the directory it was found in.
+    pub source_file: String,
+    /// UTC time the sidecar was built, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    pub processed_at: String,
+    /// `text-layer` or `ocr`. A failed extraction is recorded as `ocr`.
+    pub extraction_method: String,
 }
 
 impl ReviewSidecar {
-    pub fn unmatched(ocr_preview: String) -> Self {
+    pub fn unmatched(ocr_preview: String, source_file: &str, extraction_method: &str) -> Self {
         Self {
             template_id: None,
             status: "unmatched".to_string(),
             ocr_preview,
             fields: BTreeMap::new(),
             overall_confidence: 0.0,
+            source_file: source_file.to_string(),
+            processed_at: processed_at_now(),
+            extraction_method: extraction_method.to_string(),
         }
     }
 
-    pub fn from_template(template: &Template, text: &str, ocr_preview: String) -> Self {
+    pub fn from_template(
+        template: &Template,
+        text: &str,
+        ocr_preview: String,
+        source_file: &str,
+        extraction_method: &str,
+    ) -> Self {
         let fields = extract_fields(template, text);
         let incomplete = template.fields.iter().any(|field| {
             field.required
@@ -91,8 +107,45 @@ impl ReviewSidecar {
             ocr_preview,
             fields,
             overall_confidence,
+            source_file: source_file.to_string(),
+            processed_at: processed_at_now(),
+            extraction_method: extraction_method.to_string(),
         }
     }
+}
+
+fn processed_at_now() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format_iso8601_utc(now.as_secs(), now.subsec_millis())
+}
+
+/// UTC timestamp with millisecond precision. `Z` is the ISO-8601 UTC designator.
+fn format_iso8601_utc(unix_secs: u64, millis: u32) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let tod = unix_secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
+    let second = tod % 60;
+    let millis = millis.min(999);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Howard Hinnant's `civil_from_days`. `days` counts from the Unix epoch.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    (year, month as u32, day as u32)
 }
 
 pub fn extract_fields(template: &Template, text: &str) -> BTreeMap<String, ExtractedField> {
@@ -142,6 +195,16 @@ pub async fn append_output_csv(
     templates_dir: &Path,
     sidecar: &ReviewSidecar,
 ) -> Result<PathBuf> {
+    // Callers route on this too. The check lives here so a partial match,
+    // or a match that only meets the threshold, cannot append a row.
+    if !routes_to_processed(template, sidecar) {
+        anyhow::bail!(
+            "template {} is not a full match above the confidence threshold (status {}, confidence {})",
+            template.id,
+            sidecar.status,
+            sidecar.overall_confidence
+        );
+    }
     if !template.output.output_type.eq_ignore_ascii_case("csv") {
         anyhow::bail!(
             "template {} output type {:?} is not csv",
@@ -555,7 +618,13 @@ Department: Payroll
 Name
 
   Ada Lovelace  ";
-        let sidecar = ReviewSidecar::from_template(&template, text, "preview".to_string());
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            text,
+            "preview".to_string(),
+            "form.pdf",
+            "text-layer",
+        );
         assert_eq!(sidecar.status, "matched");
         assert_eq!(sidecar.overall_confidence, 1.0);
         assert_eq!(
@@ -581,7 +650,13 @@ Name
             direction: "right".to_string(),
             required: false,
         });
-        let sidecar = ReviewSidecar::from_template(&with_note, text, "preview".to_string());
+        let sidecar = ReviewSidecar::from_template(
+            &with_note,
+            text,
+            "preview".to_string(),
+            "form.pdf",
+            "text-layer",
+        );
         assert_eq!(
             sidecar.fields["department"].value.as_deref(),
             Some("Payroll")
@@ -593,8 +668,13 @@ Name
     fn numerals_skip_punctuation_then_stop_at_the_first_gap() {
         let mut template: Template = serde_json::from_str(&example_json()).unwrap();
         template.fields.truncate(1);
-        let sidecar =
-            ReviewSidecar::from_template(&template, "Staff Number ... 12 99", String::new());
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            "Staff Number ... 12 99",
+            String::new(),
+            "form.pdf",
+            "text-layer",
+        );
         assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("12"));
         assert_eq!(sidecar.fields["staff_number"].confidence, 1.0);
     }
@@ -603,7 +683,13 @@ Name
     fn missing_anchor_has_zero_confidence_and_incomplete_status() {
         let template: Template = serde_json::from_str(&example_json()).unwrap();
         let text = "Staff Number\nEmployee Details\n";
-        let sidecar = ReviewSidecar::from_template(&template, text, "preview".to_string());
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            text,
+            "preview".to_string(),
+            "form.pdf",
+            "text-layer",
+        );
         assert_eq!(sidecar.status, "matched_incomplete");
         assert_eq!(sidecar.template_id.as_deref(), Some("staff-form"));
         assert_eq!(
@@ -637,6 +723,8 @@ Name
             &template,
             "Staff Number: 7\nEmployee Details\n",
             String::new(),
+            "form.pdf",
+            "ocr",
         );
         assert_eq!(sidecar.status, "matched");
         assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("7"));
@@ -646,13 +734,16 @@ Name
 
     #[test]
     fn sidecar_status_follows_template_id() {
-        let unmatched = ReviewSidecar::unmatched(String::new());
+        let unmatched = ReviewSidecar::unmatched(String::new(), "scan.pdf", "ocr");
         let json = serde_json::to_value(&unmatched).unwrap();
         assert!(json["template_id"].is_null());
         assert_eq!(json["status"], "unmatched");
         assert_eq!(json["ocr_preview"], "");
         assert!(json["fields"].as_object().unwrap().is_empty());
         assert_eq!(json["overall_confidence"], 0.0);
+        assert_eq!(json["source_file"], "scan.pdf");
+        assert_eq!(json["extraction_method"], "ocr");
+        assert!(is_iso8601_utc(json["processed_at"].as_str().unwrap()));
     }
 
     #[tokio::test]
@@ -660,7 +751,7 @@ Name
         let dir = scratch_dir();
         let pdf = dir.join("scan.pdf");
         fs::write(&pdf, b"pdf").unwrap();
-        let sidecar = ReviewSidecar::unmatched("first page".to_string());
+        let sidecar = ReviewSidecar::unmatched("first page".to_string(), "scan.pdf", "ocr");
         let written = write_review_sidecar(&pdf, &sidecar).await.unwrap();
         assert_eq!(written, dir.join("scan.json"));
         let body = fs::read_to_string(&written).unwrap();
@@ -670,6 +761,9 @@ Name
         assert_eq!(json["ocr_preview"], "first page");
         assert!(json["fields"].as_object().unwrap().is_empty());
         assert_eq!(json["overall_confidence"], 0.0);
+        assert_eq!(json["source_file"], "scan.pdf");
+        assert_eq!(json["extraction_method"], "ocr");
+        assert!(is_iso8601_utc(json["processed_at"].as_str().unwrap()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -678,6 +772,8 @@ Name
             template,
             "Staff Number: 0042\nEmployee Details\nName\nAda Lovelace\n",
             String::new(),
+            "form.pdf",
+            "text-layer",
         )
     }
 
@@ -697,13 +793,15 @@ Name
             &at_threshold,
             "Staff Number\nEmployee Details\n",
             String::new(),
+            "form.pdf",
+            "text-layer",
         );
         assert_eq!(incomplete.status, "matched_incomplete");
         at_threshold.confidence_threshold = -1.0;
         assert!(!routes_to_processed(&at_threshold, &incomplete));
         assert!(!routes_to_processed(
             &at_threshold,
-            &ReviewSidecar::unmatched(String::new())
+            &ReviewSidecar::unmatched(String::new(), "form.pdf", "ocr")
         ));
     }
 
@@ -737,6 +835,96 @@ Name
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("not csv"), "{err:#}");
+
+        fs::write(&csv_path, b"").unwrap();
+        template.output.output_type = "csv".to_string();
+        append_output_csv(&template, &templates_dir, &sidecar)
+            .await
+            .unwrap();
+        let rewritten = fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(
+            rewritten,
+            "staff_number,full_name\n0042,\"Ada, \"\"Lovelace\"\"\"\n"
+        );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn csv_cell_escapes_commas_quotes_and_newlines() {
+        assert_eq!(csv_cell("plain"), "plain");
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_cell("line\nbreak\r"), "\"line\nbreak\r\"");
+    }
+
+    #[tokio::test]
+    async fn csv_append_refuses_incomplete_and_threshold_matches() {
+        let root = scratch_dir();
+        let templates_dir = root.join("templates");
+        fs::create_dir(&templates_dir).unwrap();
+        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
+        template.output.path = "../processed/staff.csv".to_string();
+        let csv_path = root.join("processed").join("staff.csv");
+
+        let mut at_threshold = matched_sidecar(&template);
+        at_threshold.overall_confidence = template.confidence_threshold;
+        let err = append_output_csv(&template, &templates_dir, &at_threshold)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("confidence threshold"),
+            "{err:#}"
+        );
+        assert!(!csv_path.exists());
+
+        let incomplete = ReviewSidecar::from_template(
+            &template,
+            "Staff Number\nEmployee Details\n",
+            String::new(),
+            "form.pdf",
+            "text-layer",
+        );
+        assert_eq!(incomplete.status, "matched_incomplete");
+        let err = append_output_csv(&template, &templates_dir, &incomplete)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("confidence threshold"),
+            "{err:#}"
+        );
+        assert!(!csv_path.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn iso8601_utc_matches_known_unix_times() {
+        assert_eq!(format_iso8601_utc(0, 0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_iso8601_utc(1_700_000_000, 42),
+            "2023-11-14T22:13:20.042Z"
+        );
+        assert!(is_iso8601_utc(&processed_at_now()));
+    }
+
+    fn is_iso8601_utc(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.len() != 24 {
+            return false;
+        }
+        let digit = |index: usize| bytes[index].is_ascii_digit();
+        bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes[10] == b'T'
+            && bytes[13] == b':'
+            && bytes[16] == b':'
+            && bytes[19] == b'.'
+            && bytes[23] == b'Z'
+            && (0..4).all(digit)
+            && (5..7).all(digit)
+            && (8..10).all(digit)
+            && (11..13).all(digit)
+            && (14..16).all(digit)
+            && (17..19).all(digit)
+            && (20..23).all(digit)
     }
 }

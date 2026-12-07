@@ -13,6 +13,9 @@ pub struct Config {
     pub review: PathBuf,
     pub processed: PathBuf,
     pub templates: PathBuf,
+    /// Unmatched PDFs land here. Omitted or empty means `<intake parent>/exceptions`.
+    #[serde(default)]
+    pub exceptions: PathBuf,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
 }
@@ -24,8 +27,9 @@ impl Config {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config from {}", path))?;
 
-        let cfg: Config =
+        let mut cfg: Config =
             serde_json::from_str(&text).with_context(|| format!("Failed to parse {}", path))?;
+        cfg.apply_defaults();
 
         tracing::info!("Loaded config from {}:\n{:#?}", path, cfg);
 
@@ -35,16 +39,32 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Fill paths that the JSON left out. An empty `exceptions` value uses the
+    /// same parent directory as intake, so the default stays on that share.
+    fn apply_defaults(&mut self) {
+        if self.exceptions.as_os_str().is_empty() {
+            self.exceptions = default_exceptions_dir(&self.intake);
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         for (name, path) in [
             ("intake", &self.intake),
             ("review", &self.review),
             ("processed", &self.processed),
+            ("exceptions", &self.exceptions),
             ("templates", &self.templates),
         ] {
             ensure_dir_writable(name, path)?;
         }
         Ok(())
+    }
+}
+
+fn default_exceptions_dir(intake: &Path) -> PathBuf {
+    match intake.parent() {
+        Some(parent) => parent.join("exceptions"),
+        None => PathBuf::from("exceptions"),
     }
 }
 
@@ -148,6 +168,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.poll_interval_secs, 12);
+    }
+
+    #[test]
+    fn exceptions_defaults_to_the_intake_share() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{
+                "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+                "review": "/mnt/k_drive/Temp/TM-Scan/review",
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+                "templates": "/mnt/k_drive/Temp/TM-Scan/templates"
+            }"#,
+        )
+        .unwrap();
+        assert!(cfg.exceptions.as_os_str().is_empty());
+        cfg.apply_defaults();
+        assert_eq!(
+            cfg.exceptions,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/exceptions")
+        );
+    }
+
+    #[test]
+    fn exceptions_keeps_an_explicit_path() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{
+                "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+                "review": "/mnt/k_drive/Temp/TM-Scan/review",
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+                "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
+                "exceptions": "/custom/exceptions"
+            }"#,
+        )
+        .unwrap();
+        cfg.apply_defaults();
+        assert_eq!(cfg.exceptions, PathBuf::from("/custom/exceptions"));
     }
 
     #[test]

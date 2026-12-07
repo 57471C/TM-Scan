@@ -2,6 +2,7 @@
   "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
   "review": "/mnt/k_drive/Temp/TM-Scan/review",
   "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+  "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
   "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
   "poll_interval_secs": 30
 }
