@@ -6,7 +6,11 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
 
 ## Layout
 
-**Code** lives on the Linux Mint box (anywhere, e.g. `~/TM-Scan` or `/opt/tm-scan`).
+**Code** lives on the Linux Mint box at:
+
+```
+/home/terry/TM-Scan/
+```
 
 **Data folders** live on the SMB share and are configured in `server/config.json`:
 
@@ -21,8 +25,7 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
 ## Server (Linux Mint)
 
 ```bash
-git clone https://github.com/57471C/TM-Scan.git
-cd TM-Scan/server
+cd /home/terry/TM-Scan/server
 cargo build --release
 
 # edit config.json if the SMB path differs
