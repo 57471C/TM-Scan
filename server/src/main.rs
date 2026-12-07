@@ -1,12 +1,27 @@
 mod config;
+mod ocr;
 
 use anyhow::Result;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::time::{sleep, Duration};
 
+const OCR_PREVIEW_CHARS: usize = 500;
+
+fn ocr_preview(text: &str) -> String {
+    text.chars().take(OCR_PREVIEW_CHARS).collect()
+}
+
 async fn process_pdf(path: &PathBuf, review: &PathBuf) {
     tracing::info!("Processing PDF: {:?}", path);
+
+    match ocr::ocr_pdf(path).await {
+        Ok(text) => {
+            tracing::info!("OCR preview for {:?}: {}", path, ocr_preview(&text));
+        }
+        Err(e) => tracing::error!("OCR failed for {:?}: {:#}", path, e),
+    }
+
     if let Some(name) = path.file_name() {
         let dest = review.join(name);
         match tokio::fs::rename(path, &dest).await {
@@ -54,5 +69,23 @@ async fn main() -> Result<()> {
         }
 
         seen = current;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ocr_preview;
+
+    #[test]
+    fn preview_keeps_the_first_500_characters() {
+        let text: String = "á".repeat(600);
+        let preview = ocr_preview(&text);
+        assert_eq!(preview.chars().count(), 500);
+        assert!(text.starts_with(&preview));
+    }
+
+    #[test]
+    fn preview_keeps_short_text() {
+        assert_eq!(ocr_preview("invoice"), "invoice");
     }
 }
