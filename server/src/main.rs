@@ -13,21 +13,30 @@ fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
 
-async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Template]) {
+async fn process_pdf(
+    path: &PathBuf,
+    review: &PathBuf,
+    processed: &PathBuf,
+    templates_dir: &PathBuf,
+    templates: &[template::Template],
+) {
     tracing::info!("Processing PDF: {:?}", path);
 
-    let sidecar = match ocr::ocr_pdf(path).await {
+    let (sidecar, matched) = match ocr::ocr_pdf(path).await {
         Ok(text) => {
             let preview = ocr_preview(&text);
             tracing::info!("Text preview for {:?}: {}", path, preview);
             match template::find_match(templates, &text) {
-                Some(template) => template::ReviewSidecar::from_template(template, &text, preview),
-                None => template::ReviewSidecar::unmatched(preview),
+                Some(template) => (
+                    template::ReviewSidecar::from_template(template, &text, preview),
+                    Some(template),
+                ),
+                None => (template::ReviewSidecar::unmatched(preview), None),
             }
         }
         Err(e) => {
             tracing::error!("OCR failed for {:?}: {:#}", path, e);
-            template::ReviewSidecar::unmatched(String::new())
+            (template::ReviewSidecar::unmatched(String::new()), None)
         }
     };
     tracing::info!(
@@ -40,12 +49,45 @@ async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Te
     let Some(name) = path.file_name() else {
         return;
     };
-    let dest = review.join(name);
+    let dest_dir = match matched {
+        Some(template) if template::routes_to_processed(template, &sidecar) => {
+            match template::append_output_csv(template, templates_dir, &sidecar).await {
+                Ok(csv_path) => {
+                    tracing::info!("Appended CSV row to {}", csv_path.display());
+                    processed
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "CSV append failed for {:?}: {:#}; sending to review",
+                        path,
+                        e
+                    );
+                    review
+                }
+            }
+        }
+        Some(template) if sidecar.status == "matched" => {
+            tracing::info!(
+                "template={} confidence={} is not above threshold {}; sending to review",
+                template.id,
+                sidecar.overall_confidence,
+                template.confidence_threshold
+            );
+            review
+        }
+        _ => review,
+    };
+    let place = if dest_dir == processed {
+        "processed"
+    } else {
+        "review"
+    };
+    let dest = dest_dir.join(name);
     if let Err(e) = tokio::fs::rename(path, &dest).await {
         tracing::error!("Move failed for {:?}: {}", path, e);
         return;
     }
-    tracing::info!("Moved to review: {:?}", dest);
+    tracing::info!("Moved to {}: {:?}", place, dest);
     match template::write_review_sidecar(&dest, &sidecar).await {
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
@@ -65,7 +107,14 @@ async fn main() -> Result<()> {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if path.extension().map(|e| e == "pdf").unwrap_or(false) {
-                process_pdf(&path, &cfg.review, &templates).await;
+                process_pdf(
+                    &path,
+                    &cfg.review,
+                    &cfg.processed,
+                    &cfg.templates,
+                    &templates,
+                )
+                .await;
             }
         }
     }
@@ -85,7 +134,14 @@ async fn main() -> Result<()> {
                 current.insert(path.clone());
 
                 if path.extension().map(|e| e == "pdf").unwrap_or(false) && !seen.contains(&path) {
-                    process_pdf(&path, &cfg.review, &templates).await;
+                    process_pdf(
+                        &path,
+                        &cfg.review,
+                        &cfg.processed,
+                        &cfg.templates,
+                        &templates,
+                    )
+                    .await;
                 }
             }
         }

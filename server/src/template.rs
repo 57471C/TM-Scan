@@ -38,7 +38,6 @@ pub struct Field {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 pub struct Output {
     #[serde(rename = "type")]
     pub output_type: String,
@@ -126,6 +125,120 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
     ExtractedField {
         value: Some(value),
         confidence,
+    }
+}
+
+/// Fully matched, and the average field confidence is strictly above the
+/// template threshold. Equal to the threshold stays in review.
+pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool {
+    sidecar.status == "matched" && sidecar.overall_confidence > template.confidence_threshold
+}
+
+/// Append one CSV row for this document. Relative output paths are resolved
+/// from the templates directory. The header is written only when the file is
+/// created or empty.
+pub async fn append_output_csv(
+    template: &Template,
+    templates_dir: &Path,
+    sidecar: &ReviewSidecar,
+) -> Result<PathBuf> {
+    if !template.output.output_type.eq_ignore_ascii_case("csv") {
+        anyhow::bail!(
+            "template {} output type {:?} is not csv",
+            template.id,
+            template.output.output_type
+        );
+    }
+    if template.output.path.trim().is_empty() {
+        anyhow::bail!("template {} has an empty CSV path", template.id);
+    }
+
+    let path = resolve_output_path(Path::new(&template.output.path), templates_dir);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("Failed to create CSV directory {}", parent.display()))?;
+        }
+    }
+
+    let write_header = match tokio::fs::metadata(&path).await {
+        Ok(meta) => meta.len() == 0,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to stat CSV {}", path.display()));
+        }
+    };
+
+    let mut body = String::new();
+    if write_header {
+        let header = template
+            .fields
+            .iter()
+            .map(|field| csv_cell(&field.name))
+            .collect::<Vec<_>>()
+            .join(",");
+        body.push_str(&header);
+        body.push('\n');
+    }
+    let row = template
+        .fields
+        .iter()
+        .map(|field| {
+            let value = sidecar
+                .fields
+                .get(&field.name)
+                .and_then(|extracted| extracted.value.as_deref())
+                .unwrap_or("");
+            csv_cell(value)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    body.push_str(&row);
+    body.push('\n');
+
+    // std::fs completes the write before returning. tokio::fs::File can drop
+    // the handle before the bytes are visible to the next append.
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .with_context(|| format!("Failed to open CSV {}", path.display()))?;
+    use std::io::Write;
+    file.write_all(body.as_bytes())
+        .with_context(|| format!("Failed to append CSV row to {}", path.display()))?;
+    Ok(path)
+}
+
+fn resolve_output_path(path: &Path, templates_dir: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        templates_dir.join(path)
+    };
+    normalize_path(&joined)
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn csv_cell(value: &str) -> String {
+    if value.contains(['"', ',', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
     }
 }
 
@@ -315,11 +428,11 @@ fn normalize(text: &str) -> String {
 
 pub async fn write_review_sidecar(pdf_path: &Path, sidecar: &ReviewSidecar) -> Result<PathBuf> {
     let path = pdf_path.with_extension("json");
-    let mut body = serde_json::to_vec_pretty(sidecar).context("Failed to encode review sidecar")?;
+    let mut body = serde_json::to_vec_pretty(sidecar).context("Failed to encode sidecar")?;
     body.push(b'\n');
     tokio::fs::write(&path, &body)
         .await
-        .with_context(|| format!("Failed to write review sidecar {}", path.display()))?;
+        .with_context(|| format!("Failed to write sidecar {}", path.display()))?;
     Ok(path)
 }
 
@@ -558,5 +671,72 @@ Name
         assert!(json["fields"].as_object().unwrap().is_empty());
         assert_eq!(json["overall_confidence"], 0.0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn matched_sidecar(template: &Template) -> ReviewSidecar {
+        ReviewSidecar::from_template(
+            template,
+            "Staff Number: 0042\nEmployee Details\nName\nAda Lovelace\n",
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn routes_to_processed_only_when_complete_and_above_threshold() {
+        let template: Template = serde_json::from_str(&example_json()).unwrap();
+        let sidecar = matched_sidecar(&template);
+        assert_eq!(sidecar.status, "matched");
+        assert!(sidecar.overall_confidence > template.confidence_threshold);
+        assert!(routes_to_processed(&template, &sidecar));
+
+        let mut at_threshold = template;
+        at_threshold.confidence_threshold = sidecar.overall_confidence;
+        assert!(!routes_to_processed(&at_threshold, &sidecar));
+
+        let incomplete = ReviewSidecar::from_template(
+            &at_threshold,
+            "Staff Number\nEmployee Details\n",
+            String::new(),
+        );
+        assert_eq!(incomplete.status, "matched_incomplete");
+        at_threshold.confidence_threshold = -1.0;
+        assert!(!routes_to_processed(&at_threshold, &incomplete));
+        assert!(!routes_to_processed(
+            &at_threshold,
+            &ReviewSidecar::unmatched(String::new())
+        ));
+    }
+
+    #[tokio::test]
+    async fn appends_csv_rows_under_the_templates_directory() {
+        let root = scratch_dir();
+        let templates_dir = root.join("templates");
+        fs::create_dir(&templates_dir).unwrap();
+        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
+        template.output.path = "../processed/staff.csv".to_string();
+
+        let mut sidecar = matched_sidecar(&template);
+        sidecar.fields.get_mut("full_name").unwrap().value = Some("Ada, \"Lovelace\"".to_string());
+
+        let csv_path = append_output_csv(&template, &templates_dir, &sidecar)
+            .await
+            .unwrap();
+        assert_eq!(csv_path, root.join("processed").join("staff.csv"));
+        append_output_csv(&template, &templates_dir, &sidecar)
+            .await
+            .unwrap();
+
+        let body = fs::read_to_string(&csv_path).unwrap();
+        assert_eq!(
+            body,
+            "staff_number,full_name\n0042,\"Ada, \"\"Lovelace\"\"\"\n0042,\"Ada, \"\"Lovelace\"\"\"\n"
+        );
+
+        template.output.output_type = "mssql".to_string();
+        let err = append_output_csv(&template, &templates_dir, &sidecar)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not csv"), "{err:#}");
+        let _ = fs::remove_dir_all(&root);
     }
 }
