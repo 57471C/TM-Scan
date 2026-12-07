@@ -6,21 +6,29 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
 
 ## Layout
 
+On the Linux Mint box the working directories live on the SMB share:
+
 ```
-intake/          ← drop scanned PDFs here (watched)
-review/          ← low-confidence items land here
-processed/       ← successfully handled documents
-templates/       ← JSON template definitions
-server/          ← Linux Rust processing service
+/mnt/k_drive/Temp/TM-Scan/
+  intake/          ← drop scanned PDFs here (watched)
+  review/          ← low-confidence items land here
+  processed/       ← successfully handled documents
+  templates/       ← JSON template definitions
 ```
+
+The server binary can live anywhere; it reads the root path from the `TM_SCAN_ROOT` environment variable (defaults to `/mnt/k_drive/Temp/TM-Scan`).
 
 ## Server (Linux Mint)
 
 ```bash
 cd server
 cargo build --release
-# configure paths, then run
+
+# default path is already the SMB mount
 ./target/release/tm-scan
+
+# or override
+TM_SCAN_ROOT=/mnt/k_drive/Temp/TM-Scan ./target/release/tm-scan
 ```
 
 Templates are JSON files describing classification rules and field extractors (anchor text + extraction type such as "numerals").
