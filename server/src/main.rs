@@ -21,23 +21,21 @@ async fn process_pdf(path: &PathBuf, review: &PathBuf, templates: &[template::Te
             let preview = ocr_preview(&text);
             tracing::info!("Text preview for {:?}: {}", path, preview);
             match template::find_match(templates, &text) {
-                Some(template) => {
-                    let sidecar = template::ReviewSidecar::from_template(template, &text, preview);
-                    tracing::info!("Matched template {} ({})", template.id, sidecar.status);
-                    sidecar
-                }
-                None => {
-                    tracing::info!("no match");
-                    template::ReviewSidecar::unmatched(preview)
-                }
+                Some(template) => template::ReviewSidecar::from_template(template, &text, preview),
+                None => template::ReviewSidecar::unmatched(preview),
             }
         }
         Err(e) => {
             tracing::error!("OCR failed for {:?}: {:#}", path, e);
-            tracing::info!("no match");
             template::ReviewSidecar::unmatched(String::new())
         }
     };
+    tracing::info!(
+        "template={} status={} fields={}",
+        sidecar.template_id.as_deref().unwrap_or("none"),
+        sidecar.status,
+        sidecar.fields.len()
+    );
 
     let Some(name) = path.file_name() else {
         return;

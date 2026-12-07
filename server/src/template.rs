@@ -57,6 +57,7 @@ pub struct ReviewSidecar {
     pub status: String,
     pub ocr_preview: String,
     pub fields: BTreeMap<String, ExtractedField>,
+    pub overall_confidence: f64,
 }
 
 impl ReviewSidecar {
@@ -66,6 +67,7 @@ impl ReviewSidecar {
             status: "unmatched".to_string(),
             ocr_preview,
             fields: BTreeMap::new(),
+            overall_confidence: 0.0,
         }
     }
 
@@ -78,6 +80,7 @@ impl ReviewSidecar {
                     .map(field_is_missing)
                     .unwrap_or(true)
         });
+        let overall_confidence = average_confidence(&fields);
         Self {
             template_id: Some(template.id.clone()),
             status: if incomplete {
@@ -88,6 +91,7 @@ impl ReviewSidecar {
             .to_string(),
             ocr_preview,
             fields,
+            overall_confidence,
         }
     }
 }
@@ -112,10 +116,25 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
     };
+    // A required field with nothing after the anchor is missing, same as a
+    // missing anchor: confidence 0.0 and the document is incomplete.
+    let confidence = if field.required && value.trim().is_empty() {
+        0.0
+    } else {
+        1.0
+    };
     ExtractedField {
         value: Some(value),
-        confidence: 1.0,
+        confidence,
     }
+}
+
+fn average_confidence(fields: &BTreeMap<String, ExtractedField>) -> f64 {
+    if fields.is_empty() {
+        return 0.0;
+    }
+    let total: f64 = fields.values().map(|field| field.confidence).sum();
+    total / fields.len() as f64
 }
 
 fn field_is_missing(field: &ExtractedField) -> bool {
@@ -425,6 +444,7 @@ Name
   Ada Lovelace  ";
         let sidecar = ReviewSidecar::from_template(&template, text, "preview".to_string());
         assert_eq!(sidecar.status, "matched");
+        assert_eq!(sidecar.overall_confidence, 1.0);
         assert_eq!(
             sidecar.fields["staff_number"],
             ExtractedField {
@@ -477,7 +497,7 @@ Name
             sidecar.fields["staff_number"],
             ExtractedField {
                 value: Some(String::new()),
-                confidence: 1.0,
+                confidence: 0.0,
             }
         );
         assert_eq!(
@@ -491,7 +511,9 @@ Name
         let json = serde_json::to_value(&sidecar).unwrap();
         assert!(json["fields"]["full_name"]["value"].is_null());
         assert_eq!(json["fields"]["full_name"]["confidence"], 0.0);
+        assert_eq!(json["fields"]["staff_number"]["confidence"], 0.0);
         assert_eq!(json["status"], "matched_incomplete");
+        assert_eq!(json["overall_confidence"], 0.0);
     }
 
     #[test]
@@ -506,6 +528,7 @@ Name
         assert_eq!(sidecar.status, "matched");
         assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("7"));
         assert_eq!(sidecar.fields["full_name"].confidence, 0.0);
+        assert_eq!(sidecar.overall_confidence, 0.5);
     }
 
     #[test]
@@ -516,6 +539,7 @@ Name
         assert_eq!(json["status"], "unmatched");
         assert_eq!(json["ocr_preview"], "");
         assert!(json["fields"].as_object().unwrap().is_empty());
+        assert_eq!(json["overall_confidence"], 0.0);
     }
 
     #[tokio::test]
@@ -532,6 +556,7 @@ Name
         assert_eq!(json["status"], "unmatched");
         assert_eq!(json["ocr_preview"], "first page");
         assert!(json["fields"].as_object().unwrap().is_empty());
+        assert_eq!(json["overall_confidence"], 0.0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
