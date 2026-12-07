@@ -1,21 +1,28 @@
 use anyhow::Result;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
-    let intake = Path::new("../intake");
-    let review = Path::new("../review");
-    let processed = Path::new("../processed");
+    // Base directory — defaults to the SMB mount used on the Mint box.
+    // Override with TM_SCAN_ROOT if needed.
+    let root = std::env::var("TM_SCAN_ROOT")
+        .unwrap_or_else(|_| "/mnt/k_drive/Temp/TM-Scan".to_string());
+    let root = PathBuf::from(root);
+
+    let intake = root.join("intake");
+    let review = root.join("review");
+    let processed = root.join("processed");
 
     // Ensure directories exist
-    for dir in [intake, review, processed] {
+    for dir in [&intake, &review, &processed] {
         tokio::fs::create_dir_all(dir).await.ok();
     }
 
+    tracing::info!("Root: {:?}", root);
     tracing::info!("Watching {:?}", intake);
 
     let (tx, mut rx) = mpsc::channel(32);
@@ -29,7 +36,7 @@ async fn main() -> Result<()> {
         Config::default(),
     )?;
 
-    watcher.watch(intake, RecursiveMode::NonRecursive)?;
+    watcher.watch(&intake, RecursiveMode::NonRecursive)?;
 
     while let Some(event) = rx.recv().await {
         for path in event.paths {
