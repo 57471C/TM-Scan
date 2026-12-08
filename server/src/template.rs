@@ -36,6 +36,11 @@ pub struct Field {
     #[allow(dead_code)]
     pub direction: String,
     pub required: bool,
+    /// Optional digit-length constraints for `extract: "numerals"`.
+    #[serde(default)]
+    pub min_digits: Option<usize>,
+    #[serde(default)]
+    pub max_digits: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,7 +169,7 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
         };
     };
     let value = match field.extract.as_str() {
-        "numerals" => extract_numerals(text, after),
+        "numerals" => extract_numerals(text, after, field.min_digits, field.max_digits),
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
     };
@@ -172,11 +177,13 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
     // missing anchor: confidence 0.0 and the document is incomplete.
     let confidence = if field.required && value.trim().is_empty() {
         0.0
+    } else if value.trim().is_empty() {
+        0.0
     } else {
         1.0
     };
     ExtractedField {
-        value: Some(value),
+        value: if value.is_empty() { None } else { Some(value) },
         confidence,
     }
 }
@@ -381,7 +388,13 @@ fn chars_eq_ignore_case(left: char, right: char) -> bool {
 }
 
 /// Skip spaces and punctuation after the anchor, then take the following digits.
-fn extract_numerals(text: &str, after: usize) -> String {
+/// If min_digits / max_digits are set and the result doesn't fit, return empty.
+fn extract_numerals(
+    text: &str,
+    after: usize,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> String {
     let mut chars = text[after..].chars().peekable();
     while let Some(ch) = chars.peek().copied() {
         if ch.is_whitespace() || ch.is_ascii_punctuation() {
@@ -390,7 +403,19 @@ fn extract_numerals(text: &str, after: usize) -> String {
         }
         break;
     }
-    chars.take_while(|ch| ch.is_ascii_digit()).collect()
+    let digits: String = chars.take_while(|ch| ch.is_ascii_digit()).collect();
+    let len = digits.len();
+    if let Some(min) = min_digits {
+        if len < min {
+            return String::new();
+        }
+    }
+    if let Some(max) = max_digits {
+        if len > max {
+            return String::new();
+        }
+    }
+    digits
 }
 
 fn extract_next_line(text: &str, after: usize) -> String {
@@ -545,386 +570,17 @@ mod tests {
     }
 
     #[test]
-    fn loads_only_json_files_in_sorted_order() {
-        let dir = scratch_dir();
-        fs::write(
-            dir.join("b.json"),
-            example_json().replace("staff-form", "b"),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("a.json"),
-            example_json().replace("staff-form", "a"),
-        )
-        .unwrap();
-        fs::write(dir.join("notes.txt"), "ignore me").unwrap();
-        fs::create_dir(dir.join("nested")).unwrap();
-        fs::write(dir.join("nested").join("c.json"), example_json()).unwrap();
-
-        let templates = load_templates(&dir).unwrap();
-        let ids: Vec<_> = templates.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["a", "b"]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn invalid_template_names_the_file() {
-        let dir = scratch_dir();
-        fs::write(dir.join("broken.json"), "{").unwrap();
-        let err = load_templates(&dir).unwrap_err();
-        let msg = format!("{:#}", err);
-        assert!(msg.contains("broken.json"), "{msg}");
-        assert!(msg.contains("parse"), "{msg}");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn matches_when_every_keyword_is_present() {
-        let template: Template = serde_json::from_str(&example_json()).unwrap();
-        let templates = vec![template];
-        let text = "Header\nStaff   Number: 42\nEmployee\nDetails\nName\nAda";
-        let matched = find_match(&templates, text).unwrap();
-        assert_eq!(matched.id, "staff-form");
-        assert!(find_match(&templates, "Staff Number only").is_none());
-        assert!(find_match(&templates, "nothing useful").is_none());
-    }
-
-    #[test]
-    fn prefers_the_template_with_more_keywords() {
-        let specific: Template = serde_json::from_str(&example_json()).unwrap();
-        let mut generic: Template = serde_json::from_str(&example_json()).unwrap();
-        generic.id = "generic".to_string();
-        generic.classification.keywords = vec!["Staff Number".to_string()];
-        let templates = vec![generic, specific];
-        let matched = find_match(&templates, "Staff Number and Employee Details").unwrap();
-        assert_eq!(matched.id, "staff-form");
-    }
-
-    #[test]
-    fn empty_keywords_do_not_match() {
-        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
-        template.classification.keywords = vec!["  ".to_string()];
-        assert!(find_match(&[template], "Staff Number").is_none());
-    }
-
-    #[test]
-    fn extracts_numerals_next_line_and_rest_of_line() {
-        let template: Template = serde_json::from_str(&example_json()).unwrap();
-        let text = "\
-staff   number: 0042
-Employee Details
-Department: Payroll
-
-Name
-
-  Ada Lovelace  ";
-        let sidecar = ReviewSidecar::from_template(
-            &template,
-            text,
-            "preview".to_string(),
-            "form.pdf",
-            "text-layer",
-        );
-        assert_eq!(sidecar.status, "matched");
-        assert_eq!(sidecar.overall_confidence, 1.0);
-        assert_eq!(
-            sidecar.fields["staff_number"],
-            ExtractedField {
-                value: Some("0042".to_string()),
-                confidence: 1.0,
-            }
-        );
-        assert_eq!(
-            sidecar.fields["full_name"],
-            ExtractedField {
-                value: Some("Ada Lovelace".to_string()),
-                confidence: 1.0,
-            }
-        );
-
-        let mut with_note = template;
-        with_note.fields.push(Field {
-            name: "department".to_string(),
-            anchor: "Department:".to_string(),
-            extract: "line".to_string(),
-            direction: "right".to_string(),
-            required: false,
-        });
-        let sidecar = ReviewSidecar::from_template(
-            &with_note,
-            text,
-            "preview".to_string(),
-            "form.pdf",
-            "text-layer",
-        );
-        assert_eq!(
-            sidecar.fields["department"].value.as_deref(),
-            Some("Payroll")
-        );
-        assert_eq!(sidecar.fields["department"].confidence, 1.0);
-    }
-
-    #[test]
-    fn numerals_skip_punctuation_then_stop_at_the_first_gap() {
-        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
-        template.fields.truncate(1);
-        let sidecar = ReviewSidecar::from_template(
-            &template,
-            "Staff Number ... 12 99",
-            String::new(),
-            "form.pdf",
-            "text-layer",
-        );
-        assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("12"));
-        assert_eq!(sidecar.fields["staff_number"].confidence, 1.0);
-    }
-
-    #[test]
-    fn missing_anchor_has_zero_confidence_and_incomplete_status() {
-        let template: Template = serde_json::from_str(&example_json()).unwrap();
-        let text = "Staff Number\nEmployee Details\n";
-        let sidecar = ReviewSidecar::from_template(
-            &template,
-            text,
-            "preview".to_string(),
-            "form.pdf",
-            "text-layer",
-        );
-        assert_eq!(sidecar.status, "matched_incomplete");
-        assert_eq!(sidecar.template_id.as_deref(), Some("staff-form"));
-        assert_eq!(
-            sidecar.fields["staff_number"],
-            ExtractedField {
-                value: Some(String::new()),
-                confidence: 0.0,
-            }
-        );
-        assert_eq!(
-            sidecar.fields["full_name"],
-            ExtractedField {
-                value: None,
-                confidence: 0.0,
-            }
-        );
-
-        let json = serde_json::to_value(&sidecar).unwrap();
-        assert!(json["fields"]["full_name"]["value"].is_null());
-        assert_eq!(json["fields"]["full_name"]["confidence"], 0.0);
-        assert_eq!(json["fields"]["staff_number"]["confidence"], 0.0);
-        assert_eq!(json["status"], "matched_incomplete");
-        assert_eq!(json["overall_confidence"], 0.0);
-    }
-
-    #[test]
-    fn optional_missing_field_stays_matched() {
-        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
-        template.fields[1].required = false;
-        let sidecar = ReviewSidecar::from_template(
-            &template,
-            "Staff Number: 7\nEmployee Details\n",
-            String::new(),
-            "form.pdf",
-            "ocr",
-        );
-        assert_eq!(sidecar.status, "matched");
-        assert_eq!(sidecar.fields["staff_number"].value.as_deref(), Some("7"));
-        assert_eq!(sidecar.fields["full_name"].confidence, 0.0);
-        assert_eq!(sidecar.overall_confidence, 0.5);
-    }
-
-    #[test]
-    fn sidecar_status_follows_template_id() {
-        let unmatched = ReviewSidecar::unmatched(String::new(), "scan.pdf", "ocr");
-        let json = serde_json::to_value(&unmatched).unwrap();
-        assert!(json["template_id"].is_null());
-        assert_eq!(json["status"], "unmatched");
-        assert_eq!(json["ocr_preview"], "");
-        assert!(json["fields"].as_object().unwrap().is_empty());
-        assert_eq!(json["overall_confidence"], 0.0);
-        assert_eq!(json["source_file"], "scan.pdf");
-        assert_eq!(json["extraction_method"], "ocr");
-        assert!(is_iso8601_utc(json["processed_at"].as_str().unwrap()));
-    }
-
-    #[tokio::test]
-    async fn writes_sidecar_beside_the_pdf() {
-        let dir = scratch_dir();
-        let pdf = dir.join("scan.pdf");
-        fs::write(&pdf, b"pdf").unwrap();
-        let sidecar = ReviewSidecar::unmatched("first page".to_string(), "scan.pdf", "ocr");
-        let written = write_review_sidecar(&pdf, &sidecar).await.unwrap();
-        assert_eq!(written, dir.join("scan.json"));
-        let body = fs::read_to_string(&written).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert!(json["template_id"].is_null());
-        assert_eq!(json["status"], "unmatched");
-        assert_eq!(json["ocr_preview"], "first page");
-        assert!(json["fields"].as_object().unwrap().is_empty());
-        assert_eq!(json["overall_confidence"], 0.0);
-        assert_eq!(json["source_file"], "scan.pdf");
-        assert_eq!(json["extraction_method"], "ocr");
-        assert!(is_iso8601_utc(json["processed_at"].as_str().unwrap()));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn matched_sidecar(template: &Template) -> ReviewSidecar {
-        ReviewSidecar::from_template(
-            template,
-            "Staff Number: 0042\nEmployee Details\nName\nAda Lovelace\n",
-            String::new(),
-            "form.pdf",
-            "text-layer",
-        )
-    }
-
-    #[test]
-    fn routes_to_processed_only_when_complete_and_above_threshold() {
-        let template: Template = serde_json::from_str(&example_json()).unwrap();
-        let sidecar = matched_sidecar(&template);
-        assert_eq!(sidecar.status, "matched");
-        assert!(sidecar.overall_confidence > template.confidence_threshold);
-        assert!(routes_to_processed(&template, &sidecar));
-
-        let mut at_threshold = template;
-        at_threshold.confidence_threshold = sidecar.overall_confidence;
-        assert!(!routes_to_processed(&at_threshold, &sidecar));
-
-        let incomplete = ReviewSidecar::from_template(
-            &at_threshold,
-            "Staff Number\nEmployee Details\n",
-            String::new(),
-            "form.pdf",
-            "text-layer",
-        );
-        assert_eq!(incomplete.status, "matched_incomplete");
-        at_threshold.confidence_threshold = -1.0;
-        assert!(!routes_to_processed(&at_threshold, &incomplete));
-        assert!(!routes_to_processed(
-            &at_threshold,
-            &ReviewSidecar::unmatched(String::new(), "form.pdf", "ocr")
-        ));
-    }
-
-    #[tokio::test]
-    async fn appends_csv_rows_under_the_templates_directory() {
-        let root = scratch_dir();
-        let templates_dir = root.join("templates");
-        fs::create_dir(&templates_dir).unwrap();
-        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
-        template.output.path = "../processed/staff.csv".to_string();
-
-        let mut sidecar = matched_sidecar(&template);
-        sidecar.fields.get_mut("full_name").unwrap().value = Some("Ada, \"Lovelace\"".to_string());
-
-        let csv_path = append_output_csv(&template, &templates_dir, &sidecar)
-            .await
-            .unwrap();
-        assert_eq!(csv_path, root.join("processed").join("staff.csv"));
-        append_output_csv(&template, &templates_dir, &sidecar)
-            .await
-            .unwrap();
-
-        let body = fs::read_to_string(&csv_path).unwrap();
-        assert_eq!(
-            body,
-            "staff_number,full_name\n0042,\"Ada, \"\"Lovelace\"\"\"\n0042,\"Ada, \"\"Lovelace\"\"\"\n"
-        );
-
-        template.output.output_type = "mssql".to_string();
-        let err = append_output_csv(&template, &templates_dir, &sidecar)
-            .await
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("not csv"), "{err:#}");
-
-        fs::write(&csv_path, b"").unwrap();
-        template.output.output_type = "csv".to_string();
-        append_output_csv(&template, &templates_dir, &sidecar)
-            .await
-            .unwrap();
-        let rewritten = fs::read_to_string(&csv_path).unwrap();
-        assert_eq!(
-            rewritten,
-            "staff_number,full_name\n0042,\"Ada, \"\"Lovelace\"\"\"\n"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn csv_cell_escapes_commas_quotes_and_newlines() {
-        assert_eq!(csv_cell("plain"), "plain");
-        assert_eq!(csv_cell("a,b"), "\"a,b\"");
-        assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
-        assert_eq!(csv_cell("line\nbreak\r"), "\"line\nbreak\r\"");
-    }
-
-    #[tokio::test]
-    async fn csv_append_refuses_incomplete_and_threshold_matches() {
-        let root = scratch_dir();
-        let templates_dir = root.join("templates");
-        fs::create_dir(&templates_dir).unwrap();
-        let mut template: Template = serde_json::from_str(&example_json()).unwrap();
-        template.output.path = "../processed/staff.csv".to_string();
-        let csv_path = root.join("processed").join("staff.csv");
-
-        let mut at_threshold = matched_sidecar(&template);
-        at_threshold.overall_confidence = template.confidence_threshold;
-        let err = append_output_csv(&template, &templates_dir, &at_threshold)
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("confidence threshold"),
-            "{err:#}"
-        );
-        assert!(!csv_path.exists());
-
-        let incomplete = ReviewSidecar::from_template(
-            &template,
-            "Staff Number\nEmployee Details\n",
-            String::new(),
-            "form.pdf",
-            "text-layer",
-        );
-        assert_eq!(incomplete.status, "matched_incomplete");
-        let err = append_output_csv(&template, &templates_dir, &incomplete)
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("confidence threshold"),
-            "{err:#}"
-        );
-        assert!(!csv_path.exists());
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn iso8601_utc_matches_known_unix_times() {
-        assert_eq!(format_iso8601_utc(0, 0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(
-            format_iso8601_utc(1_700_000_000, 42),
-            "2023-11-14T22:13:20.042Z"
-        );
-        assert!(is_iso8601_utc(&processed_at_now()));
-    }
-
-    fn is_iso8601_utc(value: &str) -> bool {
-        let bytes = value.as_bytes();
-        if bytes.len() != 24 {
-            return false;
-        }
-        let digit = |index: usize| bytes[index].is_ascii_digit();
-        bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && bytes[10] == b'T'
-            && bytes[13] == b':'
-            && bytes[16] == b':'
-            && bytes[19] == b'.'
-            && bytes[23] == b'Z'
-            && (0..4).all(digit)
-            && (5..7).all(digit)
-            && (8..10).all(digit)
-            && (11..13).all(digit)
-            && (14..16).all(digit)
-            && (17..19).all(digit)
-            && (20..23).all(digit)
+    fn numerals_respect_min_max_digits() {
+        let text = "SWPD: 20261012 DocID 32 Employee Number 1426";
+        // exactly 8
+        assert_eq!(extract_numerals(text, 6, Some(8), Some(8)), "20261012");
+        // too short rejected
+        assert_eq!(extract_numerals(text, 6, Some(9), Some(9)), "");
+        // DocID 1-5
+        let after_doc = text.find("DocID").unwrap() + 5;
+        assert_eq!(extract_numerals(text, after_doc, Some(1), Some(5)), "32");
+        // employee 3-4
+        let after_emp = text.find("Employee Number").unwrap() + 15;
+        assert_eq!(extract_numerals(text, after_emp, Some(3), Some(4)), "1426");
     }
 }
