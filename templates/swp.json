@@ -1,0 +1,41 @@
+{
+  "id": "swp",
+  "name": "Safe Work Procedure",
+  "classification": {
+    "keywords": ["SWPD:"]
+  },
+  "fields": [
+    {
+      "name": "swpd",
+      "anchor": "SWPD:",
+      "extract": "numerals",
+      "min_digits": 8,
+      "max_digits": 8,
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "doc_id",
+      "anchor": "DoclD",
+      "extract": "numerals",
+      "min_digits": 1,
+      "max_digits": 5,
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "staff_id",
+      "anchor": "SWPD:",
+      "extract": "numerals_next_line",
+      "min_digits": 3,
+      "max_digits": 4,
+      "direction": "below",
+      "required": true
+    }
+  ],
+  "output": {
+    "type": "csv",
+    "path": "../processed/swp.csv"
+  },
+  "confidence_threshold": 0.5
+}
