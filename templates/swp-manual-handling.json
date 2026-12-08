@@ -26,7 +26,7 @@
     {
       "name": "staff_id",
       "anchor": "SWPD:",
-      "extract": "numerals",
+      "extract": "numerals_next_line",
       "min_digits": 3,
       "max_digits": 4,
       "direction": "below",
