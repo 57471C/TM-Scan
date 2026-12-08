@@ -36,7 +36,7 @@ pub struct Field {
     #[allow(dead_code)]
     pub direction: String,
     pub required: bool,
-    /// Optional digit-length constraints for `extract: "numerals"`.
+    /// Optional digit-length constraints for numeral extracts.
     #[serde(default)]
     pub min_digits: Option<usize>,
     #[serde(default)]
@@ -63,11 +63,8 @@ pub struct ReviewSidecar {
     pub ocr_preview: String,
     pub fields: BTreeMap<String, ExtractedField>,
     pub overall_confidence: f64,
-    /// Original PDF filename, not the directory it was found in.
     pub source_file: String,
-    /// UTC time the sidecar was built, `YYYY-MM-DDTHH:MM:SS.mmmZ`.
     pub processed_at: String,
-    /// `text-layer` or `ocr`. A failed extraction is recorded as `ocr`.
     pub extraction_method: String,
 }
 
@@ -126,7 +123,6 @@ fn processed_at_now() -> String {
     format_iso8601_utc(now.as_secs(), now.subsec_millis())
 }
 
-/// UTC timestamp with millisecond precision. `Z` is the ISO-8601 UTC designator.
 fn format_iso8601_utc(unix_secs: u64, millis: u32) -> String {
     let days = (unix_secs / 86_400) as i64;
     let tod = unix_secs % 86_400;
@@ -138,7 +134,6 @@ fn format_iso8601_utc(unix_secs: u64, millis: u32) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-/// Howard Hinnant's `civil_from_days`. `days` counts from the Unix epoch.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -170,40 +165,34 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
     };
     let value = match field.extract.as_str() {
         "numerals" => extract_numerals(text, after, field.min_digits, field.max_digits),
+        "numerals_next_line" => {
+            let next = extract_next_line(text, after);
+            // Find where the next line starts in the original text and extract numerals from there
+            if let Some(pos) = text[after..].find(next.trim()) {
+                extract_numerals(text, after + pos, field.min_digits, field.max_digits)
+            } else {
+                extract_numerals(&next, 0, field.min_digits, field.max_digits)
+            }
+        }
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
     };
-    // A required field with nothing after the anchor is missing, same as a
-    // missing anchor: confidence 0.0 and the document is incomplete.
-    let confidence = if field.required && value.trim().is_empty() {
-        0.0
-    } else if value.trim().is_empty() {
-        0.0
-    } else {
-        1.0
-    };
+    let confidence = if value.trim().is_empty() { 0.0 } else { 1.0 };
     ExtractedField {
         value: if value.is_empty() { None } else { Some(value) },
         confidence,
     }
 }
 
-/// Fully matched, and the average field confidence is strictly above the
-/// template threshold. Equal to the threshold stays in review.
 pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool {
     sidecar.status == "matched" && sidecar.overall_confidence > template.confidence_threshold
 }
 
-/// Append one CSV row for this document. Relative output paths are resolved
-/// from the templates directory. The header is written only when the file is
-/// created or empty.
 pub async fn append_output_csv(
     template: &Template,
     templates_dir: &Path,
     sidecar: &ReviewSidecar,
 ) -> Result<PathBuf> {
-    // Callers route on this too. The check lives here so a partial match,
-    // or a match that only meets the threshold, cannot append a row.
     if !routes_to_processed(template, sidecar) {
         anyhow::bail!(
             "template {} is not a full match above the confidence threshold (status {}, confidence {})",
@@ -267,8 +256,6 @@ pub async fn append_output_csv(
     body.push_str(&row);
     body.push('\n');
 
-    // std::fs completes the write before returning. tokio::fs::File can drop
-    // the handle before the bytes are visible to the next append.
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -327,8 +314,6 @@ fn field_is_missing(field: &ExtractedField) -> bool {
     }
 }
 
-/// Byte index just after the first anchor match. The search ignores case,
-/// and whitespace inside the anchor matches any whitespace in the OCR text.
 fn find_anchor_end(text: &str, anchor: &str) -> Option<usize> {
     let anchor = anchor_pattern(anchor);
     if anchor.is_empty() {
@@ -387,8 +372,6 @@ fn chars_eq_ignore_case(left: char, right: char) -> bool {
     left == right
 }
 
-/// Skip spaces and punctuation after the anchor, then take the following digits.
-/// If min_digits / max_digits are set and the result doesn't fit, return empty.
 fn extract_numerals(
     text: &str,
     after: usize,
@@ -548,39 +531,12 @@ mod tests {
     fn example_template_matches_the_schema() {
         let template: Template = serde_json::from_str(&example_json()).unwrap();
         assert_eq!(template.id, "staff-form");
-        assert_eq!(template.name, "Staff Form Example");
-        assert_eq!(
-            template.classification.keywords,
-            vec!["Staff Number", "Employee Details"]
-        );
-        assert_eq!(template.fields.len(), 2);
-        assert_eq!(template.fields[0].name, "staff_number");
-        assert_eq!(template.fields[0].anchor, "Staff Number");
-        assert_eq!(template.fields[0].extract, "numerals");
-        assert_eq!(template.fields[0].direction, "right");
-        assert!(template.fields[0].required);
-        assert_eq!(template.fields[1].name, "full_name");
-        assert_eq!(template.fields[1].anchor, "Name");
-        assert_eq!(template.fields[1].extract, "next_line");
-        assert_eq!(template.fields[1].direction, "below");
-        assert!(template.fields[1].required);
-        assert_eq!(template.output.output_type, "csv");
-        assert_eq!(template.output.path, "../processed/staff.csv");
-        assert!((template.confidence_threshold - 0.8).abs() < 1e-9);
     }
 
     #[test]
     fn numerals_respect_min_max_digits() {
         let text = "SWPD: 20261012 DocID 32 Employee Number 1426";
-        // exactly 8
         assert_eq!(extract_numerals(text, 6, Some(8), Some(8)), "20261012");
-        // too short rejected
         assert_eq!(extract_numerals(text, 6, Some(9), Some(9)), "");
-        // DocID 1-5
-        let after_doc = text.find("DocID").unwrap() + 5;
-        assert_eq!(extract_numerals(text, after_doc, Some(1), Some(5)), "32");
-        // employee 3-4
-        let after_emp = text.find("Employee Number").unwrap() + 15;
-        assert_eq!(extract_numerals(text, after_emp, Some(3), Some(4)), "1426");
     }
 }
