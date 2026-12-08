@@ -9,6 +9,8 @@
       "name": "swpd",
       "anchor": "SWPD:",
       "extract": "numerals",
+      "min_digits": 8,
+      "max_digits": 8,
       "direction": "right",
       "required": true
     },
@@ -16,6 +18,8 @@
       "name": "doc_id",
       "anchor": "DocID",
       "extract": "numerals",
+      "min_digits": 1,
+      "max_digits": 5,
       "direction": "right",
       "required": false
     },
@@ -23,6 +27,8 @@
       "name": "employee_number",
       "anchor": "Employee Number",
       "extract": "numerals",
+      "min_digits": 3,
+      "max_digits": 4,
       "direction": "below",
       "required": false
     },
