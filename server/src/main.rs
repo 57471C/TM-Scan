@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use tokio::time::{sleep, Duration};
 
-const OCR_PREVIEW_CHARS: usize = 500;
+const OCR_PREVIEW_CHARS: usize = 2000; // whole page for now
 
 /// Where a PDF goes after matching. A template match that is incomplete,
 /// below the confidence threshold, or whose CSV write failed stays in review.
@@ -44,7 +44,7 @@ async fn process_pdf(
     let (sidecar, matched) = match ocr::ocr_pdf(path).await {
         Ok(extracted) => {
             let preview = ocr_preview(&extracted.text);
-            tracing::info!("Text preview for {:?}: {}", path, preview);
+            tracing::info!("Extracted text ({} chars) for {:?}", extracted.text.len(), path);
             match template::find_match(templates, &extracted.text) {
                 Some(template) => (
                     template::ReviewSidecar::from_template(
@@ -133,6 +133,24 @@ async fn main() -> Result<()> {
     let cfg = config::Config::load()?;
     let templates = template::load_templates(&cfg.templates)?;
 
+    tracing::info!(
+        "Config paths: intake={} review={} processed={} exceptions={} templates={}",
+        cfg.intake.display(),
+        cfg.review.display(),
+        cfg.processed.display(),
+        cfg.exceptions.display(),
+        cfg.templates.display()
+    );
+    tracing::info!(
+        "{} templates loaded; poll interval {}s",
+        templates.len(),
+        cfg.poll_interval_secs
+    );
+    for t in &templates {
+        tracing::info!("  template: {} ({})", t.id, t.name);
+    }
+    tracing::info!("Ready");
+
     // Process anything already sitting in intake at startup
     tracing::info!("Checking for existing PDFs in intake...");
     if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
@@ -154,21 +172,6 @@ async fn main() -> Result<()> {
 
     // Track files we've already seen so we only process new ones going forward
     let mut seen: HashSet<PathBuf> = HashSet::new();
-
-    tracing::info!(
-        "Config paths: intake={} review={} processed={} exceptions={} templates={}",
-        cfg.intake.display(),
-        cfg.review.display(),
-        cfg.processed.display(),
-        cfg.exceptions.display(),
-        cfg.templates.display()
-    );
-    tracing::info!(
-        "{} templates loaded; poll interval {}s",
-        templates.len(),
-        cfg.poll_interval_secs
-    );
-    tracing::info!("Ready");
 
     loop {
         sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
@@ -202,10 +205,10 @@ mod tests {
     use super::ocr_preview;
 
     #[test]
-    fn preview_keeps_the_first_500_characters() {
-        let text: String = "á".repeat(600);
+    fn preview_keeps_the_first_2000_characters() {
+        let text: String = "á".repeat(2500);
         let preview = ocr_preview(&text);
-        assert_eq!(preview.chars().count(), 500);
+        assert_eq!(preview.chars().count(), 2000);
         assert!(text.starts_with(&preview));
     }
 
