@@ -16,7 +16,7 @@
     },
     {
       "name": "doc_id",
-      "anchor": "DocID",
+      "anchor": "DoclD",
       "extract": "numerals",
       "min_digits": 1,
       "max_digits": 5,
@@ -25,17 +25,17 @@
     },
     {
       "name": "staff_id",
-      "anchor": "1426",
+      "anchor": "SWPD:",
       "extract": "numerals",
       "min_digits": 3,
       "max_digits": 4,
-      "direction": "right",
-      "required": false
+      "direction": "below",
+      "required": true
     }
   ],
   "output": {
     "type": "csv",
     "path": "../processed/swp-manual-handling.csv"
   },
-  "confidence_threshold": 0.6
+  "confidence_threshold": 0.5
 }
