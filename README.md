@@ -36,4 +36,4 @@ Override the config file location with `TM_SCAN_CONFIG` if needed.
 
 Templates are JSON files describing classification rules and field extractors (anchor text + extraction type such as "numerals").
 
-Client (Tauri or web) is planned for template administration and the review queue.
+The review queue is the SvelteKit app in `client/`. See `client/README.md`.

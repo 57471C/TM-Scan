@@ -2,4 +2,6 @@
   import '../app.css';
 </script>
 
-<slot />
+<div class="h-full min-h-screen bg-zinc-950 text-zinc-100">
+  <slot />
+</div>
