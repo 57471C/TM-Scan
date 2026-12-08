@@ -10,7 +10,7 @@
       "anchor": "SWPD",
       "extract": "numerals",
       "direction": "right",
-      "required": false
+      "required": true
     },
     {
       "name": "doc_id",
@@ -21,22 +21,22 @@
     },
     {
       "name": "employee_number",
-      "anchor": "Employee Number",
+      "anchor": "1426",
       "extract": "numerals",
-      "direction": "below",
+      "direction": "right",
       "required": false
     },
     {
       "name": "name",
       "anchor": "Name",
-      "extract": "next_line",
+      "extract": "rest_of_line",
       "direction": "right",
       "required": false
     },
     {
       "name": "date",
       "anchor": "Date",
-      "extract": "next_line",
+      "extract": "rest_of_line",
       "direction": "right",
       "required": false
     }
