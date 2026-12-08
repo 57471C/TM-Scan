@@ -2,12 +2,12 @@
   "id": "swp-manual-handling",
   "name": "SWP – Manual Handling (Production/Factory)",
   "classification": {
-    "keywords": ["SWP", "Manual Handling"]
+    "keywords": ["SWPD:"]
   },
   "fields": [
     {
       "name": "swpd",
-      "anchor": "SWPD",
+      "anchor": "SWPD:",
       "extract": "numerals",
       "direction": "right",
       "required": true
@@ -21,9 +21,9 @@
     },
     {
       "name": "employee_number",
-      "anchor": "1426",
+      "anchor": "Employee Number",
       "extract": "numerals",
-      "direction": "right",
+      "direction": "below",
       "required": false
     },
     {
