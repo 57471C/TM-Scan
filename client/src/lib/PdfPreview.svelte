@@ -36,11 +36,10 @@
           const canvas = document.createElement('canvas');
           canvas.width = Math.floor(viewport.width * outputScale);
           canvas.height = Math.floor(viewport.height * outputScale);
-          canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
-          canvas.className = 'bg-white shadow-lg';
+          canvas.className = 'h-auto w-full bg-white shadow-lg';
           canvas.dataset.pdfPage = String(pageNumber);
           const context = canvas.getContext('2d');
+          if (!context) throw new Error('Could not draw the PDF page');
           const figure = document.createElement('figure');
           figure.className = 'm-0';
           figure.appendChild(canvas);
@@ -71,12 +70,12 @@
   });
 </script>
 
-<div class="rounded border border-zinc-800 bg-zinc-950 p-2" data-pdf-status={status} aria-busy={status === 'loading'}>
+<div class="rounded border border-zinc-300 bg-zinc-100 p-2 dark:border-zinc-800 dark:bg-zinc-950" data-pdf-status={status} aria-busy={status === 'loading'}>
   {#if status === 'loading'}
-    <p class="px-2 py-6 text-center text-sm text-zinc-400">Rendering PDF…</p>
+    <p class="px-2 py-6 text-center text-sm text-zinc-500 dark:text-zinc-400">Rendering PDF…</p>
   {/if}
   {#if status === 'error'}
-    <p class="px-2 py-4 text-sm text-rose-300">{message}</p>
+    <p class="px-2 py-4 text-sm text-rose-700 dark:text-rose-300">{message}</p>
   {/if}
   <div bind:this={host} class="space-y-3"></div>
 </div>

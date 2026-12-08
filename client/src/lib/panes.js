@@ -1,0 +1,101 @@
+export const COLUMNS = ['filename', 'template', 'status', 'staff_id', 'doc_id', 'swpd', 'processed_at'];
+
+export const COLUMN_DEFAULTS = {
+  filename: 220,
+  template: 110,
+  status: 140,
+  staff_id: 90,
+  doc_id: 80,
+  swpd: 100,
+  processed_at: 180
+};
+
+export const COLUMN_MIN = 64;
+export const COLUMN_MAX = 520;
+export const PANEL_DEFAULT = 480;
+export const PANEL_MIN = 300;
+export const PANEL_MAX = 960;
+export const PREVIEW_DEFAULT = 360;
+export const PREVIEW_MIN = 140;
+export const OCR_DEFAULT = 160;
+export const OCR_MIN = 72;
+
+export const STORAGE = {
+  theme: 'tm-scan-theme',
+  columns: 'tm-scan-columns',
+  panel: 'tm-scan-panel-width',
+  preview: 'tm-scan-preview-height',
+  ocr: 'tm-scan-ocr-height'
+};
+
+export function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+export function readSize(value, fallback, min, max) {
+  const n = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+  if (!Number.isFinite(n)) return clamp(fallback, min, max);
+  return clamp(n, min, max);
+}
+
+export function columnWidthsFrom(stored) {
+  const next = { ...COLUMN_DEFAULTS };
+  if (!stored || typeof stored !== 'object') return next;
+  for (const column of COLUMNS) {
+    next[column] = readSize(stored[column], COLUMN_DEFAULTS[column], COLUMN_MIN, COLUMN_MAX);
+  }
+  return next;
+}
+
+export function tableWidth(widths) {
+  return COLUMNS.reduce((sum, column) => sum + (Number(widths?.[column]) || 0), 0);
+}
+
+/** Widest the preview panel can be while leaving room for the folder list and the table. */
+export function panelLimit(viewportWidth) {
+  const width = Number(viewportWidth);
+  if (!Number.isFinite(width) || width <= 0) return PANEL_MAX;
+  return Math.max(PANEL_MIN, Math.min(PANEL_MAX, Math.floor(width - 420)));
+}
+
+/**
+ * Drag the panel's left edge. A positive delta means the pointer moved right, which narrows the panel.
+ */
+export function resizePanel(start, delta, viewportWidth) {
+  return clamp(start - delta, PANEL_MIN, panelLimit(viewportWidth));
+}
+
+/** Drag a handle on the bottom edge of a pane. A positive delta makes that pane taller. */
+export function resizeFromBottom(start, delta, min, max) {
+  return clamp(start + delta, min, max);
+}
+
+/** Drag a handle on the top edge of a pane. A positive delta makes that pane shorter. */
+export function resizeFromTop(start, delta, min, max) {
+  return clamp(start - delta, min, max);
+}
+
+export function resizeColumn(start, delta) {
+  return resizeFromBottom(start, delta, COLUMN_MIN, COLUMN_MAX);
+}
+
+/** Header, splitters, and the minimum field area kept on screen beside the two panes. */
+export const PANE_RESERVE = 264;
+
+/** Tallest the PDF pane can be without covering the current OCR pane and the fields. */
+export function previewLimit(asideHeight, ocrHeight = OCR_DEFAULT) {
+  const height = Number(asideHeight);
+  const ocr = Number(ocrHeight);
+  if (!Number.isFinite(height) || height < 480) return 4000;
+  const used = Number.isFinite(ocr) ? ocr : OCR_DEFAULT;
+  return Math.max(PREVIEW_MIN, Math.floor(height - used - PANE_RESERVE));
+}
+
+/** Tallest the OCR pane can be without covering the current PDF pane and the fields. */
+export function ocrLimit(asideHeight, previewHeight = PREVIEW_DEFAULT) {
+  const height = Number(asideHeight);
+  const preview = Number(previewHeight);
+  if (!Number.isFinite(height) || height < 480) return 4000;
+  const used = Number.isFinite(preview) ? preview : PREVIEW_DEFAULT;
+  return Math.max(OCR_MIN, Math.floor(height - used - PANE_RESERVE));
+}

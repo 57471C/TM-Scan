@@ -6,3 +6,49 @@ html,
 body {
   height: 100%;
 }
+
+html {
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+}
+
+@media (min-width: 1024px) {
+  .preview-panel {
+    width: var(--panel-w);
+    max-width: var(--panel-w);
+  }
+}
+
+.theme-choice {
+  padding: 0.25rem 0.625rem;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+}
+
+html:not(.dark) [data-theme='light'],
+html.dark [data-theme='dark'] {
+  background: rgb(2 132 199);
+  color: white;
+}
+
+html:not(.dark) [data-theme='dark'] {
+  background: white;
+  color: rgb(82 82 91);
+}
+
+html:not(.dark) [data-theme='dark']:hover {
+  background: rgb(244 244 245);
+}
+
+html.dark [data-theme='light'] {
+  background: rgb(24 24 27);
+  color: rgb(212 212 216);
+}
+
+html.dark [data-theme='light']:hover {
+  background: rgb(39 39 42);
+}

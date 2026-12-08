@@ -18,6 +18,7 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
 /mnt/k_drive/Temp/TM-Scan/
   intake/          ← drop scanned PDFs here (watched)
   review/          ← low-confidence items land here
+  exceptions/      ← unmatched PDFs land here
   processed/       ← successfully handled documents
   templates/       ← JSON template definitions
 ```
@@ -36,4 +37,4 @@ Override the config file location with `TM_SCAN_CONFIG` if needed.
 
 Templates are JSON files describing classification rules and field extractors (anchor text + extraction type such as "numerals").
 
-The review queue is the SvelteKit app in `client/`. See `client/README.md`.
+The review queue is the SvelteKit app in `client/`. It lists those folders, shows each PDF in a table, and previews the selected file. Column widths, the preview panel, and the OCR pane can be resized. The workspace is dark by default, with a light mode in the header. See `client/README.md`.

@@ -7,7 +7,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/lib/access.test.js src/lib/paths.test.js src/lib/server/share.test.js"
+    "test": "node --test src/lib/access.test.js src/lib/panes.test.js src/lib/paths.test.js src/lib/server/share.test.js"
   },
   "devDependencies": {
     "@sveltejs/adapter-auto": "^3.0.0",
