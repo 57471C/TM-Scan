@@ -21,28 +21,14 @@
       "min_digits": 1,
       "max_digits": 5,
       "direction": "right",
-      "required": false
+      "required": true
     },
     {
-      "name": "employee_number",
-      "anchor": "Employee Number",
+      "name": "staff_id",
+      "anchor": "1426",
       "extract": "numerals",
       "min_digits": 3,
       "max_digits": 4,
-      "direction": "below",
-      "required": false
-    },
-    {
-      "name": "name",
-      "anchor": "Name",
-      "extract": "rest_of_line",
-      "direction": "right",
-      "required": false
-    },
-    {
-      "name": "date",
-      "anchor": "Date",
-      "extract": "rest_of_line",
       "direction": "right",
       "required": false
     }
@@ -51,5 +37,5 @@
     "type": "csv",
     "path": "../processed/swp-manual-handling.csv"
   },
-  "confidence_threshold": 0.5
+  "confidence_threshold": 0.6
 }
