@@ -1,0 +1,49 @@
+{
+  "id": "swp-manual-handling",
+  "name": "SWP – Manual Handling (Production/Factory)",
+  "classification": {
+    "keywords": ["SWPD:", "DocID"]
+  },
+  "fields": [
+    {
+      "name": "swpd",
+      "anchor": "SWPD:",
+      "extract": "numerals",
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "doc_id",
+      "anchor": "DocID",
+      "extract": "numerals",
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "employee_number",
+      "anchor": "Enter Employee Number",
+      "extract": "numerals",
+      "direction": "below",
+      "required": false
+    },
+    {
+      "name": "name",
+      "anchor": "Name",
+      "extract": "next_line",
+      "direction": "right",
+      "required": false
+    },
+    {
+      "name": "date",
+      "anchor": "Date",
+      "extract": "next_line",
+      "direction": "right",
+      "required": false
+    }
+  ],
+  "output": {
+    "type": "csv",
+    "path": "../processed/swp-manual-handling.csv"
+  },
+  "confidence_threshold": 0.7
+}
