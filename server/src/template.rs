@@ -20,6 +20,10 @@ pub struct Template {
     pub fields: Vec<Field>,
     pub output: Output,
     pub confidence_threshold: f64,
+    /// "page" means split the PDF into one file per page before processing.
+    /// Absent or any other value means do not split.
+    #[serde(default)]
+    pub split: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,7 +171,6 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
         "numerals" => extract_numerals(text, after, field.min_digits, field.max_digits),
         "numerals_next_line" => {
             let next = extract_next_line(text, after);
-            // Find where the next line starts in the original text and extract numerals from there
             if let Some(pos) = text[after..].find(next.trim()) {
                 extract_numerals(text, after + pos, field.min_digits, field.max_digits)
             } else {
