@@ -12,11 +12,13 @@
     COLUMN_MIN,
     OCR_DEFAULT,
     OCR_MIN,
+    ACTION_COLUMN,
     PANEL_DEFAULT,
     PANEL_MAX,
     PANEL_MIN,
     PREVIEW_DEFAULT,
     PREVIEW_MIN,
+    SELECT_COLUMN,
     STORAGE,
     columnWidthsFrom,
     ocrLimit,
@@ -99,6 +101,51 @@
     const target = event.target;
     if (target instanceof Element && target.closest('a, button, input, select, textarea')) return;
     goto(href);
+  }
+
+  /** @type {string[]} */
+  let checked = [];
+  /** @type {string} */
+  let pendingDelete = '';
+  /** @type {HTMLDialogElement | null} */
+  let deleteDialog = null;
+  /** @type {HTMLInputElement | null} */
+  let selectAllEl = null;
+
+  $: visibleNames = data.documents.map((doc) => doc.filename);
+  $: selectedCount = visibleNames.filter((name) => checked.includes(name)).length;
+  $: allChecked = visibleNames.length > 0 && selectedCount === visibleNames.length;
+  $: someChecked = selectedCount > 0 && !allChecked;
+  $: if (selectAllEl) selectAllEl.indeterminate = someChecked;
+  $: if (checked.some((name) => !visibleNames.includes(name))) {
+    checked = checked.filter((name) => visibleNames.includes(name));
+  }
+
+  function toggleVisible() {
+    checked = allChecked ? [] : [...visibleNames];
+  }
+
+  /** @param {string} filename */
+  function toggleOne(filename) {
+    checked = checked.includes(filename)
+      ? checked.filter((name) => name !== filename)
+      : [...checked, filename];
+  }
+
+  /** @param {string} filename */
+  function askDelete(filename) {
+    pendingDelete = filename;
+    deleteDialog?.showModal();
+  }
+
+  function closeDelete() {
+    pendingDelete = '';
+    if (deleteDialog?.open) deleteDialog.close();
+  }
+
+  /** @param {string} filename */
+  function fileStem(filename) {
+    return filename.replace(/\.pdf$/i, '');
   }
 
   function readStored(key) {
@@ -425,6 +472,11 @@
         <p class="text-xs tabular-nums text-zinc-500">
           {data.documents.length}
           {data.documents.length === 1 ? 'PDF' : 'PDFs'}
+          <span data-selected-count={selectedCount}>
+            {#if selectedCount > 0}
+              · {selectedCount} selected
+            {/if}
+          </span>
           {#if activeFolder?.missing}
             · folder missing
           {:else if activeFolder?.error}
@@ -436,12 +488,26 @@
       <table class="border-collapse text-sm" style="width: {tableWidth(columnWidths)}px; table-layout: fixed">
         <caption class="sr-only">PDFs in {data.folder}</caption>
         <colgroup>
+          <col style="width: {SELECT_COLUMN}px" />
           {#each COLUMNS as column}
             <col style="width: {columnWidths[column]}px" />
           {/each}
+          <col style="width: {ACTION_COLUMN}px" />
         </colgroup>
         <thead class="sticky top-0 z-10 bg-zinc-200 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
           <tr>
+            <th class="border border-zinc-300 px-1 py-1.5 text-center font-medium dark:border-zinc-700" scope="col">
+              <input
+                bind:this={selectAllEl}
+                class="h-3.5 w-3.5 accent-sky-600"
+                type="checkbox"
+                aria-label="Select all visible PDFs"
+                data-select-all
+                checked={allChecked}
+                disabled={data.documents.length === 0}
+                on:click|preventDefault={toggleVisible}
+              />
+            </th>
             {#each COLUMNS as column}
               <th
                 class="relative border border-zinc-300 px-2 py-1.5 text-left font-medium dark:border-zinc-700"
@@ -468,12 +534,15 @@
                 ></div>
               </th>
             {/each}
+            <th class="border border-zinc-300 px-2 py-1.5 text-left font-medium dark:border-zinc-700" scope="col">
+              actions
+            </th>
           </tr>
         </thead>
         <tbody>
           {#if data.documents.length === 0}
             <tr>
-              <td class="border border-zinc-200 px-3 py-8 text-center text-zinc-500 dark:border-zinc-800" colspan={COLUMNS.length}>
+              <td class="border border-zinc-200 px-3 py-8 text-center text-zinc-500 dark:border-zinc-800" colspan={COLUMNS.length + 2}>
                 {#if activeFolder?.missing}
                   The {data.folder} folder is not on the share.
                 {:else}
@@ -487,12 +556,23 @@
               {@const selected = data.selected?.filename === doc.filename}
               <tr
                 data-doc={doc.filename}
+                data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
                 aria-selected={selected}
                 class="cursor-pointer {selected
                   ? 'bg-sky-100 dark:bg-sky-950/80'
                   : 'odd:bg-white even:bg-zinc-50 hover:bg-zinc-100 dark:odd:bg-zinc-950 dark:even:bg-zinc-900/60 dark:hover:bg-zinc-800/80'}"
                 on:click={(event) => openRow(href, event)}
               >
+                <td class="border border-zinc-200 px-1 py-1 text-center dark:border-zinc-800" on:click|stopPropagation>
+                  <input
+                    class="h-3.5 w-3.5 accent-sky-600"
+                    type="checkbox"
+                    aria-label="Select {doc.filename}"
+                    data-select={doc.filename}
+                    checked={checked.includes(doc.filename)}
+                    on:click|preventDefault={() => toggleOne(doc.filename)}
+                  />
+                </td>
                 <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-medium dark:border-zinc-800" title={doc.filename}>
                   <a
                     href={href}
@@ -519,6 +599,16 @@
                 </td>
                 <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-mono text-[11px] text-zinc-600 dark:border-zinc-800 dark:text-zinc-400" title={doc.processed_at || ''}>
                   <span class="block truncate">{blank(doc.processed_at)}</span>
+                </td>
+                <td class="border border-zinc-200 px-2 py-1 text-center dark:border-zinc-800" on:click|stopPropagation>
+                  <button
+                    class="rounded border border-rose-300 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
+                    type="button"
+                    data-delete={doc.filename}
+                    on:click={() => askDelete(doc.filename)}
+                  >
+                    Delete
+                  </button>
                 </td>
               </tr>
             {/each}
@@ -708,4 +798,53 @@
       {/if}
     </aside>
   </div>
+
+  <dialog
+    bind:this={deleteDialog}
+    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-lg border border-zinc-200 bg-white p-4 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+    aria-labelledby="delete-title"
+    data-delete-dialog
+    on:close={() => (pendingDelete = '')}
+  >
+    <form
+      method="POST"
+      action="?/deleteDocument"
+      use:enhance={() => {
+        return async ({ result, update }) => {
+          if (result.type !== 'failure') closeDelete();
+          await update();
+        };
+      }}
+    >
+      <input type="hidden" name="folder" value={data.folder} />
+      <input type="hidden" name="filename" value={pendingDelete} />
+      <input type="hidden" name="open" value={data.selected?.filename || ''} />
+      <h2 id="delete-title" class="text-sm font-semibold">Delete {pendingDelete || 'this PDF'}?</h2>
+      <p class="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
+        This removes {fileStem(pendingDelete || 'file')}.pdf, {fileStem(pendingDelete || 'file')}.json, and
+        {fileStem(pendingDelete || 'file')}.csv from {data.folder}.
+      </p>
+      {#if form?.action === 'deleteDocument' && form.error}
+        <p class="mt-2 text-sm text-rose-700 dark:text-rose-300" role="alert">{form.error}</p>
+      {/if}
+      <div class="mt-4 flex justify-end gap-2">
+        <button
+          class="rounded border border-zinc-300 px-3 py-1.5 text-sm text-zinc-700 dark:border-zinc-700 dark:text-zinc-300"
+          type="button"
+          data-delete-cancel
+          on:click={closeDelete}
+        >
+          Cancel
+        </button>
+        <button
+          class="rounded bg-rose-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-600 disabled:opacity-60"
+          type="submit"
+          data-delete-confirm
+          disabled={!pendingDelete}
+        >
+          Delete
+        </button>
+      </div>
+    </form>
+  </dialog>
 </div>

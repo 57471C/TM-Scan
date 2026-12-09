@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { canSeeDocument } from '../access.js';
-import { ShareError, approveDocument, loadWorkspace, openPdf } from './share.js';
+import { ShareError, approveDocument, deleteDocument, loadWorkspace, openPdf } from './share.js';
 
 const swpTemplate = {
   id: 'swp',
@@ -203,5 +203,63 @@ test('admin can approve a document that has no template without writing a csv', 
     await assert.rejects(readFile(path.join(root, 'processed', 'swp.csv')));
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('delete removes the pdf, json, and csv with the same stem from the current folder', async () => {
+  const root = await makeShare();
+  const outside = await mkdtemp(path.join(tmpdir(), 'tm-scan-outside-'));
+  try {
+    await putReview(root, 'scan.pdf', sidecar());
+    await writeFile(path.join(root, 'review', 'scan.csv'), 'swpd,doc_id,staff_id\n20261012,,1426\n');
+    await putReview(root, 'keep.pdf', sidecar({ source_file: 'keep.pdf' }));
+    await writeFile(path.join(root, 'review', 'keep.csv'), 'keep\n');
+    await writeFile(path.join(root, 'review', 'notes.csv'), 'not a document\n');
+    await writeFile(path.join(root, 'processed', 'scan.pdf'), '%PDF-1.4\n');
+    await writeFile(path.join(root, 'processed', 'scan.json'), '{}\n');
+    await writeFile(path.join(root, 'processed', 'scan.csv'), 'processed\n');
+    await writeFile(path.join(root, 'processed', 'swp.csv'), 'template\n');
+    await writeFile(path.join(outside, 'linked.csv'), 'outside\n');
+    await putReview(root, 'link.pdf', sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'link.pdf' }));
+    await symlink(path.join(outside, 'linked.csv'), path.join(root, 'review', 'link.csv'));
+    await putReview(root, 'dir.pdf', sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'dir.pdf' }));
+    await mkdir(path.join(root, 'review', 'dir.csv'));
+
+    const result = await deleteDocument({ root, folder: 'review', filename: 'scan.pdf', user: admin });
+    assert.deepEqual(result.removed.sort(), ['scan.csv', 'scan.json', 'scan.pdf']);
+    for (const name of ['scan.pdf', 'scan.json', 'scan.csv']) {
+      await assert.rejects(readFile(path.join(root, 'review', name)));
+    }
+    assert.equal(await readFile(path.join(root, 'review', 'keep.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'review', 'keep.csv'), 'utf8'), 'keep\n');
+    assert.equal(await readFile(path.join(root, 'review', 'notes.csv'), 'utf8'), 'not a document\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.csv'), 'utf8'), 'processed\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'swp.csv'), 'utf8'), 'template\n');
+    assert.equal(await readFile(path.join(outside, 'linked.csv'), 'utf8'), 'outside\n');
+
+    const unlinked = await deleteDocument({ root, folder: 'review', filename: 'link.pdf', user: admin });
+    assert.deepEqual(unlinked.removed.sort(), ['link.csv', 'link.json', 'link.pdf']);
+    await assert.rejects(lstat(path.join(root, 'review', 'link.csv')));
+    assert.equal(await readFile(path.join(outside, 'linked.csv'), 'utf8'), 'outside\n');
+
+    const directoryLeft = await deleteDocument({ root, folder: 'review', filename: 'dir.pdf', user: admin });
+    assert.deepEqual(directoryLeft.removed.sort(), ['dir.json', 'dir.pdf']);
+    assert.equal((await lstat(path.join(root, 'review', 'dir.csv'))).isDirectory(), true);
+
+    await assert.rejects(
+      deleteDocument({ root, folder: 'review', filename: '../processed/scan.pdf', user: admin }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+
+    await assert.rejects(
+      deleteDocument({ root, folder: 'review', filename: 'keep.pdf', user: staffUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    assert.equal(await readFile(path.join(root, 'review', 'keep.pdf'), 'utf8'), '%PDF-1.4\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
   }
 });

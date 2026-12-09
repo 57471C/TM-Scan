@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  ACTION_COLUMN,
   COLUMN_DEFAULTS,
   COLUMN_MAX,
   COLUMN_MIN,
@@ -8,6 +9,7 @@ import {
   PANEL_MAX,
   PANEL_MIN,
   PREVIEW_MIN,
+  SELECT_COLUMN,
   columnWidthsFrom,
   ocrLimit,
   panelLimit,
@@ -21,7 +23,7 @@ import {
 test('column widths fall back and stay inside the limits', () => {
   const fresh = columnWidthsFrom(null);
   assert.equal(fresh.filename, COLUMN_DEFAULTS.filename);
-  assert.equal(tableWidth(fresh), 920);
+  assert.equal(tableWidth(fresh), 920 + SELECT_COLUMN + ACTION_COLUMN);
 
   const stored = columnWidthsFrom({ filename: 10, status: 900, swpd: '150', doc_id: 'nope', extra: 400 });
   assert.equal(stored.filename, COLUMN_MIN);

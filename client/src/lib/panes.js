@@ -10,6 +10,8 @@ export const COLUMN_DEFAULTS = {
   processed_at: 180
 };
 
+export const SELECT_COLUMN = 40;
+export const ACTION_COLUMN = 92;
 export const COLUMN_MIN = 64;
 export const COLUMN_MAX = 520;
 export const PANEL_DEFAULT = 480;
@@ -48,7 +50,11 @@ export function columnWidthsFrom(stored) {
 }
 
 export function tableWidth(widths) {
-  return COLUMNS.reduce((sum, column) => sum + (Number(widths?.[column]) || 0), 0);
+  return (
+    SELECT_COLUMN +
+    ACTION_COLUMN +
+    COLUMNS.reduce((sum, column) => sum + (Number(widths?.[column]) || 0), 0)
+  );
 }
 
 /** Widest the preview panel can be while leaving room for the folder list and the table. */

@@ -12,7 +12,7 @@ import {
   safePdfName,
   summarizeDocument
 } from '../access.js';
-import { containedJoin, resolveOutputPath, sidecarPath } from '../paths.js';
+import { containedJoin, documentGroup, resolveOutputPath, sidecarPath } from '../paths.js';
 
 export class ShareError extends Error {
   /**
@@ -184,6 +184,35 @@ export async function openPdf(root, folder, filename, user) {
 }
 
 /**
+ * Remove one PDF and the .json and .csv with the same stem from the current folder.
+ * A missing companion is ignored. Files outside that folder are left alone.
+ * @param {{ root: string, folder: string, filename: string, user: { username: string, templates?: string[] } }} input
+ */
+export async function deleteDocument({ root, folder, filename, user }) {
+  if (!FOLDERS.includes(folder)) throw new ShareError('Document not found', 404);
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+  const pdfPath = containedJoin(root, folder, name);
+  const group = pdfPath ? documentGroup(pdfPath) : null;
+  if (!group) throw new ShareError('Document not found', 404);
+
+  const info = await realFileInside(group.pdf);
+  if (!info) throw new ShareError('Document not found', 404);
+  const read = await readSidecar(group.json);
+  const summary = summarizeDocument(name, read.sidecar, read.state);
+  if (!canSeeDocument(user, summary)) throw new ShareError('Document not found', 404);
+
+  const folderDir = path.resolve(root, folder);
+  /** @type {string[]} */
+  const removed = [];
+  for (const target of [group.csv, group.json, group.pdf]) {
+    if (await removeFolderEntry(target, folderDir)) removed.push(path.basename(target));
+  }
+  if (!removed.includes(name)) throw new ShareError('Document not found', 404);
+  return { filename: name, folder, removed };
+}
+
+/**
  * @param {string} root
  * @param {string} folder
  */
@@ -291,6 +320,33 @@ async function readSidecar(jsonPath) {
   } catch {
     return { state: 'invalid', sidecar: null, raw };
   }
+}
+
+/**
+ * Delete a regular file or a symlink that sits directly in the folder.
+ * Directories and paths that resolve outside the folder are left in place.
+ * @param {string} full
+ * @param {string} folderDir
+ */
+async function removeFolderEntry(full, folderDir) {
+  const resolved = path.resolve(full);
+  if (path.dirname(resolved) !== path.resolve(folderDir)) return false;
+  let linked;
+  try {
+    linked = await lstat(resolved);
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  if (linked.isSymbolicLink()) {
+    await unlink(resolved);
+    return true;
+  }
+  if (!linked.isFile()) return false;
+  const info = await realFileInside(resolved);
+  if (!info) return false;
+  await unlink(resolved);
+  return true;
 }
 
 /** Follow a file only when the real path is still the same directory entry. */

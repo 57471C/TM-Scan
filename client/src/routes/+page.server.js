@@ -8,7 +8,7 @@ import {
   sortedUsernames,
   tableRow
 } from '$lib/access.js';
-import { ShareError, approveDocument, loadWorkspace, shareRoot } from '$lib/server/share.js';
+import { ShareError, approveDocument, deleteDocument as removeDocument, loadWorkspace, shareRoot } from '$lib/server/share.js';
 import {
   ADMIN_COOKIE,
   ADMIN_COOKIE_VALUE,
@@ -37,7 +37,12 @@ function adminCookieOptions() {
   return { ...cookieOptions(), maxAge: 60 * 60 * 12 };
 }
 
-function noticeFor(url) {
+function noticeFor(url, folder) {
+  const deletedName = safePdfName(url.searchParams.get('deleted') || '');
+  if (deletedName) {
+    const stem = deletedName.replace(/\.pdf$/i, '');
+    return `Deleted ${stem}.pdf, ${stem}.json, and ${stem}.csv from ${folder}.`;
+  }
   const movedName = safePdfName(url.searchParams.get('moved') || '');
   if (!movedName) return null;
   if (url.searchParams.get('csv') === '0') {
@@ -86,7 +91,7 @@ export async function load({ url, cookies }) {
     usernames: sortedUsernames(users),
     documents: workspace.documents.map(tableRow),
     selected: selected ? documentDetail(folder, selected) : null,
-    notice: noticeFor(url),
+    notice: noticeFor(url, folder),
     adminUnlocked,
     adminLog,
     adminStatus: serviceStatus
@@ -148,6 +153,35 @@ export const actions = {
         error: shareError ? cause.message : 'Could not approve this document',
         filename: safePdfName(filename) || '',
         values: edits
+      });
+    }
+  },
+
+  deleteDocument: async ({ request, cookies }) => {
+    const data = await request.formData();
+    const filename = String(data.get('filename') || '');
+    const folder = String(data.get('folder') || '');
+    const open = safePdfName(String(data.get('open') || ''));
+    try {
+      const users = await loadUsers();
+      const user = resolveRequestUser(users, cookies.get(COOKIE));
+      const result = await removeDocument({
+        root: shareRoot(),
+        folder,
+        filename,
+        user
+      });
+      const params = new URLSearchParams({ folder: result.folder, deleted: result.filename });
+      if (open && open !== result.filename) params.set('doc', open);
+      throw redirect(303, `/?${params.toString()}`);
+    } catch (cause) {
+      if (isRedirect(cause)) throw cause;
+      const shareError = cause instanceof ShareError || cause?.name === 'ShareError';
+      if (!shareError) console.error(cause);
+      return fail(shareError ? cause.status || 400 : 500, {
+        action: 'deleteDocument',
+        error: shareError ? cause.message : 'Could not delete this document',
+        filename: safePdfName(filename) || ''
       });
     }
   },

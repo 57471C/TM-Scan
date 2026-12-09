@@ -34,3 +34,19 @@ export function resolveOutputPath(outputPath, templatesDir) {
 export function sidecarPath(pdfPath) {
   return pdfPath.replace(/\.pdf$/i, '.json');
 }
+
+/**
+ * The PDF, sidecar, and per-file CSV that share one stem.
+ * The companions stay in the PDF's directory.
+ * @param {string} pdfPath
+ * @returns {{ pdf: string, json: string, csv: string } | null}
+ */
+export function documentGroup(pdfPath) {
+  if (typeof pdfPath !== 'string' || !/\.pdf$/i.test(pdfPath)) return null;
+  const pdf = path.resolve(pdfPath);
+  const dir = path.dirname(pdf);
+  const json = pdf.replace(/\.pdf$/i, '.json');
+  const csv = pdf.replace(/\.pdf$/i, '.csv');
+  if (path.dirname(json) !== dir || path.dirname(csv) !== dir) return null;
+  return { pdf, json, csv };
+}
