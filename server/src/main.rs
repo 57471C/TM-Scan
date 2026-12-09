@@ -24,17 +24,35 @@ fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
 
-/// If the matched template wants a page split, split the PDF and return true
-/// (caller should not process the original further). Otherwise return false.
-async fn maybe_split(
-    path: &Path,
-    templates: &[template::Template],
-) -> Result<bool> {
-    let extracted = ocr::ocr_pdf(path).await?;
-    let Some(tpl) = template::find_match(templates, &extracted.text) else {
-        return Ok(false);
+/// Page count via pdfinfo. Returns 1 on any failure so we never split by accident.
+fn page_count(path: &Path) -> usize {
+    let output = Command::new("pdfinfo").arg(path).output();
+    let Ok(out) = output else {
+        return 1;
     };
-    if tpl.split.as_deref() != Some("page") {
+    if !out.status.success() {
+        return 1;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pages:") {
+            if let Ok(n) = rest.trim().parse::<usize>() {
+                return n;
+            }
+        }
+    }
+    1
+}
+
+/// If any template wants a page split and the PDF has more than one page,
+/// split it and return true. Caller should not process the original further.
+async fn maybe_split(path: &Path, templates: &[template::Template]) -> Result<bool> {
+    let wants_split = templates.iter().any(|t| t.split.as_deref() == Some("page"));
+    if !wants_split {
+        return Ok(false);
+    }
+    let pages = page_count(path);
+    if pages <= 1 {
         return Ok(false);
     }
 
@@ -45,7 +63,7 @@ async fn maybe_split(
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let pattern = parent.join(format!("{stem}-%d.pdf"));
 
-    tracing::info!("Splitting {:?} into pages", path);
+    tracing::info!("Splitting {:?} ({} pages) into individual files", path, pages);
     let status = Command::new("pdfseparate")
         .arg(path)
         .arg(&pattern)
@@ -54,7 +72,6 @@ async fn maybe_split(
         anyhow::bail!("pdfseparate failed for {:?}", path);
     }
 
-    // Remove the original multipage file so it isn't reprocessed
     let _ = tokio::fs::remove_file(path).await;
     tracing::info!("Split complete; original removed");
     Ok(true)
@@ -70,7 +87,6 @@ async fn process_pdf(
 ) {
     tracing::info!("Processing PDF: {:?}", path);
 
-    // If this template wants a split, do it and let the next poll pick up the pages
     match maybe_split(path, templates).await {
         Ok(true) => return,
         Ok(false) => {}
@@ -199,7 +215,6 @@ async fn main() -> Result<()> {
     }
     tracing::info!("Ready");
 
-    // Process anything already sitting in intake at startup
     tracing::info!("Checking for existing PDFs in intake...");
     if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
