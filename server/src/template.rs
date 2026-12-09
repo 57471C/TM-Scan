@@ -270,6 +270,32 @@ pub async fn append_output_csv(
     Ok(path)
 }
 
+/// Write a one-row CSV next to the PDF (same stem, .csv extension).
+/// Always written so the review UI can delete the trio together.
+pub async fn write_per_file_csv(pdf_path: &Path, sidecar: &ReviewSidecar) -> Result<PathBuf> {
+    let path = pdf_path.with_extension("csv");
+    let mut keys: Vec<&String> = sidecar.fields.keys().collect();
+    keys.sort();
+    let header = keys.iter().map(|k| csv_cell(k)).collect::<Vec<_>>().join(",");
+    let row = keys
+        .iter()
+        .map(|k| {
+            let val = sidecar
+                .fields
+                .get(*k)
+                .and_then(|f| f.value.as_deref())
+                .unwrap_or("");
+            csv_cell(val)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!("{header}\n{row}\n");
+    tokio::fs::write(&path, body)
+        .await
+        .with_context(|| format!("Failed to write per-file CSV {}", path.display()))?;
+    Ok(path)
+}
+
 fn resolve_output_path(path: &Path, templates_dir: &Path) -> PathBuf {
     let joined = if path.is_absolute() {
         path.to_path_buf()
