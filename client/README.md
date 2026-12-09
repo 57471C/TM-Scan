@@ -28,6 +28,17 @@ Drag the left edge of the preview panel to change its width. The PDF redraws whe
 
 The header Light and Dark buttons switch the theme. The browser remembers the theme and the pane sizes.
 
+## Admin
+
+The cog at the top right asks for a password. The password is hard-coded as `admin` for now. After it is accepted, the Admin panel can stop, build, and restart the Rust scan server and this Vite client.
+
+The buttons call the scripts in `scripts/`:
+
+- `stop-server.sh`, `start-server.sh`, `build-server.sh`, `restart-server.sh`
+- `stop-client.sh`, `start-client.sh`, `build-client.sh`, `restart-client.sh`
+
+Restarting the client runs `npm run dev -- --host` so the `marker` hostname keeps working. Vite stays on port 5173 unless that port is already taken, and the scripts refuse port 8080. The panel shows the script output and a short log. Stopping or restarting the Vite client disconnects the page until it comes back.
+
 ## Users
 
 `users.json` maps a username to the template ids that person can see. The `admin` user sees every document, including unmatched PDFs and PDFs with no template. Everyone else only sees documents whose `template_id` is in their list.

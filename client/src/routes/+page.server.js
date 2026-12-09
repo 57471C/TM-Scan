@@ -9,6 +9,14 @@ import {
   tableRow
 } from '$lib/access.js';
 import { ShareError, approveDocument, loadWorkspace, shareRoot } from '$lib/server/share.js';
+import {
+  ADMIN_COOKIE,
+  ADMIN_COOKIE_VALUE,
+  adminStatus,
+  passwordMatches,
+  readAdminLog,
+  runAdminOp
+} from '$lib/server/admin.js';
 import { loadUsers, resolveRequestUser } from '$lib/server/users.js';
 
 const COOKIE = 'tm_scan_user';
@@ -23,6 +31,10 @@ function cookieOptions() {
     secure: false,
     maxAge: 60 * 60 * 24 * 30
   };
+}
+
+function adminCookieOptions() {
+  return { ...cookieOptions(), maxAge: 60 * 60 * 12 };
 }
 
 function noticeFor(url) {
@@ -49,6 +61,16 @@ export async function load({ url, cookies }) {
   const selected = requestedDoc
     ? workspace.documents.find((doc) => doc.filename === requestedDoc) || null
     : null;
+  const adminUnlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
+  let adminLog = '';
+  let serviceStatus = '';
+  if (adminUnlocked) {
+    try {
+      [adminLog, serviceStatus] = await Promise.all([readAdminLog(), adminStatus()]);
+    } catch (cause) {
+      serviceStatus = cause?.message || 'Could not read service status';
+    }
+  }
 
   return {
     root: workspace.root,
@@ -64,7 +86,10 @@ export async function load({ url, cookies }) {
     usernames: sortedUsernames(users),
     documents: workspace.documents.map(tableRow),
     selected: selected ? documentDetail(folder, selected) : null,
-    notice: noticeFor(url)
+    notice: noticeFor(url),
+    adminUnlocked,
+    adminLog,
+    adminStatus: serviceStatus
   };
 }
 
@@ -123,6 +148,49 @@ export const actions = {
         error: shareError ? cause.message : 'Could not approve this document',
         filename: safePdfName(filename) || '',
         values: edits
+      });
+    }
+  },
+
+  unlockAdmin: async ({ request, cookies }) => {
+    const data = await request.formData();
+    const password = String(data.get('password') || '');
+    if (!passwordMatches(password)) return fail(401, { action: 'unlockAdmin', error: 'Wrong password' });
+    cookies.set(ADMIN_COOKIE, ADMIN_COOKIE_VALUE, adminCookieOptions());
+    return { action: 'unlockAdmin', unlocked: true };
+  },
+
+  lockAdmin: async ({ cookies }) => {
+    cookies.delete(ADMIN_COOKIE, { path: '/', secure: false });
+    return { action: 'lockAdmin', unlocked: false };
+  },
+
+  adminControl: async ({ request, cookies }) => {
+    if (cookies.get(ADMIN_COOKIE) !== ADMIN_COOKIE_VALUE) {
+      return fail(401, { action: 'adminControl', error: 'Admin locked' });
+    }
+    const data = await request.formData();
+    const op = String(data.get('op') || '');
+    try {
+      const result = await runAdminOp(op);
+      if (!result.ok) {
+        return fail(500, {
+          action: 'adminControl',
+          op,
+          error: 'The script failed',
+          output: result.output
+        });
+      }
+      return { action: 'adminControl', op, ok: true, output: result.output };
+    } catch (cause) {
+      if (cause?.message === 'Unknown admin action') {
+        return fail(400, { action: 'adminControl', op, error: 'Unknown admin action' });
+      }
+      return fail(500, {
+        action: 'adminControl',
+        op,
+        error: cause?.message || 'Admin action failed',
+        output: cause?.output || ''
       });
     }
   }

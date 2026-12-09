@@ -5,3 +5,4 @@
 node_modules/
 .svelte-kit/
 /client/build/
+scripts/logs/

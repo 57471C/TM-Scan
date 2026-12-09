@@ -1,0 +1,215 @@
+# Shared helpers for the TM-Scan service scripts. Source this file; do not execute it.
+shopt -s nullglob
+
+if [[ -z "${TM_SCAN_ROOT:-}" ]]; then
+  TM_SCAN_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+fi
+
+LOG_DIR=${TM_SCAN_LOG_DIR:-"$TM_SCAN_ROOT/scripts/logs"}
+CLIENT_DIR="$TM_SCAN_ROOT/client"
+SERVER_DIR="$TM_SCAN_ROOT/server"
+SERVER_BIN="$SERVER_DIR/target/release/tm-scan"
+FORBIDDEN_PORT=8080
+PREFERRED_PORT=5173
+
+dry_run() {
+  [[ "${TM_SCAN_DRY_RUN:-}" == "1" ]]
+}
+
+log_line() {
+  local line
+  line="$(date -Iseconds) $*"
+  mkdir -p "$LOG_DIR"
+  printf '%s\n' "$line" >> "$LOG_DIR/admin.log"
+  printf '%s\n' "$line"
+}
+
+refuse_forbidden_port() {
+  if [[ "$1" == "$FORBIDDEN_PORT" ]]; then
+    echo "Refusing port ${FORBIDDEN_PORT}." >&2
+    exit 1
+  fi
+}
+
+port_listening() {
+  lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+}
+
+# Prefer 5173. If it is busy, use the next free port in 5173-5199. Never 8080.
+choose_client_port() {
+  local requested=${1:-$PREFERRED_PORT}
+  local port
+  refuse_forbidden_port "$requested"
+  if ! port_listening "$requested"; then
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  for port in $(seq 5173 5199); do
+    if [[ "$port" == "$FORBIDDEN_PORT" ]]; then
+      continue
+    fi
+    if ! port_listening "$port"; then
+      printf '%s\n' "$port"
+      return 0
+    fi
+  done
+  echo "No free port for the Vite client." >&2
+  return 1
+}
+
+server_pids() {
+  local dir pid exe
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    exe=$(readlink "$dir/exe" 2>/dev/null || true)
+    case "$exe" in
+      "$SERVER_DIR"/target/*/tm-scan) printf '%s\n' "$pid" ;;
+    esac
+  done
+}
+
+client_pids() {
+  local dir pid cmd cwd
+  for dir in /proc/[0-9]*; do
+    pid=${dir#/proc/}
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+    cmd=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null || true)
+    [[ -z "$cmd" ]] && continue
+    # Port 8080 belongs to another app. Never select it.
+    if [[ "$cmd" == *"--port 8080"* || "$cmd" == *"--port=8080"* || "$cmd" == *":8080"* ]]; then
+      continue
+    fi
+    if [[ "$cmd" == *"/LS-Marker/"* || "$cmd" == *"/LS-Marker "* ]]; then
+      continue
+    fi
+    cwd=$(readlink "$dir/cwd" 2>/dev/null || true)
+    if [[ "$cmd" == *"$CLIENT_DIR"* && "$cmd" == *"vite"* ]]; then
+      printf '%s\n' "$pid"
+    elif [[ "$cwd" == "$CLIENT_DIR" && "$cmd" == *"vite"* ]]; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+join_pids() {
+  awk 'NF && !seen[$1]++ { if (out) out = out "," $1; else out = $1 } END { printf "%s", out }'
+}
+
+kill_pids() {
+  local signal=$1
+  local pid
+  shift
+  while read -r pid; do
+    [[ -z "$pid" ]] && continue
+    kill "$signal" "$pid" 2>/dev/null || true
+  done
+}
+
+stop_server() {
+  local pids
+  pids=$(server_pids | join_pids)
+  if [[ -z "$pids" ]]; then
+    log_line "stop-server: not running"
+    return 0
+  fi
+  if dry_run; then
+    log_line "stop-server: dry-run pids=$pids"
+    return 0
+  fi
+  server_pids | kill_pids -TERM
+  sleep 0.4
+  server_pids | kill_pids -KILL
+  log_line "stop-server: stopped pids=$pids"
+}
+
+start_server() {
+  local pids
+  pids=$(server_pids | join_pids)
+  if [[ -n "$pids" ]]; then
+    log_line "start-server: already running pids=$pids"
+    return 0
+  fi
+  if [[ ! -x "$SERVER_BIN" ]]; then
+    log_line "start-server: missing $SERVER_BIN"
+    echo "Release binary missing. Build the Rust server first." >&2
+    return 1
+  fi
+  if dry_run; then
+    log_line "start-server: dry-run command=$SERVER_BIN"
+    return 0
+  fi
+  mkdir -p "$LOG_DIR"
+  (
+    cd "$SERVER_DIR"
+    setsid nohup "$SERVER_BIN" >> "$LOG_DIR/server.log" 2>&1 < /dev/null &
+    printf '%s\n' "$!" > "$LOG_DIR/server.pid"
+    log_line "start-server: started pid=$!"
+  )
+}
+
+build_server() {
+  if dry_run; then
+    log_line "build-server: dry-run cargo build --release"
+    return 0
+  fi
+  (cd "$SERVER_DIR" && cargo build --release)
+  log_line "build-server: built $SERVER_BIN"
+}
+
+stop_client() {
+  local pids left i
+  pids=$(client_pids | join_pids)
+  if [[ -z "$pids" ]]; then
+    log_line "stop-client: not running"
+    return 0
+  fi
+  if dry_run; then
+    log_line "stop-client: dry-run pids=$pids"
+    return 0
+  fi
+  client_pids | kill_pids -TERM
+  for i in $(seq 1 20); do
+    left=$(client_pids | join_pids)
+    [[ -z "$left" ]] && break
+    sleep 0.2
+  done
+  if [[ -n "${left:-}" ]]; then
+    client_pids | kill_pids -KILL
+  fi
+  log_line "stop-client: stopped pids=$pids"
+}
+
+start_client() {
+  local pids port
+  pids=$(client_pids | join_pids)
+  if [[ -n "$pids" ]]; then
+    if dry_run; then
+      log_line "start-client: dry-run already running pids=$pids command=npm run dev -- --host --port ${PREFERRED_PORT} --strictPort"
+      return 0
+    fi
+    log_line "start-client: already running pids=$pids"
+    return 0
+  fi
+  port=$(choose_client_port "${1:-$PREFERRED_PORT}")
+  refuse_forbidden_port "$port"
+  if dry_run; then
+    log_line "start-client: dry-run command=npm run dev -- --host --port ${port} --strictPort"
+    return 0
+  fi
+  mkdir -p "$LOG_DIR"
+  (
+    cd "$CLIENT_DIR"
+    setsid nohup npm run dev -- --host --port "$port" --strictPort >> "$LOG_DIR/client.log" 2>&1 < /dev/null &
+    printf '%s\n' "$!" > "$LOG_DIR/client.pid"
+    log_line "start-client: started pid=$! port=$port command=npm run dev -- --host --port ${port} --strictPort"
+  )
+}
+
+build_client() {
+  if dry_run; then
+    log_line "build-client: dry-run npm run build"
+    return 0
+  fi
+  (cd "$CLIENT_DIR" && npm run build)
+  log_line "build-client: built"
+}

@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
   import { workspaceHref } from '$lib/access.js';
+  import AdminGate from '$lib/AdminGate.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
   import {
     COLUMNS,
@@ -336,6 +337,7 @@
     </div>
     <div class="flex items-center gap-3">
       <p class="hidden max-w-md truncate text-xs text-zinc-500 sm:block" title={data.root}>{data.root}</p>
+      <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
       <div class="flex overflow-hidden rounded border border-zinc-300 dark:border-zinc-700" role="group" aria-label="Color theme">
         <button class="theme-choice" type="button" data-theme="light" aria-pressed={theme === 'light'} on:click={() => setTheme('light')}>
           Light
