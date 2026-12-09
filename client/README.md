@@ -20,7 +20,7 @@ TM_SCAN_ROOT=/mnt/k_drive/Temp/TM-Scan npm run dev -- --host
 
 ## Workspace
 
-The sidebar lists intake, review, exceptions, processed, and templates. The table columns are a checkbox, filename, template, status, staff_id, doc_id, swpd, processed_at, and actions. The header checkbox selects or clears every visible row. Select a row to open the PDF, its sidecar fields, and the OCR text. Delete asks for confirmation, then removes that PDF plus the `.json` and `.csv` with the same name from the current folder.
+The sidebar lists intake, review, exceptions, processed, and templates. The table columns are a checkbox, filename, template, status, staff_id, doc_id, swpd, processed_at, and actions. The header checkbox selects or clears every visible row. Select a row to open the PDF, its sidecar fields, and the OCR text. When rows are checked, Delete selected removes each of those PDFs plus the `.json` and `.csv` with the same name, after a confirmation. The row Delete button still does that for one file. The preview draws a light box over template anchor text such as `SWPD:` when the PDF text layer has a position for it, and uses a bottom-left placeholder when it does not.
 
 Drag the right edge of a column header to resize that column. Double-click the edge to reset it. With the edge focused, the left and right arrow keys nudge the width.
 

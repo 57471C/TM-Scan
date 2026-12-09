@@ -154,7 +154,11 @@ export function parseTemplate(data) {
   const fields = Array.isArray(record.fields)
     ? record.fields.flatMap((field) => {
         if (!field || typeof field.name !== 'string' || !safeFieldName(field.name)) return [];
-        return [{ name: field.name, required: Boolean(field.required) }];
+        return [{
+          name: field.name,
+          required: Boolean(field.required),
+          anchor: typeof field.anchor === 'string' ? field.anchor : ''
+        }];
       })
     : [];
   const output = record.output && typeof record.output === 'object' ? record.output : {};
@@ -219,15 +223,16 @@ export function orderFields(fieldList, templateFields) {
   const ordered = [];
   for (const field of templateFields || []) {
     const existing = byName.get(field.name);
+    const anchor = typeof field.anchor === 'string' ? field.anchor : '';
     ordered.push(
       existing
-        ? { ...existing, required: Boolean(field.required) }
-        : { name: field.name, value: null, confidence: null, required: Boolean(field.required) }
+        ? { ...existing, required: Boolean(field.required), anchor }
+        : { name: field.name, value: null, confidence: null, required: Boolean(field.required), anchor }
     );
     byName.delete(field.name);
   }
   for (const field of byName.values()) {
-    ordered.push({ ...field, required: false });
+    ordered.push({ ...field, required: false, anchor: field.anchor || '' });
   }
   return ordered;
 }

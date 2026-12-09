@@ -8,7 +8,7 @@ import {
   sortedUsernames,
   tableRow
 } from '$lib/access.js';
-import { ShareError, approveDocument, deleteDocument as removeDocument, loadWorkspace, shareRoot } from '$lib/server/share.js';
+import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace, shareRoot } from '$lib/server/share.js';
 import {
   ADMIN_COOKIE,
   ADMIN_COOKIE_VALUE,
@@ -38,6 +38,12 @@ function adminCookieOptions() {
 }
 
 function noticeFor(url, folder) {
+  const deletedCount = Number(url.searchParams.get('deletedCount') || '');
+  if (Number.isInteger(deletedCount) && deletedCount > 1) {
+    const failed = Number(url.searchParams.get('deleteFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be deleted.` : '';
+    return `Deleted ${deletedCount} documents from ${folder}. Each PDF, JSON, and CSV was removed.${extra}`;
+  }
   const deletedName = safePdfName(url.searchParams.get('deleted') || '');
   if (deletedName) {
     const stem = deletedName.replace(/\.pdf$/i, '');
@@ -159,20 +165,23 @@ export const actions = {
 
   deleteDocument: async ({ request, cookies }) => {
     const data = await request.formData();
-    const filename = String(data.get('filename') || '');
+    const filenames = data.getAll('filename').map((value) => String(value));
     const folder = String(data.get('folder') || '');
     const open = safePdfName(String(data.get('open') || ''));
     try {
       const users = await loadUsers();
       const user = resolveRequestUser(users, cookies.get(COOKIE));
-      const result = await removeDocument({
+      const result = await removeDocuments({
         root: shareRoot(),
         folder,
-        filename,
+        filenames,
         user
       });
-      const params = new URLSearchParams({ folder: result.folder, deleted: result.filename });
-      if (open && open !== result.filename) params.set('doc', open);
+      const params = new URLSearchParams({ folder: result.folder });
+      if (result.removed.length === 1) params.set('deleted', result.removed[0]);
+      else params.set('deletedCount', String(result.removed.length));
+      if (result.failed.length > 0) params.set('deleteFailed', String(result.failed.length));
+      if (open && !result.removed.includes(open)) params.set('doc', open);
       throw redirect(303, `/?${params.toString()}`);
     } catch (cause) {
       if (isRedirect(cause)) throw cause;
@@ -181,7 +190,7 @@ export const actions = {
       return fail(shareError ? cause.status || 400 : 500, {
         action: 'deleteDocument',
         error: shareError ? cause.message : 'Could not delete this document',
-        filename: safePdfName(filename) || ''
+        filename: safePdfName(filenames[0] || '') || ''
       });
     }
   },

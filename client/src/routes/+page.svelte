@@ -105,8 +105,8 @@
 
   /** @type {string[]} */
   let checked = [];
-  /** @type {string} */
-  let pendingDelete = '';
+  /** @type {string[]} */
+  let pendingNames = [];
   /** @type {HTMLDialogElement | null} */
   let deleteDialog = null;
   /** @type {HTMLInputElement | null} */
@@ -134,12 +134,17 @@
 
   /** @param {string} filename */
   function askDelete(filename) {
-    pendingDelete = filename;
+    pendingNames = [filename];
     deleteDialog?.showModal();
   }
 
+  function askDeleteSelected() {
+    pendingNames = visibleNames.filter((name) => checked.includes(name));
+    if (pendingNames.length > 0) deleteDialog?.showModal();
+  }
+
   function closeDelete() {
-    pendingDelete = '';
+    pendingNames = [];
     if (deleteDialog?.open) deleteDialog.close();
   }
 
@@ -469,7 +474,18 @@
     <main class="min-h-[16rem] min-w-0 flex-1 overflow-auto">
       <div class="flex items-baseline justify-between gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
         <h2 class="text-sm font-medium text-zinc-800 dark:text-zinc-200">{data.folder}</h2>
-        <p class="text-xs tabular-nums text-zinc-500">
+        <div class="flex items-center gap-3">
+          {#if selectedCount > 0}
+            <button
+              class="rounded border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
+              type="button"
+              data-delete-selected
+              on:click={askDeleteSelected}
+            >
+              Delete selected
+            </button>
+          {/if}
+          <p class="text-xs tabular-nums text-zinc-500">
           {data.documents.length}
           {data.documents.length === 1 ? 'PDF' : 'PDFs'}
           <span data-selected-count={selectedCount}>
@@ -482,7 +498,8 @@
           {:else if activeFolder?.error}
             · {activeFolder.error}
           {/if}
-        </p>
+          </p>
+        </div>
       </div>
 
       <table class="border-collapse text-sm" style="width: {tableWidth(columnWidths)}px; table-layout: fixed">
@@ -677,7 +694,7 @@
           <div class="min-h-0 flex-1 overflow-auto px-4 pb-3 pt-2">
             {#if layoutReady}
               {#key `${data.folder}:${data.selected.filename}:${previewRender}`}
-                <PdfPreview src={data.selected.pdfUrl} />
+                <PdfPreview src={data.selected.pdfUrl} marks={data.selected.fields} />
               {/key}
             {:else}
               <p class="px-2 py-6 text-center text-sm text-zinc-500">Rendering PDF…</p>
@@ -804,25 +821,41 @@
     class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-lg border border-zinc-200 bg-white p-4 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
     aria-labelledby="delete-title"
     data-delete-dialog
-    on:close={() => (pendingDelete = '')}
+    on:close={() => (pendingNames = [])}
   >
     <form
       method="POST"
       action="?/deleteDocument"
       use:enhance={() => {
+        const many = pendingNames.length > 1;
         return async ({ result, update }) => {
-          if (result.type !== 'failure') closeDelete();
+          if (result.type !== 'failure') {
+            if (many) checked = [];
+            closeDelete();
+          }
           await update();
         };
       }}
     >
       <input type="hidden" name="folder" value={data.folder} />
-      <input type="hidden" name="filename" value={pendingDelete} />
+      {#each pendingNames as name}
+        <input type="hidden" name="filename" value={name} />
+      {/each}
       <input type="hidden" name="open" value={data.selected?.filename || ''} />
-      <h2 id="delete-title" class="text-sm font-semibold">Delete {pendingDelete || 'this PDF'}?</h2>
+      <h2 id="delete-title" class="text-sm font-semibold">
+        {#if pendingNames.length > 1}
+          Delete {pendingNames.length} selected PDFs?
+        {:else}
+          Delete {pendingNames[0] || 'this PDF'}?
+        {/if}
+      </h2>
       <p class="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
-        This removes {fileStem(pendingDelete || 'file')}.pdf, {fileStem(pendingDelete || 'file')}.json, and
-        {fileStem(pendingDelete || 'file')}.csv from {data.folder}.
+        {#if pendingNames.length > 1}
+          This removes the PDF, JSON, and CSV for each selected file from {data.folder}.
+        {:else}
+          This removes {fileStem(pendingNames[0] || 'file')}.pdf, {fileStem(pendingNames[0] || 'file')}.json, and
+          {fileStem(pendingNames[0] || 'file')}.csv from {data.folder}.
+        {/if}
       </p>
       {#if form?.action === 'deleteDocument' && form.error}
         <p class="mt-2 text-sm text-rose-700 dark:text-rose-300" role="alert">{form.error}</p>
@@ -840,7 +873,7 @@
           class="rounded bg-rose-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-600 disabled:opacity-60"
           type="submit"
           data-delete-confirm
-          disabled={!pendingDelete}
+          disabled={pendingNames.length === 0}
         >
           Delete
         </button>

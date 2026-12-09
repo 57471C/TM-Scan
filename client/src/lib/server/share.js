@@ -213,6 +213,40 @@ export async function deleteDocument({ root, folder, filename, user }) {
 }
 
 /**
+ * Delete every selected PDF and the JSON and CSV with the same stem.
+ * Files the user cannot see are skipped and reported. Other files stay.
+ * @param {{ root: string, folder: string, filenames: string[], user: { username: string, templates?: string[] } }} input
+ */
+export async function deleteDocuments({ root, folder, filenames, user }) {
+  /** @type {string[]} */
+  const unique = [];
+  const seen = new Set();
+  for (const raw of filenames || []) {
+    const name = safePdfName(String(raw || ''));
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  if (unique.length === 0) throw new ShareError('Choose a document to delete');
+  if (unique.length > 200) throw new ShareError('Too many documents selected');
+
+  /** @type {string[]} */
+  const removed = [];
+  /** @type {string[]} */
+  const failed = [];
+  for (const name of unique) {
+    try {
+      const result = await deleteDocument({ root, folder, filename: name, user });
+      removed.push(result.filename);
+    } catch {
+      failed.push(name);
+    }
+  }
+  if (removed.length === 0) throw new ShareError('Document not found', 404);
+  return { folder, removed, failed };
+}
+
+/**
  * @param {string} root
  * @param {string} folder
  */

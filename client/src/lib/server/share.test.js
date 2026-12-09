@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { canSeeDocument } from '../access.js';
-import { ShareError, approveDocument, deleteDocument, loadWorkspace, openPdf } from './share.js';
+import { ShareError, approveDocument, deleteDocument, deleteDocuments, loadWorkspace, openPdf } from './share.js';
 
 const swpTemplate = {
   id: 'swp',
@@ -261,5 +261,37 @@ test('delete removes the pdf, json, and csv with the same stem from the current 
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('delete selected removes each chosen pdf, json, and csv', async () => {
+  const root = await makeShare();
+  try {
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      await putReview(root, `${name}.pdf`, sidecar({ source_file: `${name}.pdf` }));
+      await writeFile(path.join(root, 'review', `${name}.csv`), `${name}\n`);
+    }
+    await writeFile(path.join(root, 'review', 'notes.csv'), 'leave\n');
+    await writeFile(path.join(root, 'processed', 'alpha.pdf'), '%PDF-1.4\n');
+    await writeFile(path.join(root, 'processed', 'alpha.csv'), 'processed\n');
+
+    const result = await deleteDocuments({
+      root,
+      folder: 'review',
+      filenames: ['alpha.pdf', 'beta.pdf', 'alpha.pdf', '../processed/alpha.pdf'],
+      user: admin
+    });
+    assert.deepEqual(result.removed, ['alpha.pdf', 'beta.pdf']);
+    assert.deepEqual(result.failed, []);
+    for (const name of ['alpha.pdf', 'alpha.json', 'alpha.csv', 'beta.pdf', 'beta.json', 'beta.csv']) {
+      await assert.rejects(readFile(path.join(root, 'review', name)));
+    }
+    assert.equal(await readFile(path.join(root, 'review', 'gamma.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'review', 'gamma.csv'), 'utf8'), 'gamma\n');
+    assert.equal(await readFile(path.join(root, 'review', 'notes.csv'), 'utf8'), 'leave\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'alpha.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'alpha.csv'), 'utf8'), 'processed\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
