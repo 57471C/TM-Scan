@@ -4,6 +4,7 @@
   "classification": {
     "keywords": ["SWPD:"]
   },
+  "split": "page",
   "fields": [
     {
       "name": "swpd",
