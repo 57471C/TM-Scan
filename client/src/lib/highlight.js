@@ -1,15 +1,48 @@
 /**
- * Semi-transparent boxes over template anchors and extracted values.
- * Coordinates are percentages of the rendered page. A missing text layer
- * falls back to a sticker-sized box at the bottom left.
+ * Semi-transparent boxes over extracted sticker values.
+ * Each box is one pdf.js text item (transform, width, height), scaled with
+ * the same viewport that draws the canvas. A missing text layer falls back
+ * to a sticker-sized box at the bottom left.
  */
 
 /** @typedef {{ str?: string, transform?: number[], width?: number, height?: number }} TextItem */
-/** @typedef {{ width: number, height: number, convertToViewportRectangle: (rect: number[]) => number[] }} PageViewport */
-/** @typedef {{ left: number, top: number, width: number, height: number, label: string, placeholder: boolean }} MatchBox */
+/** @typedef {{ width: number, height: number, scale?: number, convertToViewportRectangle?: (rect: number[]) => number[] }} PageViewport */
+/** @typedef {{ left: number, top: number, width: number, height: number, label: string, field: string, fill: string, border: string, placeholder: boolean }} MatchBox */
+
+const FIELD_STYLES = {
+  swpd: { fill: 'rgba(250, 204, 21, 0.4)', border: 'rgba(202, 138, 4, 0.9)' },
+  staff_id: { fill: 'rgba(147, 197, 253, 0.45)', border: 'rgba(37, 99, 235, 0.85)' },
+  doc_id: { fill: 'rgba(134, 239, 172, 0.45)', border: 'rgba(22, 163, 74, 0.85)' }
+};
+
+const FALLBACK_STYLE = { fill: 'rgba(253, 230, 138, 0.35)', border: 'rgba(217, 119, 6, 0.75)' };
+
+/**
+ * @param {string | null | undefined} name
+ */
+export function fieldStyle(name) {
+  const key = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (key === 'swpd' || key === 'date') return FIELD_STYLES.swpd;
+  if (key === 'staff_id' || key === 'staffid' || key === 'staff') return FIELD_STYLES.staff_id;
+  if (key === 'doc_id' || key === 'docid') return FIELD_STYLES.doc_id;
+  return FALLBACK_STYLE;
+}
 
 export function placeholderBox() {
-  return { left: 4, top: 78, width: 42, height: 16, label: 'sticker', placeholder: true };
+  return {
+    left: 4,
+    top: 78,
+    width: 42,
+    height: 16,
+    label: 'sticker',
+    field: '',
+    fill: 'rgba(250, 204, 21, 0.28)',
+    border: 'rgba(202, 138, 4, 0.7)',
+    placeholder: true
+  };
 }
 
 /**
@@ -39,107 +72,190 @@ export function needlesFromFields(fields) {
 }
 
 /**
+ * Resolve when the text layer has finished layout.
+ * pdf.js TextLayer.render() does not emit the viewer event, so a resolved
+ * render dispatches `textlayerrendered` on `target`. An event that arrives
+ * first also unblocks drawing.
+ * @param {EventTarget & { dataset?: Record<string, string> }} target
+ * @param {Promise<unknown>} renderPromise
+ */
+export function whenTextLayerRendered(target, renderPromise) {
+  if (target?.dataset?.textLayerRendered === 'true') return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      target.removeEventListener('textlayerrendered', onEvent);
+      if (error) {
+        reject(error);
+        return;
+      }
+      if (target.dataset) target.dataset.textLayerRendered = 'true';
+      resolve();
+    };
+    const onEvent = (event) => finish(event?.detail?.error || null);
+    target.addEventListener('textlayerrendered', onEvent);
+    Promise.resolve(renderPromise).then(
+      () => {
+        if (settled) return;
+        target.dispatchEvent(new CustomEvent('textlayerrendered'));
+      },
+      (error) => {
+        if (settled) return;
+        target.dispatchEvent(new CustomEvent('textlayerrendered', { detail: { error } }));
+      }
+    );
+  });
+}
+
+/**
  * @param {TextItem[] | null | undefined} items
  * @param {PageViewport | null | undefined} viewport
  * @param {Array<{ name?: string, anchor?: string, value?: unknown }> | null | undefined} fields
  * @returns {MatchBox[]}
  */
 export function matchBoxes(items, viewport, fields) {
-  const needles = needlesFromFields(fields);
-  if (!viewport || !items?.length || needles.length === 0) return [];
-  /** @type {{ item: TextItem, start: number }[]} */
-  const runs = [];
-  let text = '';
-  for (const item of items) {
-    const str = typeof item?.str === 'string' ? item.str : '';
-    if (!str) continue;
-    runs.push({ item, start: text.length });
-    text += str;
-  }
-  const hay = text.toLowerCase();
+  if (!viewport || !(viewport.width > 0) || !(viewport.height > 0) || !items?.length) return [];
+  const usable = items.filter((item) => typeof item?.str === 'string' && item.str.trim());
   /** @type {MatchBox[]} */
   const boxes = [];
-  for (const needle of needles) {
-    const query = needle.text.toLowerCase();
-    let from = 0;
-    while (from < hay.length && boxes.length < 24) {
-      const at = hay.indexOf(query, from);
-      if (at < 0) break;
-      const rect = spanPdfRect(runs, at, at + query.length);
-      if (rect) boxes.push(percentBox(viewport, rect, needle.label));
-      from = at + query.length;
-    }
+  for (const field of fields || []) {
+    if (!field || typeof field !== 'object' || boxes.length >= 24) continue;
+    const name = typeof field.name === 'string' && field.name ? field.name : 'field';
+    const anchorText = typeof field.anchor === 'string' ? field.anchor.trim() : '';
+    const value = field.value == null ? '' : String(field.value).trim();
+    const anchorItem = anchorText.length >= 2 ? smallestMatch(usable, anchorText, null) : null;
+    const query = value.length >= 2 ? value : anchorText.length >= 2 ? anchorText : '';
+    if (!query) continue;
+    const kind = value.length >= 2 ? 'value' : 'anchor';
+    const item = smallestMatch(usable, query, kind === 'value' ? anchorItem : null);
+    if (!item) continue;
+    const rect = itemPdfRect(item);
+    if (!rect) continue;
+    const box = percentBox(viewport, rect, name, kind);
+    if (box) boxes.push(box);
   }
   return boxes;
 }
 
 /**
- * @param {{ item: TextItem, start: number }[]} runs
- * @param {number} start
- * @param {number} end
+ * Short values such as "32" also occur outside the sticker. Prefer items
+ * near the template anchor, then the smallest of those.
+ * @param {TextItem[]} items
+ * @param {string} query
+ * @param {TextItem | null} anchor
  */
-function spanPdfRect(runs, start, end) {
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  let any = false;
-  for (const run of runs) {
-    const str = run.item.str || '';
-    const runEnd = run.start + str.length;
-    if (runEnd <= start || run.start >= end) continue;
-    const localStart = Math.max(0, start - run.start);
-    const localEnd = Math.min(str.length, end - run.start);
-    const rect = itemSliceRect(run.item, localStart, localEnd);
-    if (!rect) continue;
-    any = true;
-    minX = Math.min(minX, rect[0]);
-    minY = Math.min(minY, rect[1]);
-    maxX = Math.max(maxX, rect[2]);
-    maxY = Math.max(maxY, rect[3]);
+function smallestMatch(items, query, anchor) {
+  const needle = query.toLowerCase();
+  /** @type {TextItem[]} */
+  let hits = [];
+  for (const item of items) {
+    if (!item.str.toLowerCase().includes(needle)) continue;
+    if (!itemPdfRect(item)) continue;
+    hits.push(item);
   }
-  if (!any) return null;
-  return [minX, minY, maxX, maxY];
+  if (!hits.length) return null;
+  const anchorPoint = anchor ? pointOf(anchor) : null;
+  if (anchor && anchorPoint) {
+    const reach = Math.max(120, Math.abs(Number(anchor.height) || 0) * 8);
+    const near = hits.filter((item) => {
+      const point = pointOf(item);
+      return point != null && Math.hypot(point.x - anchorPoint.x, point.y - anchorPoint.y) <= reach;
+    });
+    if (near.length) hits = near;
+  }
+  hits.sort((a, b) => {
+    const areaDelta = itemArea(a) - itemArea(b);
+    if (Math.abs(areaDelta) > 0.01) return areaDelta;
+    return a.str.length - b.str.length;
+  });
+  return hits[0];
+}
+
+/** @param {TextItem} item */
+function itemArea(item) {
+  return Math.abs(Number(item.width) || 0) * Math.abs(Number(item.height) || 0);
+}
+
+/** @param {TextItem} item */
+function pointOf(item) {
+  const transform = item.transform;
+  if (!Array.isArray(transform) || transform.length < 6) return null;
+  const x = Number(transform[4]);
+  const y = Number(transform[5]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
 }
 
 /**
+ * Glyph bounds in PDF user space. The text matrix scale can be negative
+ * (a 180° page draws the sticker backwards), so width and height follow
+ * that direction instead of always extending up and to the right.
  * @param {TextItem} item
- * @param {number} start
- * @param {number} end
  * @returns {number[] | null}
  */
-function itemSliceRect(item, start, end) {
+function itemPdfRect(item) {
   const transform = item.transform;
   if (!Array.isArray(transform) || transform.length < 6) return null;
-  const str = item.str || '';
-  const len = Math.max(str.length, 1);
-  const width = Number(item.width);
-  const charW = Number.isFinite(width) && width > 0 ? width / len : Math.abs(Number(transform[0])) || 6;
-  const height = Number(item.height);
-  const h = Number.isFinite(height) && height > 0 ? height : Math.abs(Number(transform[3])) || 10;
-  const x = Number(transform[4]) + charW * start;
+  const x = Number(transform[4]);
   const y = Number(transform[5]);
-  const w = Math.max(charW * (end - start), 4);
-  return [x, y, x + w, y + h];
+  const width = Number(item.width);
+  const height = Number(item.height);
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  const xSign = axisSign(Number(transform[0]), Number(transform[1]));
+  const ySign = axisSign(Number(transform[3]), Number(transform[2]));
+  return [x, y, x + xSign * width, y + ySign * height];
+}
+
+/** @param {number} primary @param {number} secondary */
+function axisSign(primary, secondary) {
+  if (primary > 0) return 1;
+  if (primary < 0) return -1;
+  if (secondary > 0) return 1;
+  if (secondary < 0) return -1;
+  return 1;
 }
 
 /**
  * @param {PageViewport} viewport
  * @param {number[]} pdfRect
- * @param {string} label
- * @returns {MatchBox}
+ * @param {string} field
+ * @param {string} kind
+ * @returns {MatchBox | null}
  */
-function percentBox(viewport, pdfRect, label) {
-  const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(pdfRect);
-  const rawLeft = (Math.min(x1, x2) / viewport.width) * 100;
-  const rawTop = (Math.min(y1, y2) / viewport.height) * 100;
-  const rawWidth = (Math.abs(x2 - x1) / viewport.width) * 100;
-  const rawHeight = (Math.abs(y2 - y1) / viewport.height) * 100;
-  const left = clamp(rawLeft, 0, 99);
-  const top = clamp(rawTop, 0, 99);
-  const width = clamp(rawWidth, 1, 100 - left);
-  const height = clamp(rawHeight, 1, 100 - top);
-  return { left, top, width, height, label, placeholder: false };
+function percentBox(viewport, pdfRect, field, kind) {
+  const [x1, y1, x2, y2] = viewportRect(viewport, pdfRect);
+  const widthPx = Math.abs(x2 - x1);
+  const heightPx = Math.abs(y2 - y1);
+  if (!(widthPx > 0) || !(heightPx > 0)) return null;
+  const left = clamp((Math.min(x1, x2) / viewport.width) * 100, 0, 100);
+  const top = clamp((Math.min(y1, y2) / viewport.height) * 100, 0, 100);
+  const width = clamp((widthPx / viewport.width) * 100, 0, 100 - left);
+  const height = clamp((heightPx / viewport.height) * 100, 0, 100 - top);
+  if (!(width > 0) || !(height > 0)) return null;
+  const style = fieldStyle(field);
+  return {
+    left,
+    top,
+    width,
+    height,
+    label: `${field}:${kind}`,
+    field,
+    fill: style.fill,
+    border: style.border,
+    placeholder: false
+  };
+}
+
+/** @param {PageViewport} viewport @param {number[]} pdfRect */
+function viewportRect(viewport, pdfRect) {
+  if (typeof viewport.convertToViewportRectangle === 'function') {
+    return viewport.convertToViewportRectangle(pdfRect);
+  }
+  const scale = Number(viewport.scale) > 0 ? Number(viewport.scale) : 1;
+  const [x1, y1, x2, y2] = pdfRect;
+  return [x1 * scale, viewport.height - y2 * scale, x2 * scale, viewport.height - y1 * scale];
 }
 
 /** @param {number} value @param {number} min @param {number} max */

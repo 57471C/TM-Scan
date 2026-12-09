@@ -1,6 +1,6 @@
 <script>
   import { onMount } from 'svelte';
-  import { matchBoxes, placeholderBox } from '$lib/highlight.js';
+  import { matchBoxes, placeholderBox, whenTextLayerRendered } from '$lib/highlight.js';
 
   /** @type {string} */
   export let src;
@@ -15,6 +15,8 @@
     let alive = true;
     /** @type {{ destroy: () => void, promise: Promise<any> } | null} */
     let task = null;
+    /** @type {Array<{ cancel: () => void } | null>} */
+    const textLayers = [];
 
     (async () => {
       try {
@@ -49,7 +51,12 @@
           figure.className = 'm-0';
           const frame = document.createElement('div');
           frame.className = 'relative';
+          frame.style.setProperty('--scale-factor', String(viewport.scale));
           frame.appendChild(canvas);
+          const textLayerDiv = document.createElement('div');
+          textLayerDiv.className = 'pdf-text-layer';
+          textLayerDiv.setAttribute('aria-hidden', 'true');
+          frame.appendChild(textLayerDiv);
           figure.appendChild(frame);
           if (pdf.numPages > 1) {
             const caption = document.createElement('figcaption');
@@ -61,6 +68,19 @@
           context.setTransform(outputScale, 0, 0, outputScale, 0, 0);
           await page.render({ canvasContext: context, viewport }).promise;
           const content = await page.getTextContent();
+          if (!alive) return;
+          let textLayer = null;
+          try {
+            textLayer = new pdfjs.TextLayer({
+              textContentSource: content,
+              container: textLayerDiv,
+              viewport
+            });
+            textLayers.push(textLayer);
+            await whenTextLayerRendered(textLayerDiv, textLayer.render());
+          } catch {
+            // The bitmap is already painted. Item coordinates still place the boxes.
+          }
           if (!alive) return;
           drawn.push({ frame, boxes: matchBoxes(content.items, viewport, marks) });
         }
@@ -79,29 +99,61 @@
 
     return () => {
       alive = false;
+      for (const layer of textLayers) layer?.cancel();
       task?.destroy();
     };
   });
 
   /**
    * @param {HTMLElement} frame
-   * @param {Array<{ left: number, top: number, width: number, height: number, label: string, placeholder: boolean }>} boxes
+   * @param {Array<{ left: number, top: number, width: number, height: number, label: string, field?: string, fill: string, border: string, placeholder: boolean }>} boxes
    */
   function paintMatches(frame, boxes) {
     for (const box of boxes) {
       const mark = document.createElement('div');
-      mark.className = 'pointer-events-none absolute rounded-sm border border-amber-500/70 bg-amber-300/30';
+      mark.className = 'pointer-events-none absolute rounded-sm';
       mark.style.left = `${box.left}%`;
       mark.style.top = `${box.top}%`;
       mark.style.width = `${box.width}%`;
       mark.style.height = `${box.height}%`;
+      mark.style.backgroundColor = box.fill;
+      mark.style.outline = `1px solid ${box.border}`;
+      mark.style.outlineOffset = '-1px';
       mark.dataset.matchBox = box.label;
+      mark.dataset.matchField = box.field || '';
       mark.dataset.matchPlaceholder = box.placeholder ? 'true' : 'false';
       mark.title = box.placeholder ? 'Sticker highlight' : box.label;
       frame.appendChild(mark);
     }
   }
 </script>
+
+<style>
+  :global(.pdf-text-layer) {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    line-height: 1;
+    pointer-events: none;
+    color: transparent;
+  }
+
+  :global(.pdf-text-layer span) {
+    position: absolute;
+    white-space: pre;
+    color: transparent;
+    transform-origin: 0 0;
+  }
+
+  :global(.hiddenCanvasElement) {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 0;
+    height: 0;
+    display: none;
+  }
+</style>
 
 <div class="rounded border border-zinc-300 bg-zinc-100 p-2 dark:border-zinc-800 dark:bg-zinc-950" data-pdf-status={status} aria-busy={status === 'loading'}>
   {#if status === 'loading'}

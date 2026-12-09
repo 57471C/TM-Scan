@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { matchBoxes, needlesFromFields, placeholderBox } from './highlight.js';
+import { fieldStyle, matchBoxes, needlesFromFields, placeholderBox, whenTextLayerRendered } from './highlight.js';
 
 const viewport = {
+  scale: 1,
   width: 300,
   height: 400,
   convertToViewportRectangle(rect) {
     const [x1, y1, x2, y2] = rect;
-    return [x1, 400 - y2, x2, 400 - y1];
+    const scale = 1;
+    return [x1 * scale, 400 - y2 * scale, x2 * scale, 400 - y1 * scale];
   }
 };
 
@@ -22,27 +24,85 @@ test('needles come from anchors and extracted values', () => {
   );
 });
 
-test('matched sticker text is boxed from the text-layer position', () => {
+test('the smallest text item that contains the value is boxed at its own bounds', () => {
   const boxes = matchBoxes(
     [
-      {
-        str: 'SWPD: 20261012',
-        transform: [12, 0, 0, 12, 20, 40],
-        width: 112,
-        height: 12
-      }
+      { str: 'SWPD: 20261012', transform: [12, 0, 0, 12, 20, 40], width: 140, height: 12 },
+      { str: '20261012', transform: [12, 0, 0, 12, 80, 40], width: 64, height: 12 }
     ],
     viewport,
     [{ name: 'swpd', anchor: 'SWPD:', value: '20261012' }]
   );
-  assert.equal(boxes.length, 2);
-  assert.equal(boxes.every((box) => box.placeholder === false), true);
-  assert.ok(boxes.every((box) => box.top > 70), 'sticker text sits toward the bottom of the page');
-  assert.ok(boxes[0].left < boxes[1].left);
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].label, 'swpd:value');
+  assert.equal(boxes[0].placeholder, false);
+  assert.equal(boxes[0].fill, fieldStyle('swpd').fill);
+  assert.ok(Math.abs(boxes[0].left - (80 / 300) * 100) < 0.01);
+  assert.ok(Math.abs(boxes[0].width - (64 / 300) * 100) < 0.01);
+  assert.ok(Math.abs(boxes[0].top - ((400 - (40 + 12)) / 400) * 100) < 0.01);
+  assert.ok(Math.abs(boxes[0].height - (12 / 400) * 100) < 0.01);
   assert.ok(boxes[0].width < 30);
+  assert.ok(boxes[0].height < 5);
 });
 
-test('a match split across text items still produces a box', () => {
+test('a short value uses the item nearest the anchor, not a smaller copy elsewhere', () => {
+  const boxes = matchBoxes(
+    [
+      { str: 'DoclD', transform: [-24, 0, 0, -24, 474.96, 580.08], width: 65.33, height: 24 },
+      { str: '32', transform: [-14.5, 0, 0, -14.5, 378.2, 579.8], width: 16.1, height: 14.5 },
+      { str: '32', transform: [-8, 0, 0, -8, 299.8, 821.8], width: 8.9, height: 8 }
+    ],
+    rotatedViewport(),
+    [{ name: 'doc_id', anchor: 'DoclD', value: '32' }]
+  );
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].fill, 'rgba(134, 239, 172, 0.45)');
+  const stickerLeft = ((595.2 - 378.2) / 595.2) * 100;
+  const headerLeft = ((595.2 - 299.8) / 595.2) * 100;
+  assert.ok(Math.abs(boxes[0].left - stickerLeft) < 0.2);
+  assert.ok(Math.abs(boxes[0].left - headerLeft) > 5);
+  assert.ok(Math.abs(boxes[0].width - (16.1 / 595.2) * 100) < 0.2);
+});
+
+test('rotated sticker text follows the text matrix onto the canvas', () => {
+  const boxes = matchBoxes(
+    [
+      { str: 'SWPD:', transform: [-24, 0, 0, -24, 534.24, 558], width: 78.67, height: 24 },
+      { str: '20261012', transform: [-16, 0, 0, -16, 431.52, 558.48], width: 71.17, height: 16 },
+      { str: '1426', transform: [-18, 0, 0, -18, 521.28, 580.32], width: 40.03, height: 18 },
+      { str: 'DoclD', transform: [-24, 0, 0, -24, 474.96, 580.08], width: 65.33, height: 24 },
+      { str: '32', transform: [-14.5, 0, 0, -14.5, 378.2, 579.8], width: 16.1, height: 14.5 }
+    ],
+    rotatedViewport(),
+    [
+      { name: 'swpd', anchor: 'SWPD:', value: '20261012' },
+      { name: 'staff_id', anchor: 'SWPD:', value: '1426' },
+      { name: 'doc_id', anchor: 'DoclD', value: '32' }
+    ]
+  );
+  const byField = Object.fromEntries(boxes.map((box) => [box.field, box]));
+  assert.deepEqual(Object.keys(byField).sort(), ['doc_id', 'staff_id', 'swpd']);
+  assert.equal(byField.swpd.fill, 'rgba(250, 204, 21, 0.4)');
+  assert.equal(byField.staff_id.fill, 'rgba(147, 197, 253, 0.45)');
+  assert.equal(byField.doc_id.fill, 'rgba(134, 239, 172, 0.45)');
+  assert.ok(Math.abs(byField.swpd.left - ((595.2 - 431.52) / 595.2) * 100) < 0.2);
+  assert.ok(Math.abs(byField.swpd.width - (71.17 / 595.2) * 100) < 0.2);
+  assert.ok(Math.abs(byField.swpd.top - (542.48 / 841.68) * 100) < 0.2);
+  assert.ok(Math.abs(byField.staff_id.left - ((595.2 - 521.28) / 595.2) * 100) < 0.2);
+  assert.ok(byField.swpd.width < 15);
+});
+
+test('viewport scale moves the box when the canvas size stays fixed', () => {
+  const item = { str: '20261012', transform: [10, 0, 0, 10, 30, 50], width: 40, height: 10 };
+  const fields = [{ name: 'swpd', anchor: 'SWPD:', value: '20261012' }];
+  const boxes = matchBoxes([item], { scale: 2, width: 300, height: 400 }, fields);
+  assert.ok(Math.abs(boxes[0].left - ((30 * 2) / 300) * 100) < 0.01);
+  assert.ok(Math.abs(boxes[0].top - ((400 - (50 + 10) * 2) / 400) * 100) < 0.01);
+  assert.ok(Math.abs(boxes[0].width - ((40 * 2) / 300) * 100) < 0.01);
+  assert.ok(Math.abs(boxes[0].height - ((10 * 2) / 400) * 100) < 0.01);
+});
+
+test('a value split across items is not stretched into one box', () => {
   const boxes = matchBoxes(
     [
       { str: 'SW', transform: [12, 0, 0, 12, 20, 40], width: 20, height: 12 },
@@ -51,9 +111,7 @@ test('a match split across text items still produces a box', () => {
     viewport,
     [{ name: 'swpd', anchor: 'SWPD:', value: null }]
   );
-  assert.equal(boxes.length, 1);
-  assert.equal(boxes[0].label, 'swpd:anchor');
-  assert.ok(boxes[0].width > 8);
+  assert.deepEqual(boxes, []);
 });
 
 test('missing text keeps the bottom-left placeholder', () => {
@@ -62,4 +120,51 @@ test('missing text keeps the bottom-left placeholder', () => {
   assert.equal(box.placeholder, true);
   assert.ok(box.top >= 70);
   assert.ok(box.left < 20);
+  assert.match(box.fill, /^rgba\(/);
 });
+
+test('drawing waits until textlayerrendered', async () => {
+  const target = new EventTarget();
+  let release = () => {};
+  const renderPromise = new Promise((resolve) => {
+    release = resolve;
+  });
+  let finished = false;
+  const pending = whenTextLayerRendered(target, renderPromise).then(() => {
+    finished = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(finished, false);
+  release();
+  await pending;
+  assert.equal(finished, true);
+});
+
+test('an early textlayerrendered event unblocks drawing', async () => {
+  const target = new EventTarget();
+  let release = () => {};
+  const renderPromise = new Promise((resolve) => {
+    release = resolve;
+  });
+  const pending = whenTextLayerRendered(target, renderPromise);
+  target.dispatchEvent(new CustomEvent('textlayerrendered'));
+  await pending;
+  release();
+});
+
+function rotatedViewport() {
+  const pageWidth = 595.2;
+  const pageHeight = 841.68;
+  const scale = 0.8;
+  return {
+    scale,
+    width: pageWidth * scale,
+    height: pageHeight * scale,
+    convertToViewportRectangle(rect) {
+      const map = (x, y) => [(pageWidth - x) * scale, y * scale];
+      const [x1, y1] = map(rect[0], rect[1]);
+      const [x2, y2] = map(rect[2], rect[3]);
+      return [x1, y1, x2, y2];
+    }
+  };
+}
