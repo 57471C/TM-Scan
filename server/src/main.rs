@@ -24,7 +24,6 @@ fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
 
-/// Page count via pdfinfo. Returns 1 on any failure so we never split by accident.
 fn page_count(path: &Path) -> usize {
     let output = Command::new("pdfinfo").arg(path).output();
     let Ok(out) = output else {
@@ -44,8 +43,6 @@ fn page_count(path: &Path) -> usize {
     1
 }
 
-/// If any template wants a page split and the PDF has more than one page,
-/// split it and return true. Caller should not process the original further.
 async fn maybe_split(path: &Path, templates: &[template::Template]) -> Result<bool> {
     let wants_split = templates.iter().any(|t| t.split.as_deref() == Some("page"));
     if !wants_split {
@@ -182,6 +179,11 @@ async fn process_pdf(
     match template::write_review_sidecar(&dest, &sidecar).await {
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
+    }
+    // Per-file CSV (same stem) so the UI can delete pdf+json+csv together
+    match template::write_per_file_csv(&dest, &sidecar).await {
+        Ok(csv_path) => tracing::info!("Wrote per-file CSV {:?}", csv_path),
+        Err(e) => tracing::error!("Per-file CSV failed for {:?}: {:#}", dest, e),
     }
 }
 
