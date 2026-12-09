@@ -4,14 +4,12 @@ mod template;
 
 use anyhow::Result;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use tokio::time::{sleep, Duration};
 
-const OCR_PREVIEW_CHARS: usize = 2000; // whole page for now
+const OCR_PREVIEW_CHARS: usize = 2000;
 
-/// Where a PDF goes after matching. A template match that is incomplete,
-/// below the confidence threshold, or whose CSV write failed stays in review.
-/// No template match goes to exceptions.
 fn output_place(template_matched: bool, accepted_for_processed: bool) -> &'static str {
     if accepted_for_processed {
         "processed"
@@ -26,6 +24,42 @@ fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
 
+/// If the matched template wants a page split, split the PDF and return true
+/// (caller should not process the original further). Otherwise return false.
+async fn maybe_split(
+    path: &Path,
+    templates: &[template::Template],
+) -> Result<bool> {
+    let extracted = ocr::ocr_pdf(path).await?;
+    let Some(tpl) = template::find_match(templates, &extracted.text) else {
+        return Ok(false);
+    };
+    if tpl.split.as_deref() != Some("page") {
+        return Ok(false);
+    }
+
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "page".to_string());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let pattern = parent.join(format!("{stem}-%d.pdf"));
+
+    tracing::info!("Splitting {:?} into pages", path);
+    let status = Command::new("pdfseparate")
+        .arg(path)
+        .arg(&pattern)
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("pdfseparate failed for {:?}", path);
+    }
+
+    // Remove the original multipage file so it isn't reprocessed
+    let _ = tokio::fs::remove_file(path).await;
+    tracing::info!("Split complete; original removed");
+    Ok(true)
+}
+
 async fn process_pdf(
     path: &PathBuf,
     review: &PathBuf,
@@ -35,6 +69,15 @@ async fn process_pdf(
     templates: &[template::Template],
 ) {
     tracing::info!("Processing PDF: {:?}", path);
+
+    // If this template wants a split, do it and let the next poll pick up the pages
+    match maybe_split(path, templates).await {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!("Split check failed for {:?}: {:#}", path, e);
+        }
+    }
 
     let source_file = path
         .file_name()
@@ -147,7 +190,12 @@ async fn main() -> Result<()> {
         cfg.poll_interval_secs
     );
     for t in &templates {
-        tracing::info!("  template: {} ({})", t.id, t.name);
+        tracing::info!(
+            "  template: {} ({}) split={:?}",
+            t.id,
+            t.name,
+            t.split
+        );
     }
     tracing::info!("Ready");
 
@@ -170,7 +218,6 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Track files we've already seen so we only process new ones going forward
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
     loop {
