@@ -60,7 +60,11 @@ async fn maybe_split(path: &Path, templates: &[template::Template]) -> Result<bo
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let pattern = parent.join(format!("{stem}-%d.pdf"));
 
-    tracing::info!("Splitting {:?} ({} pages) into individual files", path, pages);
+    tracing::info!(
+        "Splitting {:?} ({} pages) into individual files",
+        path,
+        pages
+    );
     let status = Command::new("pdfseparate")
         .arg(path)
         .arg(&pattern)
@@ -100,7 +104,11 @@ async fn process_pdf(
     let (sidecar, matched) = match ocr::ocr_pdf(path).await {
         Ok(extracted) => {
             let preview = ocr_preview(&extracted.text);
-            tracing::info!("Extracted text ({} chars) for {:?}", extracted.text.len(), path);
+            tracing::info!(
+                "Extracted text ({} chars) for {:?}",
+                extracted.text.len(),
+                path
+            );
             match template::find_match(templates, &extracted.text) {
                 Some(template) => (
                     template::ReviewSidecar::from_template(
@@ -109,11 +117,17 @@ async fn process_pdf(
                         preview,
                         &source_file,
                         extracted.method,
+                        extracted.boxes.clone(),
                     ),
                     Some(template),
                 ),
                 None => (
-                    template::ReviewSidecar::unmatched(preview, &source_file, extracted.method),
+                    template::ReviewSidecar::unmatched(
+                        preview,
+                        &source_file,
+                        extracted.method,
+                        extracted.boxes,
+                    ),
                     None,
                 ),
             }
@@ -121,7 +135,12 @@ async fn process_pdf(
         Err(e) => {
             tracing::error!("OCR failed for {:?}: {:#}", path, e);
             (
-                template::ReviewSidecar::unmatched(String::new(), &source_file, ocr::METHOD_OCR),
+                template::ReviewSidecar::unmatched(
+                    String::new(),
+                    &source_file,
+                    ocr::METHOD_OCR,
+                    Vec::new(),
+                ),
                 None,
             )
         }
@@ -208,12 +227,7 @@ async fn main() -> Result<()> {
         cfg.poll_interval_secs
     );
     for t in &templates {
-        tracing::info!(
-            "  template: {} ({}) split={:?}",
-            t.id,
-            t.name,
-            t.split
-        );
+        tracing::info!("  template: {} ({}) split={:?}", t.id, t.name, t.split);
     }
     tracing::info!("Ready");
 

@@ -694,7 +694,12 @@
           <div class="min-h-0 flex-1 overflow-auto px-4 pb-3 pt-2">
             {#if layoutReady}
               {#key `${data.folder}:${data.selected.filename}:${previewRender}`}
-                <PdfPreview src={data.selected.pdfUrl} marks={data.selected.fields} />
+                <PdfPreview
+                  src={data.selected.pdfUrl}
+                  marks={data.selected.fields}
+                  extractionMethod={data.selected.extraction_method}
+                  ocrBoxes={data.selected.ocr_boxes}
+                />
               {/key}
             {:else}
               <p class="px-2 py-6 text-center text-sm text-zinc-500">Rendering PDF…</p>

@@ -1,9 +1,14 @@
 /**
  * Semi-transparent boxes over extracted sticker values.
- * Each box is one pdf.js text item (transform, width, height), scaled with
- * the same viewport that draws the canvas. A missing text layer falls back
- * to a sticker-sized box at the bottom left.
+ * Text-layer boxes use one pdf.js text item, scaled with the page viewport.
+ * OCR boxes use Tesseract word pixels from the 300 DPI page image.
+ * A missing text layer falls back to a sticker-sized box at the bottom left.
+ * OCR with no matching word does not.
  */
+
+/** PDF user space is 72 points per inch. OCR rasters the page at this DPI. */
+export const OCR_RASTER_DPI = 300;
+const PDF_POINT_DPI = 72;
 
 /** @typedef {{ str?: string, transform?: number[], width?: number, height?: number }} TextItem */
 /** @typedef {{ width: number, height: number, scale?: number, convertToViewportRectangle?: (rect: number[]) => number[] }} PageViewport */
@@ -107,6 +112,140 @@ export function whenTextLayerRendered(target, renderPromise) {
       }
     );
   });
+}
+
+/**
+ * Word boxes from an OCR sidecar, in pixels of the 300 DPI page image.
+ * @typedef {{ text?: string, x?: number, y?: number, w?: number, h?: number, page?: number }} OcrWord
+ */
+
+/**
+ * Scale OCR word boxes onto the rendered page and keep the word nearest each field value.
+ * @param {OcrWord[] | null | undefined} boxes
+ * @param {PageViewport | null | undefined} viewport
+ * @param {Array<{ name?: string, anchor?: string, value?: unknown }> | null | undefined} fields
+ * @param {number} pageNumber
+ * @returns {MatchBox[]}
+ */
+export function matchOcrBoxes(boxes, viewport, fields, pageNumber) {
+  if (!viewport || !(viewport.width > 0) || !(viewport.height > 0)) return [];
+  const scale = Number(viewport.scale) > 0 ? Number(viewport.scale) : 1;
+  const imageW = (viewport.width / scale) * (OCR_RASTER_DPI / PDF_POINT_DPI);
+  const imageH = (viewport.height / scale) * (OCR_RASTER_DPI / PDF_POINT_DPI);
+  if (!(imageW > 0) || !(imageH > 0)) return [];
+  const words = (boxes || []).filter((box) => {
+    const page = Number(box?.page);
+    const w = Number(box?.w);
+    const h = Number(box?.h);
+    return (
+      page === pageNumber &&
+      typeof box?.text === 'string' &&
+      box.text.trim() &&
+      Number.isFinite(Number(box.x)) &&
+      Number.isFinite(Number(box.y)) &&
+      w > 0 &&
+      h > 0
+    );
+  });
+  if (!words.length) return [];
+  /** @type {MatchBox[]} */
+  const marks = [];
+  for (const field of fields || []) {
+    if (!field || typeof field !== 'object' || marks.length >= 24) continue;
+    const name = typeof field.name === 'string' && field.name ? field.name : 'field';
+    const value = field.value == null ? '' : String(field.value).trim();
+    if (value.length < 2) continue;
+    const anchorText = typeof field.anchor === 'string' ? field.anchor.trim() : '';
+    const anchor = anchorText.length >= 2 ? nearestWord(words, anchorText, null) : null;
+    const word = nearestWord(words, value, anchor);
+    if (!word) continue;
+    const box = percentOcrBox(word, imageW, imageH, name);
+    if (box) marks.push(box);
+  }
+  return marks;
+}
+
+/**
+ * Prefer an exact word, then the one closest to the anchor.
+ * @param {OcrWord[]} words
+ * @param {string} query
+ * @param {OcrWord | null} anchor
+ */
+function nearestWord(words, query, anchor) {
+  const needle = normalizeWord(query);
+  if (!needle) return null;
+  /** @type {OcrWord[]} */
+  const hits = words.filter((word) => {
+    const text = normalizeWord(word.text);
+    return text === needle || text.includes(needle);
+  });
+  if (!hits.length) return null;
+  const anchorCenter = anchor ? wordCenter(anchor) : null;
+  hits.sort((a, b) => {
+    const exactDelta = exactScore(a, needle) - exactScore(b, needle);
+    if (exactDelta) return exactDelta;
+    if (anchorCenter) {
+      const dist = wordDistance(a, anchorCenter) - wordDistance(b, anchorCenter);
+      if (Math.abs(dist) > 0.5) return dist;
+    }
+    return wordArea(a) - wordArea(b);
+  });
+  return hits[0];
+}
+
+/** @param {OcrWord} word @param {string} needle */
+function exactScore(word, needle) {
+  return normalizeWord(word.text) === needle ? 0 : 1;
+}
+
+/** @param {string | undefined} text */
+function normalizeWord(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+/** @param {OcrWord} word */
+function wordCenter(word) {
+  return { x: Number(word.x) + Number(word.w) / 2, y: Number(word.y) + Number(word.h) / 2 };
+}
+
+/** @param {OcrWord} word @param {{ x: number, y: number }} point */
+function wordDistance(word, point) {
+  const center = wordCenter(word);
+  return Math.hypot(center.x - point.x, center.y - point.y);
+}
+
+/** @param {OcrWord} word */
+function wordArea(word) {
+  return Number(word.w) * Number(word.h);
+}
+
+/**
+ * @param {OcrWord} word
+ * @param {number} imageW
+ * @param {number} imageH
+ * @param {string} field
+ * @returns {MatchBox | null}
+ */
+function percentOcrBox(word, imageW, imageH, field) {
+  const left = clamp((Number(word.x) / imageW) * 100, 0, 100);
+  const top = clamp((Number(word.y) / imageH) * 100, 0, 100);
+  const width = clamp((Number(word.w) / imageW) * 100, 0, 100 - left);
+  const height = clamp((Number(word.h) / imageH) * 100, 0, 100 - top);
+  if (!(width > 0) || !(height > 0)) return null;
+  const style = fieldStyle(field);
+  return {
+    left,
+    top,
+    width,
+    height,
+    label: `${field}:value`,
+    field,
+    fill: style.fill,
+    border: style.border,
+    placeholder: false
+  };
 }
 
 /**

@@ -9,7 +9,8 @@ const SIDECAR_KEYS = [
   'overall_confidence',
   'source_file',
   'processed_at',
-  'extraction_method'
+  'extraction_method',
+  'ocr_boxes'
 ];
 
 /**
@@ -209,8 +210,34 @@ export function summarizeDocument(filename, sidecar, sidecarState) {
     extraction_method: source && typeof source.extraction_method === 'string' ? source.extraction_method : '',
     source_file: source && typeof source.source_file === 'string' && source.source_file ? source.source_file : filename,
     ocr_preview: source && typeof source.ocr_preview === 'string' ? source.ocr_preview : '',
+    ocr_boxes: parseOcrBoxes(source?.ocr_boxes),
     fieldList
   };
+}
+
+/**
+ * Tesseract word boxes stored on an OCR sidecar.
+ * @param {unknown} value
+ * @returns {{ text: string, x: number, y: number, w: number, h: number, page: number }[]}
+ */
+export function parseOcrBoxes(value) {
+  if (!Array.isArray(value)) return [];
+  /** @type {{ text: string, x: number, y: number, w: number, h: number, page: number }[]} */
+  const boxes = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = /** @type {Record<string, unknown>} */ (raw);
+    const text = typeof record.text === 'string' ? record.text.trim() : '';
+    const x = Number(record.x);
+    const y = Number(record.y);
+    const w = Number(record.w);
+    const h = Number(record.h);
+    const page = Number(record.page);
+    if (!text || ![x, y, w, h, page].every(Number.isFinite)) continue;
+    if (w <= 0 || h <= 0 || page < 1) continue;
+    boxes.push({ text, x, y, w, h, page });
+  }
+  return boxes;
 }
 
 /**
@@ -277,6 +304,7 @@ export function applyFieldEdits(sidecar, edits, processedAt) {
     source_file: typeof source.source_file === 'string' ? source.source_file : '',
     processed_at: processedAt,
     extraction_method: typeof source.extraction_method === 'string' ? source.extraction_method : '',
+    ocr_boxes: parseOcrBoxes(source.ocr_boxes),
     ...extra
   };
 }
@@ -311,6 +339,7 @@ export function documentDetail(folder, doc) {
     extraction_method: doc.extraction_method,
     source_file: doc.source_file,
     ocr_preview: doc.ocr_preview,
+    ocr_boxes: doc.ocr_boxes || [],
     fields: doc.fields,
     pdfUrl: fileHref(folder, doc.filename)
   };

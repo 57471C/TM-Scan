@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fieldStyle, matchBoxes, needlesFromFields, placeholderBox, whenTextLayerRendered } from './highlight.js';
+import { fieldStyle, matchBoxes, matchOcrBoxes, needlesFromFields, placeholderBox, whenTextLayerRendered } from './highlight.js';
 
 const viewport = {
   scale: 1,
@@ -121,6 +121,45 @@ test('missing text keeps the bottom-left placeholder', () => {
   assert.ok(box.top >= 70);
   assert.ok(box.left < 20);
   assert.match(box.fill, /^rgba\(/);
+});
+
+test('ocr word boxes scale onto the page and keep the sticker number', () => {
+  const pageW = 595.2;
+  const pageH = 841.44;
+  const scale = 0.8;
+  const viewport = { scale, width: pageW * scale, height: pageH * scale };
+  const imageW = pageW * (300 / 72);
+  const imageH = pageH * (300 / 72);
+  const boxes = matchOcrBoxes(
+    [
+      { text: 'SWPD:', x: 309, y: 2520, w: 183, h: 67, page: 1 },
+      { text: '20260820', x: 738, y: 2523, w: 292, h: 48, page: 1 },
+      { text: '20260820', x: 40, y: 80, w: 80, h: 20, page: 1 },
+      { text: '4130', x: 354, y: 2616, w: 146, h: 49, page: 1 },
+      { text: 'DocID', x: 560, y: 2616, w: 177, h: 48, page: 1 },
+      { text: '97', x: 760, y: 2616, w: 40, h: 40, page: 2 }
+    ],
+    viewport,
+    [
+      { name: 'swpd', anchor: 'SWPD:', value: '20260820' },
+      { name: 'staff_id', anchor: 'SWPD:', value: '4130' },
+      { name: 'doc_id', anchor: 'DocID', value: null }
+    ],
+    1
+  );
+  const byField = Object.fromEntries(boxes.map((box) => [box.field, box]));
+  assert.deepEqual(Object.keys(byField).sort(), ['staff_id', 'swpd']);
+  assert.equal(byField.swpd.fill, 'rgba(250, 204, 21, 0.4)');
+  assert.equal(byField.staff_id.fill, 'rgba(147, 197, 253, 0.45)');
+  assert.equal(byField.swpd.placeholder, false);
+  assert.ok(Math.abs(byField.swpd.left - (738 / imageW) * 100) < 0.01);
+  assert.ok(Math.abs(byField.swpd.top - (2523 / imageH) * 100) < 0.01);
+  assert.ok(Math.abs(byField.swpd.width - (292 / imageW) * 100) < 0.01);
+  assert.ok(Math.abs(byField.swpd.height - (48 / imageH) * 100) < 0.01);
+  assert.ok(byField.swpd.width < 15);
+  assert.ok(byField.swpd.height < 2);
+  assert.ok(Math.abs(byField.staff_id.left - (354 / imageW) * 100) < 0.01);
+  assert.deepEqual(matchOcrBoxes([], viewport, [{ name: 'swpd', anchor: 'SWPD:', value: '20260820' }], 1), []);
 });
 
 test('drawing waits until textlayerrendered', async () => {

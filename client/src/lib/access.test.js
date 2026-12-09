@@ -12,6 +12,7 @@ import {
   parseUsers,
   resolveCurrentUser,
   safePdfName,
+  parseOcrBoxes,
   summarizeDocument,
   workspaceHref
 } from './access.js';
@@ -123,7 +124,12 @@ test('summarize reads the sidecar columns and approval confirms edited fields', 
       overall_confidence: 0.66,
       source_file: 'scan.pdf',
       processed_at: '2026-12-08T00:00:00.000Z',
-      extraction_method: 'text-layer'
+      extraction_method: 'ocr',
+      ocr_boxes: [
+        { text: '20260820', x: 738, y: 2523, w: 292, h: 48, page: 1 },
+        { text: '', x: 1, y: 1, w: 1, h: 1, page: 1 },
+        { text: 'nope', x: 1, y: 1, w: 0, h: 4, page: 1 }
+      ]
     },
     { doc_id: ' 32 ' },
     '2026-12-08T12:30:00.000Z'
@@ -134,6 +140,8 @@ test('summarize reads the sidecar columns and approval confirms edited fields', 
   assert.equal(updated.fields.swpd.value, '20261012');
   assert.equal(updated.processed_at, '2026-12-08T12:30:00.000Z');
   assert.equal(updated.overall_confidence, 1);
+  assert.deepEqual(updated.ocr_boxes, [{ text: '20260820', x: 738, y: 2523, w: 292, h: 48, page: 1 }]);
+  assert.deepEqual(parseOcrBoxes(null), []);
 });
 
 test('workspace links keep the folder and document', () => {

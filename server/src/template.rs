@@ -70,10 +70,18 @@ pub struct ReviewSidecar {
     pub source_file: String,
     pub processed_at: String,
     pub extraction_method: String,
+    /// Word boxes from the OCR fallback. Empty when a text layer was used.
+    #[serde(default)]
+    pub ocr_boxes: Vec<crate::ocr::OcrBox>,
 }
 
 impl ReviewSidecar {
-    pub fn unmatched(ocr_preview: String, source_file: &str, extraction_method: &str) -> Self {
+    pub fn unmatched(
+        ocr_preview: String,
+        source_file: &str,
+        extraction_method: &str,
+        ocr_boxes: Vec<crate::ocr::OcrBox>,
+    ) -> Self {
         Self {
             template_id: None,
             status: "unmatched".to_string(),
@@ -83,6 +91,7 @@ impl ReviewSidecar {
             source_file: source_file.to_string(),
             processed_at: processed_at_now(),
             extraction_method: extraction_method.to_string(),
+            ocr_boxes,
         }
     }
 
@@ -92,6 +101,7 @@ impl ReviewSidecar {
         ocr_preview: String,
         source_file: &str,
         extraction_method: &str,
+        ocr_boxes: Vec<crate::ocr::OcrBox>,
     ) -> Self {
         let fields = extract_fields(template, text);
         let incomplete = template.fields.iter().any(|field| {
@@ -116,6 +126,7 @@ impl ReviewSidecar {
             source_file: source_file.to_string(),
             processed_at: processed_at_now(),
             extraction_method: extraction_method.to_string(),
+            ocr_boxes,
         }
     }
 }
@@ -276,7 +287,11 @@ pub async fn write_per_file_csv(pdf_path: &Path, sidecar: &ReviewSidecar) -> Res
     let path = pdf_path.with_extension("csv");
     let mut keys: Vec<&String> = sidecar.fields.keys().collect();
     keys.sort();
-    let header = keys.iter().map(|k| csv_cell(k)).collect::<Vec<_>>().join(",");
+    let header = keys
+        .iter()
+        .map(|k| csv_cell(k))
+        .collect::<Vec<_>>()
+        .join(",");
     let row = keys
         .iter()
         .map(|k| {

@@ -1,11 +1,15 @@
 <script>
   import { onMount } from 'svelte';
-  import { matchBoxes, placeholderBox, whenTextLayerRendered } from '$lib/highlight.js';
+  import { matchBoxes, matchOcrBoxes, placeholderBox, whenTextLayerRendered } from '$lib/highlight.js';
 
   /** @type {string} */
   export let src;
   /** @type {Array<{ name?: string, anchor?: string, value?: unknown }>} */
   export let marks = [];
+  /** @type {string} */
+  export let extractionMethod = '';
+  /** @type {Array<{ text?: string, x?: number, y?: number, w?: number, h?: number, page?: number }>} */
+  export let ocrBoxes = [];
 
   let host;
   let status = 'loading';
@@ -67,25 +71,35 @@
           host.appendChild(figure);
           context.setTransform(outputScale, 0, 0, outputScale, 0, 0);
           await page.render({ canvasContext: context, viewport }).promise;
-          const content = await page.getTextContent();
           if (!alive) return;
-          let textLayer = null;
-          try {
-            textLayer = new pdfjs.TextLayer({
-              textContentSource: content,
-              container: textLayerDiv,
-              viewport
-            });
-            textLayers.push(textLayer);
-            await whenTextLayerRendered(textLayerDiv, textLayer.render());
-          } catch {
-            // The bitmap is already painted. Item coordinates still place the boxes.
+          /** @type {ReturnType<typeof matchBoxes>} */
+          let boxes = [];
+          if (extractionMethod === 'ocr') {
+            boxes = matchOcrBoxes(ocrBoxes, viewport, marks, pageNumber);
+          } else {
+            const content = await page.getTextContent();
+            if (!alive) return;
+            let textLayer = null;
+            try {
+              textLayer = new pdfjs.TextLayer({
+                textContentSource: content,
+                container: textLayerDiv,
+                viewport
+              });
+              textLayers.push(textLayer);
+              await whenTextLayerRendered(textLayerDiv, textLayer.render());
+            } catch {
+              // The bitmap is already painted. Item coordinates still place the boxes.
+            }
+            if (!alive) return;
+            boxes = matchBoxes(content.items, viewport, marks);
           }
-          if (!alive) return;
-          drawn.push({ frame, boxes: matchBoxes(content.items, viewport, marks) });
+          drawn.push({ frame, boxes });
         }
         const found = drawn.some((page) => page.boxes.length > 0);
-        if (!found && drawn.length > 0) drawn[drawn.length - 1].boxes = [placeholderBox()];
+        if (extractionMethod !== 'ocr' && !found && drawn.length > 0) {
+          drawn[drawn.length - 1].boxes = [placeholderBox()];
+        }
         for (const page of drawn) paintMatches(page.frame, page.boxes);
         if (!alive) return;
         status = 'ready';
