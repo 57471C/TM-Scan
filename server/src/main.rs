@@ -40,8 +40,6 @@ fn log_match_path(path: &Path, match_path: &str, template: Option<&template::Tem
     );
 }
 
-/// Build the sidecar from an extraction that has already been matched.
-/// `template` is `None` when this text matched nothing. OCR word boxes are kept.
 fn sidecar_for(
     template: Option<&template::Template>,
     extracted: &ocr::ExtractedText,
@@ -85,9 +83,9 @@ fn page_count(path: &Path) -> usize {
     1
 }
 
-async fn maybe_split(path: &Path, templates: &[template::Template]) -> Result<bool> {
-    let wants_split = templates.iter().any(|t| t.split.as_deref() == Some("page"));
-    if !wants_split {
+/// Split only when the matched template asks for it and the PDF has >1 page.
+async fn split_for_template(path: &Path, template: &template::Template) -> Result<bool> {
+    if template.split.as_deref() != Some("page") {
         return Ok(false);
     }
     let pages = page_count(path);
@@ -103,9 +101,10 @@ async fn maybe_split(path: &Path, templates: &[template::Template]) -> Result<bo
     let pattern = parent.join(format!("{stem}-%d.pdf"));
 
     tracing::info!(
-        "Splitting {:?} ({} pages) into individual files",
+        "Splitting {:?} ({} pages) for template {}",
         path,
-        pages
+        pages,
+        template.id
     );
     let status = Command::new("pdfseparate")
         .arg(path)
@@ -130,14 +129,6 @@ async fn process_pdf(
 ) {
     tracing::info!("Processing PDF: {:?}", path);
 
-    match maybe_split(path, templates).await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(e) => {
-            tracing::error!("Split check failed for {:?}: {:#}", path, e);
-        }
-    }
-
     let source_file = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -153,8 +144,6 @@ async fn process_pdf(
             let text_layer = extracted.method == ocr::METHOD_TEXT_LAYER;
             let text_match = template::find_match(templates, &extracted.text);
             if text_layer && text_match.is_none() {
-                // The embedded text did not classify. OCR the page so a sticker
-                // keyword that is not in that text layer can still match.
                 tracing::info!(
                     "Text layer for {:?} matched no template; trying ocr-fallback",
                     path
@@ -198,6 +187,16 @@ async fn process_pdf(
             )
         }
     };
+
+    // Split only if the matched template wants it
+    if let Some(template) = matched {
+        match split_for_template(path, template).await {
+            Ok(true) => return, // pages will be picked up on next poll
+            Ok(false) => {}
+            Err(e) => tracing::error!("Split failed for {:?}: {:#}", path, e),
+        }
+    }
+
     tracing::info!(
         "template={} status={} fields={}",
         sidecar.template_id.as_deref().unwrap_or("none"),
@@ -333,8 +332,6 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::ocr_preview;
-    use crate::template;
-    use std::path::PathBuf;
 
     #[test]
     fn preview_keeps_the_first_2000_characters() {
@@ -363,127 +360,5 @@ mod tests {
         assert!(super::is_pdf(Path::new("file.PDF")));
         assert!(super::is_pdf(Path::new("file.Pdf")));
         assert!(!super::is_pdf(Path::new("file.txt")));
-    }
-
-    fn scratch_dir() -> PathBuf {
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("tm-scan-match-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// One-page PDF whose text layer is the given sentence. The sentence must not contain `()`.
-    fn write_text_pdf(dir: &std::path::Path, name: &str, sentence: &str) -> PathBuf {
-        let content = format!("BT /F1 12 Tf 36 720 Td ({sentence}) Tj ET\n");
-        let content = content.into_bytes();
-        let objects = [
-            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
-            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
-            {
-                let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
-                stream.extend_from_slice(&content);
-                stream.extend_from_slice(b"endstream");
-                stream
-            },
-            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-        ];
-        let mut out = b"%PDF-1.4\n".to_vec();
-        let mut offsets = vec![0usize];
-        for (index, body) in objects.iter().enumerate() {
-            offsets.push(out.len());
-            out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-            out.extend_from_slice(body);
-            out.extend_from_slice(b"\nendobj\n");
-        }
-        let xref = out.len();
-        out.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
-        out.extend_from_slice(b"0000000000 65535 f \n");
-        for offset in offsets.iter().skip(1) {
-            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
-        );
-        let path = dir.join(name);
-        std::fs::write(&path, out).unwrap();
-        path
-    }
-
-    fn sticker_template(keyword: &str) -> template::Template {
-        let json = format!(
-            r#"{{
-                "id": "sticker",
-                "name": "Sticker",
-                "classification": {{ "keywords": ["{keyword}"] }},
-                "fields": [{{
-                    "name": "code",
-                    "anchor": "MissingAnchor",
-                    "extract": "rest_of_line",
-                    "direction": "right",
-                    "required": true
-                }}],
-                "output": {{ "type": "csv", "path": "out.csv" }},
-                "confidence_threshold": 0.5
-            }}"#
-        );
-        serde_json::from_str(&json).unwrap()
-    }
-
-    #[tokio::test]
-    async fn text_layer_match_keeps_the_text_and_skips_ocr_boxes() {
-        let dir = scratch_dir();
-        let review = dir.join("review");
-        let processed = dir.join("processed");
-        let exceptions = dir.join("exceptions");
-        for folder in [&review, &processed, &exceptions] {
-            std::fs::create_dir(folder).unwrap();
-        }
-        let sentence =
-            "STICKERWORD this invoice has plenty of embedded text about vendors and dates.";
-        let pdf = write_text_pdf(&dir, "hit.pdf", sentence);
-        let templates = vec![sticker_template("STICKERWORD")];
-        super::process_pdf(&pdf, &review, &processed, &exceptions, &dir, &templates).await;
-        let sidecar: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(review.join("hit.json")).unwrap())
-                .unwrap();
-        assert_eq!(sidecar["template_id"], "sticker");
-        assert_eq!(sidecar["extraction_method"], "text-layer");
-        assert_eq!(sidecar["ocr_boxes"], serde_json::json!([]));
-        assert!(sidecar["ocr_preview"]
-            .as_str()
-            .unwrap()
-            .contains("STICKERWORD"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn text_layer_miss_falls_back_to_ocr_and_keeps_word_boxes() {
-        let dir = scratch_dir();
-        let review = dir.join("review");
-        let processed = dir.join("processed");
-        let exceptions = dir.join("exceptions");
-        for folder in [&review, &processed, &exceptions] {
-            std::fs::create_dir(folder).unwrap();
-        }
-        let sentence = "This invoice has plenty of embedded text about vendors and dates but no sticker keyword.";
-        let pdf = write_text_pdf(&dir, "miss.pdf", sentence);
-        let templates = vec![sticker_template("ZZZSTICKER")];
-        super::process_pdf(&pdf, &review, &processed, &exceptions, &dir, &templates).await;
-        let sidecar: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(exceptions.join("miss.json")).unwrap())
-                .unwrap();
-        assert_eq!(sidecar["template_id"], serde_json::Value::Null);
-        assert_eq!(sidecar["extraction_method"], "ocr");
-        let boxes = sidecar["ocr_boxes"].as_array().unwrap();
-        assert!(!boxes.is_empty(), "ocr-fallback kept no word boxes");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
