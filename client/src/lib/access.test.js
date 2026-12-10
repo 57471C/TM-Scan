@@ -6,21 +6,22 @@ import {
   canSeeDocument,
   csvCell,
   csvDocument,
+  isAdmin,
   isAdminOnly,
+  normalizeTemplates,
   orderFields,
   parseTemplate,
   parseUsers,
-  resolveCurrentUser,
   safePdfName,
   parseOcrBoxes,
   summarizeDocument,
   workspaceHref
 } from './access.js';
 
-const admin = { username: 'admin', templates: ['*'], admin: true };
-const swp = { username: 'swp', templates: ['swp'], admin: false };
-const staff = { username: 'staff', templates: ['staff-form'], admin: false };
-const wildcard = { username: 'lead', templates: ['*'], admin: false };
+const HASH = '$2b$10$lMynrUHKRpigybDTPBBWqOe1ZJATemZltfci5cP4teKu3mBRFRHPO';
+const admin = { username: 'admin', templates: ['*'] };
+const swp = { username: 'swp', templates: ['swp'] };
+const staff = { username: 'staff', templates: ['staff-form'] };
 
 test('pdf names stay inside one folder', () => {
   assert.equal(safePdfName('0626_001 Signed.pdf'), '0626_001 Signed.pdf');
@@ -30,34 +31,43 @@ test('pdf names stay inside one folder', () => {
   assert.equal(safePdfName('a..b.pdf'), null);
 });
 
-test('admin sees unmatched documents and other users do not', () => {
+test('a star grant sees unmatched and exception documents', () => {
   const unmatched = { template_id: null, status: 'unmatched' };
   const bare = { template_id: null, status: 'no sidecar' };
   const swpDoc = { template_id: 'swp', status: 'matched' };
   const staffDoc = { template_id: 'staff-form', status: 'matched_incomplete' };
 
+  assert.equal(isAdmin(admin), true);
+  assert.equal(isAdmin(swp), false);
   assert.equal(isAdminOnly(unmatched), true);
   assert.equal(canSeeDocument(admin, unmatched), true);
   assert.equal(canSeeDocument(admin, bare), true);
   assert.equal(canSeeDocument(admin, staffDoc), true);
+  assert.equal(canSeeDocument(admin, swpDoc, 'exceptions'), true);
   assert.equal(canSeeDocument(swp, unmatched), false);
   assert.equal(canSeeDocument(swp, bare), false);
-  assert.equal(canSeeDocument(wildcard, unmatched), false);
+  assert.equal(canSeeDocument(swp, swpDoc, 'exceptions'), false);
   assert.equal(canSeeDocument(swp, swpDoc), true);
   assert.equal(canSeeDocument(swp, staffDoc), false);
   assert.equal(canSeeDocument(staff, swpDoc), false);
-  assert.equal(canSeeDocument(wildcard, swpDoc), true);
+  assert.equal(canSeeDocument(null, swpDoc), false);
   assert.equal(canSeeDocument(swp, { template_id: 'swp', status: 'unmatched' }), false);
 });
 
-test('users.json maps usernames to template ids and requires admin', () => {
-  const users = parseUsers({ admin: ['*'], swp: ['swp'] });
-  assert.equal(resolveCurrentUser(users, 'swp').username, 'swp');
-  assert.equal(resolveCurrentUser(users, '').username, 'admin');
-  assert.equal(resolveCurrentUser(users, 'missing').username, 'admin');
+test('users.json is an array of hashed users', () => {
+  const users = parseUsers([
+    { username: 'admin', password_hash: HASH, templates: ['*'] },
+    { username: 'swp', password_hash: HASH, templates: [' swp ', 'swp'] }
+  ]);
+  assert.equal(users.swp.templates.length, 1);
+  assert.equal(users.swp.templates[0], 'swp');
+  assert.equal(users.admin.admin, true);
+  assert.equal(users.swp.admin, false);
   assert.equal(accessLabel(users.admin), 'All documents, including unmatched');
   assert.equal(accessLabel(users.swp), 'swp');
-  assert.throws(() => parseUsers({ swp: ['swp'] }), /admin/);
+  assert.deepEqual(normalizeTemplates(['AccountsAP', '*', 'swp']), ['*']);
+  assert.throws(() => parseUsers({ admin: ['*'] }), /array/);
+  assert.throws(() => parseUsers([{ username: 'swp', password_hash: 'secret', templates: ['swp'] }]), /hash/);
 });
 
 test('csv cells follow the server quoting rules and template field order', () => {

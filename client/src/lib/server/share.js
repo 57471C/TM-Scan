@@ -45,7 +45,7 @@ export async function loadWorkspace(root, folder, user) {
     FOLDERS.map(async (id) => {
       const result = await listDocuments(root, id);
       const visible = result.documents
-        .filter((doc) => canSeeDocument(user, doc))
+        .filter((doc) => canSeeDocument(user, doc, id))
         .map((doc) => withTemplate(doc, templates));
       return {
         id,
@@ -89,7 +89,7 @@ export async function approveDocument({ root, filename, edits, user, now = new D
   }
 
   const summary = summarizeDocument(name, read.sidecar, read.state);
-  if (!canSeeDocument(user, summary)) throw new ShareError('Document not found', 404);
+  if (!canSeeDocument(user, summary, 'review')) throw new ShareError('Document not found', 404);
   if (await exists(destPdf) || await exists(destJson)) {
     throw new ShareError(`${name} is already in processed`);
   }
@@ -179,7 +179,7 @@ export async function openPdf(root, folder, filename, user) {
   if (!info) return null;
   const read = await readSidecar(sidecarPath(full));
   const summary = summarizeDocument(path.basename(full), read.sidecar, read.state);
-  if (!canSeeDocument(user, summary)) return null;
+  if (!canSeeDocument(user, summary, folder)) return null;
   return { path: info.path, size: info.size, filename: path.basename(full) };
 }
 
@@ -200,7 +200,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
   if (!info) throw new ShareError('Document not found', 404);
   const read = await readSidecar(group.json);
   const summary = summarizeDocument(name, read.sidecar, read.state);
-  if (!canSeeDocument(user, summary)) throw new ShareError('Document not found', 404);
+  if (!canSeeDocument(user, summary, folder)) throw new ShareError('Document not found', 404);
 
   const folderDir = path.resolve(root, folder);
   /** @type {string[]} */
@@ -266,7 +266,7 @@ export async function moveDocument({ root, filename, user }) {
   }
   const read = await readSidecar(srcGroup.json);
   const summary = summarizeDocument(name, read.sidecar, read.state);
-  if (!canSeeDocument(user, summary)) throw new ShareError('Document not found', 404);
+  if (!canSeeDocument(user, summary, 'review')) throw new ShareError('Document not found', 404);
 
   const pairs = [
     [srcGroup.csv, destGroup.csv],
@@ -399,6 +399,12 @@ function withTemplate(doc, templates) {
     template_name: template?.name || '',
     fields: orderFields(doc.fieldList, template?.fields || [])
   };
+}
+
+/** Template ids from the share templates directory. */
+export async function listTemplateIds(root) {
+  const index = await loadTemplateIndex(path.join(root, 'templates'));
+  return [...index.keys()].sort((a, b) => a.localeCompare(b));
 }
 
 /** @param {string} templatesDir */

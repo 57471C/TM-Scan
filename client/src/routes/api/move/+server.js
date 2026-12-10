@@ -1,6 +1,6 @@
 import { error, json } from '@sveltejs/kit';
 import { ShareError, moveDocuments, shareRoot } from '$lib/server/share.js';
-import { loadUsers, resolveRequestUser } from '$lib/server/users.js';
+import { userFromCookies } from '$lib/server/users.js';
 
 export async function POST({ request, cookies, url }) {
   const origin = request.headers.get('origin');
@@ -19,11 +19,11 @@ export async function POST({ request, cookies, url }) {
 
   let user;
   try {
-    const users = await loadUsers();
-    user = resolveRequestUser(users, cookies.get('tm_scan_user'));
+    user = await userFromCookies(cookies);
   } catch (cause) {
     throw error(500, cause.message);
   }
+  if (!user) throw error(401, 'Login required');
 
   try {
     const result = await moveDocuments({

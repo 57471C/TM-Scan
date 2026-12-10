@@ -33,68 +33,89 @@ export function safeFieldName(name) {
   return typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
 }
 
+const BCRYPT_HASH = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
+
+/** @param {unknown} username */
+export function validUsername(username) {
+  return typeof username === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(username);
+}
+
+/** @param {unknown} value */
+export function validPasswordHash(value) {
+  if (typeof value !== 'string') return false;
+  if (BCRYPT_HASH.test(value)) return true;
+  return /^\$argon2(?:id|i|d)\$/.test(value) && value.length >= 50;
+}
+
+/**
+ * Template grants. `*` means every template and is stored on its own.
+ * @param {unknown} templates
+ */
+export function normalizeTemplates(templates) {
+  if (!Array.isArray(templates)) throw new Error('Templates must be a list of strings');
+  /** @type {string[]} */
+  const cleaned = [];
+  for (const entry of templates) {
+    if (typeof entry !== 'string') throw new Error('Templates must be a list of strings');
+    const id = entry.trim();
+    if (!id) throw new Error('Templates must be a list of strings');
+    if (id.length > 64 || /[\u0000-\u001f/\\]/.test(id)) throw new Error(`Invalid template id ${id}`);
+    if (!cleaned.includes(id)) cleaned.push(id);
+  }
+  if (cleaned.includes('*')) return ['*'];
+  return cleaned;
+}
+
 /**
  * @param {unknown} parsed
  */
 export function parseUsers(parsed) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('users.json must be an object of username to template id list');
-  }
-  /** @type {Record<string, { username: string, templates: string[], admin: boolean }>} */
+  if (!Array.isArray(parsed)) throw new Error('users.json must be an array of users');
+  /** @type {Record<string, { username: string, password_hash: string, templates: string[], admin: boolean }>} */
   const users = {};
-  for (const [username, templates] of Object.entries(parsed)) {
-    if (!/^[A-Za-z0-9_.-]+$/.test(username)) {
-      throw new Error(`Invalid username ${username}`);
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('Each user must be an object');
     }
-    if (!Array.isArray(templates) || templates.some((entry) => typeof entry !== 'string' || entry.trim() === '')) {
+    const record = /** @type {Record<string, unknown>} */ (entry);
+    const username = record.username;
+    if (!validUsername(username)) throw new Error(`Invalid username ${username}`);
+    if (users[username]) throw new Error(`Duplicate username ${username}`);
+    if (!validPasswordHash(record.password_hash)) {
+      throw new Error(`User ${username} needs a password hash`);
+    }
+    let templates;
+    try {
+      templates = normalizeTemplates(record.templates);
+    } catch {
       throw new Error(`Templates for ${username} must be a list of strings`);
     }
     users[username] = {
       username,
-      templates: templates.map((entry) => entry.trim()),
-      admin: username === 'admin'
+      password_hash: record.password_hash,
+      templates,
+      admin: templates.includes('*')
     };
-  }
-  if (!users.admin) {
-    throw new Error('users.json must include an admin user');
   }
   return users;
 }
 
-/**
- * @param {Record<string, { username: string }>} users
- * @param {string | undefined} requested
- */
-export function resolveCurrentUser(users, requested) {
-  if (requested && users[requested]) return users[requested];
-  if (users.admin) return users.admin;
-  const first = Object.values(users)[0];
-  if (!first) throw new Error('users.json has no users');
-  return first;
+/** A user with `templates: ["*"]` can manage users and see unmatched documents. */
+export function isAdmin(user) {
+  return Boolean(user && Array.isArray(user.templates) && user.templates.includes('*'));
 }
 
-/** @param {Record<string, unknown>} users */
-export function sortedUsernames(users) {
-  return Object.keys(users).sort((a, b) => {
-    if (a === 'admin') return -1;
-    if (b === 'admin') return 1;
-    return a.localeCompare(b);
-  });
-}
-
-/** @param {{ username: string, templates?: string[] }} user */
+/** @param {{ username: string, templates?: string[] } | null | undefined} user */
 export function accessLabel(user) {
   if (!user) return 'No user';
-  if (user.username === 'admin') return 'All documents, including unmatched';
+  if (isAdmin(user)) return 'All documents, including unmatched';
   const templates = user.templates || [];
-  if (templates.includes('*')) return 'All templated documents';
   if (templates.length === 0) return 'No templates assigned';
   return templates.join(', ');
 }
 
 /**
- * Unmatched and sidecar-less documents are visible only to admin.
- * A non-admin `*` grant still does not include those documents.
+ * Unmatched and sidecar-less documents are admin-only.
  * @param {{ template_id?: string | null, status?: string }} doc
  */
 export function isAdminOnly(doc) {
@@ -104,15 +125,15 @@ export function isAdminOnly(doc) {
 }
 
 /**
- * @param {{ username: string, templates?: string[] } | null | undefined} user
+ * @param {{ username?: string, templates?: string[] } | null | undefined} user
  * @param {{ template_id?: string | null, status?: string }} doc
+ * @param {string} [folder]
  */
-export function canSeeDocument(user, doc) {
+export function canSeeDocument(user, doc, folder) {
   if (!user) return false;
-  if (user.username === 'admin') return true;
-  if (isAdminOnly(doc)) return false;
+  if (isAdmin(user)) return true;
+  if (folder === 'exceptions' || isAdminOnly(doc)) return false;
   const templates = user.templates || [];
-  if (templates.includes('*')) return true;
   return templates.includes(String(doc.template_id));
 }
 

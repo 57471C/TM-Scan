@@ -7,7 +7,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/lib/access.test.js src/lib/highlight.test.js src/lib/panes.test.js src/lib/paths.test.js src/lib/server/admin.test.js src/lib/server/share.test.js src/lib/serverStatus.test.js"
+    "test": "node --test src/lib/access.test.js src/lib/highlight.test.js src/lib/panes.test.js src/lib/paths.test.js src/lib/server/admin.test.js src/lib/server/share.test.js src/lib/server/users.test.js src/lib/serverStatus.test.js"
   },
   "devDependencies": {
     "@sveltejs/adapter-auto": "^3.0.0",
@@ -20,6 +20,7 @@
     "vite": "^5.0.0"
   },
   "dependencies": {
+    "bcryptjs": "^3.0.3",
     "pdfjs-dist": "^4.0.0"
   }
 }

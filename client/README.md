@@ -41,9 +41,11 @@ Restarting the client runs `npm run dev -- --host` so the `marker` hostname keep
 
 ## Users
 
-`users.json` maps a username to the template ids that person can see. The `admin` user sees every document, including unmatched PDFs and PDFs with no template. Everyone else only sees documents whose `template_id` is in their list.
+Sign in on the review page. `POST /api/login` checks the password and sets the `tm_scan_session` cookie. Review, processed, and exceptions listings, file downloads, and moves require that session.
 
-The user picker stores the choice in the `tm_scan_user` cookie. Until a cookie is set, the app uses `TM_SCAN_USER` or `admin`.
+Accounts live in `server/users.json`, next to `config.json`. Each entry has `username`, a bcrypt `password_hash`, and `templates`. `["*"]` grants every template, including unmatched and exception documents, and is the only grant that can open the Users page. Other accounts see only documents whose `template_id` is in their list.
+
+The file is seeded with username `admin`, password `admin`, and `templates: ["*"]`. The password is stored only as a hash. An admin can add, edit, and delete users from the Users page. The last admin cannot be deleted.
 
 ## Approve
 

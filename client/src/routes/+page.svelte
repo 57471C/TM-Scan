@@ -4,6 +4,7 @@
   import { onMount } from 'svelte';
   import { workspaceHref } from '$lib/access.js';
   import AdminGate from '$lib/AdminGate.svelte';
+  import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
   import {
     COLUMNS,
@@ -116,7 +117,7 @@
   /** @type {HTMLInputElement | null} */
   let selectAllEl = null;
 
-  $: visibleNames = data.documents.map((doc) => doc.filename);
+  $: visibleNames = (data.documents || []).map((doc) => doc.filename);
   $: selectedCount = visibleNames.filter((name) => checked.includes(name)).length;
   $: allChecked = visibleNames.length > 0 && selectedCount === visibleNames.length;
   $: someChecked = selectedCount > 0 && !allChecked;
@@ -145,6 +146,11 @@
   function askDeleteSelected() {
     pendingNames = visibleNames.filter((name) => checked.includes(name));
     if (pendingNames.length > 0) deleteDialog?.showModal();
+  }
+
+  async function logout() {
+    await fetch('/api/logout', { method: 'POST' });
+    window.location.href = '/';
   }
 
   async function moveSelected() {
@@ -392,7 +398,7 @@
     }
   }
 
-  $: activeFolder = data.folders.find((folder) => folder.id === data.folder);
+  $: activeFolder = (data.folders || []).find((folder) => folder.id === data.folder);
   $: serverRunning = data.serverState?.running === true;
   $: serverDetail = data.serverState?.detail || 'Rust server status unknown';
   $: approveError = form?.action === 'approve' && form.filename === data.selected?.filename ? form.error : '';
@@ -434,9 +440,14 @@
 </script>
 
 <svelte:head>
-  <title>TM-Scan · {data.folder}</title>
+  <title>{data.authenticated ? `TM-Scan · ${data.folder}` : 'TM-Scan · Sign in'}</title>
 </svelte:head>
 
+{#if !data.authenticated}
+  <div class="flex min-h-screen items-center justify-center px-4">
+    <LoginForm />
+  </div>
+{:else}
 <div
   class="flex min-h-screen flex-col lg:h-screen lg:overflow-hidden"
   class:select-none={dragging}
@@ -452,6 +463,15 @@
     </div>
     <div class="flex items-center gap-3">
       <p class="hidden max-w-md truncate text-xs text-zinc-500 sm:block" title={data.root}>{data.root}</p>
+      {#if data.user.admin}
+        <a
+          href="/users"
+          class="rounded border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+          data-users-link
+        >
+          Users
+        </a>
+      {/if}
       <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
       <button
         class="rounded px-2.5 py-1 text-xs font-medium text-white {serverRunning
@@ -526,33 +546,19 @@
         </ul>
       </div>
 
-      <form method="POST" action="?/switchUser" class="mt-auto border-t border-zinc-200 px-3 py-3 dark:border-zinc-800">
-        <input type="hidden" name="folder" value={data.folder} />
-        <input type="hidden" name="doc" value={data.selected?.filename || ''} />
-        <label class="block text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500" for="user">User</label>
-        <div class="mt-2 flex gap-2">
-          <select
-            id="user"
-            name="username"
-            class="w-full rounded border border-zinc-300 bg-white px-2 py-1.5 text-sm text-zinc-900 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-            on:change={(event) => event.currentTarget.form?.requestSubmit()}
-          >
-            {#each data.usernames as name}
-              <option value={name} selected={name === data.user.username}>{name}</option>
-            {/each}
-          </select>
-          <button
-            class="rounded border border-zinc-300 px-2 py-1.5 text-xs text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
-            type="submit"
-          >
-            Apply
-          </button>
-        </div>
-        <p class="mt-2 text-xs leading-5 text-zinc-500" data-user={data.user.username}>{data.user.accessLabel}</p>
-        {#if form?.action === 'switchUser' && form.error}
-          <p class="mt-2 text-xs text-rose-700 dark:text-rose-300">{form.error}</p>
-        {/if}
-      </form>
+      <div class="mt-auto border-t border-zinc-200 px-3 py-3 dark:border-zinc-800">
+        <p class="text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">Signed in</p>
+        <p class="mt-2 text-sm text-zinc-900 dark:text-zinc-100" data-user={data.user.username}>{data.user.username}</p>
+        <p class="mt-1 text-xs leading-5 text-zinc-500">{data.user.accessLabel}</p>
+        <button
+          class="mt-3 rounded border border-zinc-300 px-2.5 py-1 text-xs text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+          type="button"
+          data-logout
+          on:click={logout}
+        >
+          Log out
+        </button>
+      </div>
     </nav>
 
     <main class="min-h-[16rem] min-w-0 flex-1 overflow-auto">
@@ -981,3 +987,4 @@
     </form>
   </dialog>
 </div>
+{/if}

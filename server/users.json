@@ -1,0 +1,9 @@
+[
+  {
+    "username": "admin",
+    "password_hash": "$2b$10$lMynrUHKRpigybDTPBBWqOe1ZJATemZltfci5cP4teKu3mBRFRHPO",
+    "templates": [
+      "*"
+    ]
+  }
+]

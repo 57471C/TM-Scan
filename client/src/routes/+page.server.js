@@ -3,9 +3,9 @@ import {
   FOLDERS,
   accessLabel,
   documentDetail,
+  isAdmin,
   safeFieldName,
   safePdfName,
-  sortedUsernames,
   tableRow
 } from '$lib/access.js';
 import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace, shareRoot } from '$lib/server/share.js';
@@ -18,11 +18,9 @@ import {
   runAdminOp
 } from '$lib/server/admin.js';
 import { rustServerState } from '$lib/serverStatus.js';
-import { loadUsers, resolveRequestUser } from '$lib/server/users.js';
+import { userFromCookies } from '$lib/server/users.js';
 
-const COOKIE = 'tm_scan_user';
-
-function cookieOptions() {
+function adminCookieOptions() {
   // The review app is served over plain HTTP, including the VPN hostname
   // `marker`. A Secure cookie would be dropped on that host.
   return {
@@ -30,12 +28,26 @@ function cookieOptions() {
     httpOnly: true,
     sameSite: 'lax',
     secure: false,
-    maxAge: 60 * 60 * 24 * 30
+    maxAge: 60 * 60 * 12
   };
 }
 
-function adminCookieOptions() {
-  return { ...cookieOptions(), maxAge: 60 * 60 * 12 };
+function signedOut() {
+  return {
+    authenticated: false,
+    root: '',
+    shareMissing: false,
+    folder: 'review',
+    folders: [],
+    user: null,
+    documents: [],
+    selected: null,
+    notice: null,
+    adminUnlocked: false,
+    adminLog: '',
+    adminStatus: '',
+    serverState: { running: false, detail: '' }
+  };
 }
 
 function noticeFor(url, folder) {
@@ -72,13 +84,13 @@ function noticeFor(url, folder) {
 }
 
 export async function load({ url, cookies }) {
-  let users;
+  let user;
   try {
-    users = await loadUsers();
+    user = await userFromCookies(cookies);
   } catch (cause) {
     throw error(500, cause.message);
   }
-  const user = resolveRequestUser(users, cookies.get(COOKIE));
+  if (!user) return signedOut();
   const requested = url.searchParams.get('folder') || 'review';
   const folder = FOLDERS.includes(requested) ? requested : 'review';
   const adminUnlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
@@ -99,6 +111,7 @@ export async function load({ url, cookies }) {
     : null;
 
   return {
+    authenticated: true,
     root: workspace.root,
     shareMissing: workspace.shareMissing,
     folder,
@@ -106,10 +119,9 @@ export async function load({ url, cookies }) {
     user: {
       username: user.username,
       templates: user.templates,
-      admin: user.username === 'admin',
+      admin: isAdmin(user),
       accessLabel: accessLabel(user)
     },
-    usernames: sortedUsernames(users),
     documents: workspace.documents.map(tableRow),
     selected: selected ? documentDetail(folder, selected) : null,
     notice: noticeFor(url, folder),
@@ -121,24 +133,6 @@ export async function load({ url, cookies }) {
 }
 
 export const actions = {
-  switchUser: async ({ request, cookies }) => {
-    const data = await request.formData();
-    const username = String(data.get('username') || '');
-    let users;
-    try {
-      users = await loadUsers();
-    } catch (cause) {
-      return fail(500, { action: 'switchUser', error: cause.message });
-    }
-    if (!users[username]) return fail(400, { action: 'switchUser', error: 'Unknown user' });
-    cookies.set(COOKIE, username, cookieOptions());
-    const folder = FOLDERS.includes(String(data.get('folder'))) ? String(data.get('folder')) : 'review';
-    const doc = safePdfName(String(data.get('doc') || ''));
-    const params = new URLSearchParams({ folder });
-    if (doc) params.set('doc', doc);
-    throw redirect(303, `/?${params.toString()}`);
-  },
-
   approve: async ({ request, cookies }) => {
     const data = await request.formData();
     const filename = String(data.get('filename') || '');
@@ -152,8 +146,8 @@ export const actions = {
     }
 
     try {
-      const users = await loadUsers();
-      const user = resolveRequestUser(users, cookies.get(COOKIE));
+      const user = await userFromCookies(cookies);
+      if (!user) return fail(401, { action: 'approve', error: 'Login required', filename: safePdfName(filename) || '', values: edits });
       const result = await approveDocument({
         root: shareRoot(),
         filename,
@@ -185,8 +179,10 @@ export const actions = {
     const folder = String(data.get('folder') || '');
     const open = safePdfName(String(data.get('open') || ''));
     try {
-      const users = await loadUsers();
-      const user = resolveRequestUser(users, cookies.get(COOKIE));
+      const user = await userFromCookies(cookies);
+      if (!user) {
+        return fail(401, { action: 'deleteDocument', error: 'Login required', filename: safePdfName(filenames[0] || '') || '' });
+      }
       const result = await removeDocuments({
         root: shareRoot(),
         folder,

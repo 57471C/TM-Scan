@@ -88,6 +88,18 @@ test('workspace lists visible pdfs and hides other templates', async () => {
     assert.equal(hidden, null);
     const opened = await openPdf(root, 'review', '../processed/swp.csv', admin);
     assert.equal(opened, null);
+
+    await writeFile(path.join(root, 'exceptions', 'lost.pdf'), '%PDF-1.4\n');
+    await writeFile(
+      path.join(root, 'exceptions', 'lost.json'),
+      `${JSON.stringify(sidecar({ template_id: 'swp', status: 'matched', source_file: 'lost.pdf' }), null, 2)}\n`
+    );
+    const exceptionsAsSwp = await loadWorkspace(root, 'exceptions', swpUser);
+    assert.deepEqual(exceptionsAsSwp.documents, []);
+    assert.equal(exceptionsAsSwp.folders.find((folder) => folder.id === 'exceptions').count, 0);
+    assert.equal(await openPdf(root, 'exceptions', 'lost.pdf', swpUser), null);
+    const exceptionsAsAdmin = await loadWorkspace(root, 'exceptions', admin);
+    assert.deepEqual(exceptionsAsAdmin.documents.map((doc) => doc.filename), ['lost.pdf']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
