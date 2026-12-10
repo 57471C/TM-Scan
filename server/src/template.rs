@@ -200,14 +200,12 @@ fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> Ext
         };
     };
     let value = match field.extract.as_str() {
+        "numerals" if is_doc_id_anchor(&field.anchor) => {
+            extract_doc_id_number(text, after, field.min_digits, field.max_digits)
+        }
         "numerals" => extract_numerals(text, after, field.min_digits, field.max_digits),
         "numerals_next_line" => {
-            let next = extract_next_line(text, after);
-            if let Some(pos) = text[after..].find(next.trim()) {
-                extract_numerals(text, after + pos, field.min_digits, field.max_digits)
-            } else {
-                extract_numerals(&next, 0, field.min_digits, field.max_digits)
-            }
+            extract_staff_id(text, after, field.min_digits, field.max_digits)
         }
         "label_vendor" => extract_label_vendor(text, after, boxes),
         "label_order" => extract_label_order(text, after, boxes),
@@ -474,12 +472,29 @@ fn field_is_missing(field: &ExtractedField) -> bool {
 }
 
 fn find_anchor_end(text: &str, anchor: &str) -> Option<usize> {
-    let anchor = anchor_pattern(anchor);
-    if anchor.is_empty() {
+    let pattern = anchor_pattern(anchor);
+    if pattern.is_empty() {
         return None;
     }
+    let doc_id = is_doc_id_anchor(anchor);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    (0..chars.len()).find_map(|start| match_anchor_at(&chars, start, &anchor))
+    (0..chars.len()).find_map(|start| match_anchor_at(&chars, start, &pattern, doc_id))
+}
+
+/// DocID, DoclD, DociD, and DocId are the same label. OCR swaps I and l.
+fn is_doc_id_anchor(anchor: &str) -> bool {
+    let compact: String = anchor
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect();
+    let chars: Vec<char> = compact.chars().collect();
+    chars.len() == 5
+        && chars[0] == 'd'
+        && chars[1] == 'o'
+        && chars[2] == 'c'
+        && (chars[3] == 'i' || chars[3] == 'l')
+        && chars[4] == 'd'
 }
 
 fn anchor_pattern(anchor: &str) -> Vec<char> {
@@ -496,7 +511,12 @@ fn anchor_pattern(anchor: &str) -> Vec<char> {
     pattern
 }
 
-fn match_anchor_at(text: &[(usize, char)], start: usize, anchor: &[char]) -> Option<usize> {
+fn match_anchor_at(
+    text: &[(usize, char)],
+    start: usize,
+    anchor: &[char],
+    doc_id: bool,
+) -> Option<usize> {
     let mut text_index = start;
     let mut anchor_index = 0;
     while anchor_index < anchor.len() {
@@ -511,7 +531,7 @@ fn match_anchor_at(text: &[(usize, char)], start: usize, anchor: &[char]) -> Opt
             continue;
         }
         if text_index >= text.len()
-            || !chars_eq_ignore_case(text[text_index].1, anchor[anchor_index])
+            || !chars_eq_for_anchor(text[text_index].1, anchor[anchor_index], doc_id)
         {
             return None;
         }
@@ -522,6 +542,17 @@ fn match_anchor_at(text: &[(usize, char)], start: usize, anchor: &[char]) -> Opt
     Some(byte + ch.len_utf8())
 }
 
+fn chars_eq_for_anchor(left: char, right: char, doc_id: bool) -> bool {
+    if chars_eq_ignore_case(left, right) {
+        return true;
+    }
+    doc_id && is_i_or_l(left) && is_i_or_l(right)
+}
+
+fn is_i_or_l(ch: char) -> bool {
+    matches!(ch.to_ascii_lowercase(), 'i' | 'l')
+}
+
 fn chars_eq_ignore_case(left: char, right: char) -> bool {
     if left == right || left.eq_ignore_ascii_case(&right) {
         return true;
@@ -529,6 +560,83 @@ fn chars_eq_ignore_case(left: char, right: char) -> bool {
     let left: String = left.to_lowercase().collect();
     let right: String = right.to_lowercase().collect();
     left == right
+}
+
+/// Next 1–5 digit DocID on the anchor line, or on the line immediately after it.
+fn extract_doc_id_number(
+    text: &str,
+    after: usize,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> String {
+    let mut lines = text[after..].lines();
+    let same = lines.next().unwrap_or("");
+    if let Some(number) = first_bounded_number(same, min_digits, max_digits) {
+        return number;
+    }
+    if let Some(next) = lines.next() {
+        if let Some(number) = first_bounded_number(next, min_digits, max_digits) {
+            return number;
+        }
+    }
+    String::new()
+}
+
+/// After SWPD:, skip the 8-digit date line, then take the next 3–4 digit number.
+/// An empty or non-matching line still leaves the two lines after that.
+fn extract_staff_id(
+    text: &str,
+    after: usize,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> String {
+    let lines: Vec<&str> = text[after..].lines().collect();
+    let date_on_same = lines.first().is_some_and(|line| contains_digit_run(line, 8));
+    let date_on_next = lines.get(1).is_some_and(|line| contains_digit_run(line, 8));
+    let start = if date_on_same {
+        1
+    } else if date_on_next {
+        2
+    } else {
+        1
+    };
+    for line in lines.iter().skip(start).take(3) {
+        if let Some(number) = first_bounded_number(line, min_digits, max_digits) {
+            return number;
+        }
+    }
+    String::new()
+}
+
+fn contains_digit_run(line: &str, len: usize) -> bool {
+    first_bounded_number(line, Some(len), Some(len)).is_some()
+}
+
+/// First digit run whose length is inside the template bounds. Longer and shorter runs are skipped.
+fn first_bounded_number(
+    line: &str,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && chars[index].is_ascii_digit() {
+            index += 1;
+        }
+        let len = index - start;
+        let long_enough = min_digits.map(|min| len >= min).unwrap_or(true);
+        let short_enough = max_digits.map(|max| len <= max).unwrap_or(true);
+        if long_enough && short_enough {
+            return Some(chars[start..index].iter().collect());
+        }
+    }
+    None
 }
 
 fn extract_numerals(
@@ -683,6 +791,94 @@ mod tests {
         assert!(is_word_numbers("COLES-284326056"));
         assert!(!is_word_numbers("coles for business"));
         assert!(!is_word_numbers("284326056"));
+    }
+
+    fn swp_field(name: &str, anchor: &str, extract: &str, min: usize, max: usize) -> Field {
+        Field {
+            name: name.into(),
+            anchor: anchor.into(),
+            extract: extract.into(),
+            direction: "right".into(),
+            required: true,
+            min_digits: Some(min),
+            max_digits: Some(max),
+        }
+    }
+
+    fn field_value(text: &str, field: &Field) -> Option<String> {
+        extract_field(field, text, &[]).value
+    }
+
+    #[test]
+    fn doc_id_anchor_treats_i_and_l_as_the_same_letter() {
+        let field = swp_field("doc_id", "DoclD", "numerals", 1, 5);
+        for label in ["DocID", "DoclD", "DociD", "DocId"] {
+            let text = format!("SWPD:               20261207\n4130 {label}              397");
+            assert_eq!(
+                field_value(&text, &field).as_deref(),
+                Some("397"),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn doc_id_reads_the_same_line_or_the_following_line_only() {
+        let field = swp_field("doc_id", "DocID", "numerals", 1, 5);
+        assert_eq!(
+            field_value("4130 DocID\n97", &field).as_deref(),
+            Some("97")
+        );
+        assert_eq!(field_value("DocID\n\n97", &field), None);
+        assert_eq!(
+            field_value("DocID 20261207 32", &field).as_deref(),
+            Some("32")
+        );
+    }
+
+    #[test]
+    fn other_anchors_do_not_treat_i_and_l_as_the_same_letter() {
+        let field = swp_field("code", "Serial", "numerals", 1, 5);
+        assert_eq!(field_value("SeriaI 12", &field), None);
+        assert_eq!(field_value("Serial 12", &field).as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn staff_id_skips_the_swpd_date_and_reads_a_nearby_line() {
+        let field = swp_field("staff_id", "SWPD:", "numerals_next_line", 3, 4);
+        assert_eq!(
+            field_value("SWPD: 20261012\n1426 DoclD 32", &field).as_deref(),
+            Some("1426")
+        );
+        assert_eq!(
+            field_value("SWPD:\n20260820\n4130 DocID 97", &field).as_deref(),
+            Some("4130")
+        );
+        assert_eq!(
+            field_value("SWPD:\n20260820\njunk\nName\n3598 DoclD 397", &field).as_deref(),
+            Some("3598")
+        );
+        assert_eq!(
+            field_value("SWPD:\n20260820\njunk\nName\nalso\n3598", &field),
+            None
+        );
+        assert_eq!(
+            field_value("SWPD:\n20260820 o)\n97 4130 DocID", &field).as_deref(),
+            Some("4130")
+        );
+    }
+
+    #[test]
+    fn swpd_numerals_still_read_the_eight_digit_date() {
+        let field = swp_field("swpd", "SWPD:", "numerals", 8, 8);
+        assert_eq!(
+            field_value("SWPD:\n20260820\n4130 DocID 97", &field).as_deref(),
+            Some("20260820")
+        );
+        assert_eq!(
+            field_value("SWPD:               20261207\n4130 DocID 397", &field).as_deref(),
+            Some("20261207")
+        );
     }
 
     #[test]
