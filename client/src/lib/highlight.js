@@ -120,7 +120,10 @@ export function whenTextLayerRendered(target, renderPromise) {
  */
 
 /**
- * Scale OCR word boxes onto the rendered page and keep the word nearest each field value.
+ * Scale OCR word boxes onto the rendered page.
+ * A word matches only when its text equals the field value.
+ * Vendor and order also match the one WORD-NUMBERS token, such as COLES-284326056,
+ * and that token wins over the same letters or digits printed elsewhere.
  * @param {OcrWord[] | null | undefined} boxes
  * @param {PageViewport | null | undefined} viewport
  * @param {Array<{ name?: string, anchor?: string, value?: unknown }> | null | undefined} fields
@@ -156,8 +159,8 @@ export function matchOcrBoxes(boxes, viewport, fields, pageNumber) {
     const value = field.value == null ? '' : String(field.value).trim();
     if (value.length < 2) continue;
     const anchorText = typeof field.anchor === 'string' ? field.anchor.trim() : '';
-    const anchor = anchorText.length >= 2 ? nearestWord(words, anchorText, null) : null;
-    const word = nearestWord(words, value, anchor);
+    const anchor = anchorText.length >= 2 ? nearestWord(words, anchorText, null, '') : null;
+    const word = nearestWord(words, value, anchor, name);
     if (!word) continue;
     const box = percentOcrBox(word, imageW, imageH, name);
     if (box) marks.push(box);
@@ -166,24 +169,29 @@ export function matchOcrBoxes(boxes, viewport, fields, pageNumber) {
 }
 
 /**
- * Prefer an exact word, then the one closest to the anchor.
+ * Exact word, or the WORD-NUMBERS token for vendor/order.
+ * The token is preferred, so the barcode label wins over the logo and other copies of the number.
  * @param {OcrWord[]} words
  * @param {string} query
  * @param {OcrWord | null} anchor
+ * @param {string} fieldName
  */
-function nearestWord(words, query, anchor) {
+function nearestWord(words, query, anchor, fieldName) {
   const needle = normalizeWord(query);
   if (!needle) return null;
   /** @type {OcrWord[]} */
-  const hits = words.filter((word) => {
-    const text = normalizeWord(word.text);
-    return text === needle || text.includes(needle);
-  });
+  const exact = [];
+  /** @type {OcrWord[]} */
+  const tokens = [];
+  for (const word of words) {
+    const kind = wordMatchKind(word, needle, fieldName);
+    if (kind === 'token') tokens.push(word);
+    else if (kind === 'exact') exact.push(word);
+  }
+  const hits = tokens.length ? tokens : exact;
   if (!hits.length) return null;
   const anchorCenter = anchor ? wordCenter(anchor) : null;
   hits.sort((a, b) => {
-    const exactDelta = exactScore(a, needle) - exactScore(b, needle);
-    if (exactDelta) return exactDelta;
     if (anchorCenter) {
       const dist = wordDistance(a, anchorCenter) - wordDistance(b, anchorCenter);
       if (Math.abs(dist) > 0.5) return dist;
@@ -193,9 +201,28 @@ function nearestWord(words, query, anchor) {
   return hits[0];
 }
 
-/** @param {OcrWord} word @param {string} needle */
-function exactScore(word, needle) {
-  return normalizeWord(word.text) === needle ? 0 : 1;
+/**
+ * @param {OcrWord} word
+ * @param {string} needle
+ * @param {string} fieldName
+ * @returns {'exact' | 'token' | ''}
+ */
+function wordMatchKind(word, needle, fieldName) {
+  const raw = String(word.text || '').trim();
+  if (normalizeWord(raw) === needle) return 'exact';
+  const token = wordNumbersToken(raw);
+  if (!token) return '';
+  const name = String(fieldName || '').toLowerCase();
+  if (name === 'vendor' && token.vendor === needle) return 'token';
+  if (name === 'order' && token.order === needle) return 'token';
+  return '';
+}
+
+/** Letters, one hyphen, then digits. The same shape as COLES-284326056. */
+function wordNumbersToken(text) {
+  const match = /^([A-Za-z]+)-(\d+)$/.exec(text);
+  if (!match) return null;
+  return { vendor: match[1].toLowerCase(), order: match[2] };
 }
 
 /** @param {string | undefined} text */

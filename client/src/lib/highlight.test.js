@@ -162,6 +162,37 @@ test('ocr word boxes scale onto the page and keep the sticker number', () => {
   assert.deepEqual(matchOcrBoxes([], viewport, [{ name: 'swpd', anchor: 'SWPD:', value: '20260820' }], 1), []);
 });
 
+test('AccountsAP highlights only the barcode WORD-NUMBERS label', () => {
+  const viewport = { scale: 1, width: 1000, height: 1400 };
+  const imageW = 1000 * (300 / 72);
+  const imageH = 1400 * (300 / 72);
+  const boxes = matchOcrBoxes(
+    [
+      { text: 'AccountsAP', x: 1172, y: 104, w: 197, h: 29, page: 1 },
+      { text: 'coles', x: 188, y: 180, w: 193, h: 61, page: 1 },
+      { text: 'COLES-284326056', x: 1121, y: 243, w: 291, h: 33, page: 1 },
+      { text: '284326056', x: 2116, y: 226, w: 143, h: 21, page: 1 },
+      { text: '284326056', x: 1691, y: 814, w: 177, h: 26, page: 1 },
+      { text: 'Coles', x: 166, y: 436, w: 91, h: 28, page: 1 },
+      { text: 'BusinessOrders@coles.com.au', x: 294, y: 363, w: 519, h: 37, page: 1 }
+    ],
+    viewport,
+    [
+      { name: 'vendor', anchor: 'AccountsAP', value: 'COLES' },
+      { name: 'order', anchor: 'AccountsAP', value: '284326056' }
+    ],
+    1
+  );
+  assert.equal(boxes.length, 2);
+  for (const box of boxes) {
+    assert.ok(Math.abs(box.left - (1121 / imageW) * 100) < 0.01);
+    assert.ok(Math.abs(box.top - (243 / imageH) * 100) < 0.01);
+    assert.ok(Math.abs(box.width - (291 / imageW) * 100) < 0.01);
+    assert.ok(Math.abs(box.height - (33 / imageH) * 100) < 0.01);
+  }
+  assert.deepEqual(boxes.map((box) => box.field).sort(), ['order', 'vendor']);
+});
+
 test('drawing waits until textlayerrendered', async () => {
   const target = new EventTarget();
   let release = () => {};
