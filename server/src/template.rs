@@ -231,14 +231,12 @@ fn extract_label_order(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -
 
 /// Find the first WORD-NUMBERS token. Prefer OCR boxes (cleaner), then fall back to text.
 fn find_label_token(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -> Option<String> {
-    // First check OCR boxes for a clean WORD-NUMBERS token
-    for box in boxes {
-        let t = box.text.trim();
+    for b in boxes {
+        let t = b.text.trim();
         if is_word_numbers(t) {
             return Some(t.to_string());
         }
     }
-    // Fall back to scanning the text after the anchor
     let rest = &text[after..];
     for word in rest.split_whitespace() {
         if is_word_numbers(word) {
