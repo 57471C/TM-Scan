@@ -5,6 +5,7 @@
     "keywords": ["SWPD:"]
   },
   "split": "page",
+  "require_review": true,
   "fields": [
     {
       "name": "swpd",
