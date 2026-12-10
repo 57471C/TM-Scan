@@ -145,6 +145,17 @@ export function workspaceHref(folder, doc) {
   return `/?${params.toString()}`;
 }
 
+/** Sidebar folders. The templates entry is the admin flowchart, not a PDF list. */
+export function visibleFolders(folders, admin) {
+  return (folders || []).filter((folder) => folder.id !== 'templates' || admin);
+}
+
+/** @param {string} id */
+export function templateFlowHref(id) {
+  const params = new URLSearchParams({ folder: 'templates', flow: id });
+  return `/?${params.toString()}`;
+}
+
 /** @param {string} folder @param {string} doc */
 export function fileHref(folder, doc) {
   const params = new URLSearchParams({ folder, name: doc });

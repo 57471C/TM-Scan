@@ -9,6 +9,7 @@ import {
   tableRow
 } from '$lib/access.js';
 import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace, shareRoot } from '$lib/server/share.js';
+import { readTemplateFlows } from '$lib/server/templateCatalog.js';
 import {
   ADMIN_COOKIE,
   ADMIN_COOKIE_VALUE,
@@ -92,6 +93,7 @@ export async function load({ url, cookies }) {
   }
   if (!user) return signedOut();
   const requested = url.searchParams.get('folder') || 'review';
+  if (requested === 'templates' && !isAdmin(user)) throw redirect(303, '/?folder=review');
   const folder = FOLDERS.includes(requested) ? requested : 'review';
   const adminUnlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
   const statusPromise = adminStatus().then(
@@ -109,6 +111,9 @@ export async function load({ url, cookies }) {
   const selected = requestedDoc
     ? workspace.documents.find((doc) => doc.filename === requestedDoc) || null
     : null;
+  const flows = isAdmin(user) ? await readTemplateFlows() : [];
+  const requestedFlow = url.searchParams.get('flow') || '';
+  const selectedFlow = folder === 'templates' ? flows.find((flow) => flow.id === requestedFlow) || null : null;
 
   return {
     authenticated: true,
@@ -124,6 +129,8 @@ export async function load({ url, cookies }) {
     },
     documents: workspace.documents.map(tableRow),
     selected: selected ? documentDetail(folder, selected) : null,
+    flows,
+    selectedFlow,
     notice: noticeFor(url, folder),
     adminUnlocked,
     adminLog,

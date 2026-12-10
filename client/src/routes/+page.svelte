@@ -2,8 +2,9 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount } from 'svelte';
-  import { workspaceHref } from '$lib/access.js';
+  import { templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import AdminGate from '$lib/AdminGate.svelte';
+  import FlowChart from '$lib/FlowChart.svelte';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
   import {
@@ -399,6 +400,7 @@
   }
 
   $: activeFolder = (data.folders || []).find((folder) => folder.id === data.folder);
+  $: navFolders = visibleFolders(data.folders, data.user?.admin);
   $: serverRunning = data.serverState?.running === true;
   $: serverDetail = data.serverState?.detail || 'Rust server status unknown';
   $: approveError = form?.action === 'approve' && form.filename === data.selected?.filename ? form.error : '';
@@ -465,13 +467,6 @@
       <p class="hidden max-w-md truncate text-xs text-zinc-500 sm:block" title={data.root}>{data.root}</p>
       {#if data.user.admin}
         <a
-          href="/templates"
-          class="rounded border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
-          data-templates-link
-        >
-          Templates
-        </a>
-        <a
           href="/users"
           class="rounded border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
           data-users-link
@@ -534,7 +529,7 @@
       <div class="px-3 py-3">
         <p class="px-2 pb-2 text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">Folders</p>
         <ul class="space-y-0.5">
-          {#each data.folders as folder}
+          {#each navFolders as folder}
             <li>
               <a
                 href={workspaceHref(folder.id)}
@@ -546,7 +541,13 @@
                 aria-current={folder.id === data.folder ? 'page' : undefined}
               >
                 <span>{folder.id}</span>
-                <span class="tabular-nums text-xs text-zinc-500">{folder.missing ? '—' : folder.count}</span>
+                <span class="tabular-nums text-xs text-zinc-500">
+                  {#if folder.id === 'templates'}
+                    {(data.flows || []).length}
+                  {:else}
+                    {folder.missing ? '—' : folder.count}
+                  {/if}
+                </span>
               </a>
             </li>
           {/each}
@@ -569,6 +570,41 @@
     </nav>
 
     <main class="min-h-[16rem] min-w-0 flex-1 overflow-auto">
+      {#if data.folder === 'templates'}
+        <div class="border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
+          <h2 class="text-sm font-medium text-zinc-800 dark:text-zinc-200">templates</h2>
+        </div>
+        {#if (data.flows || []).length === 0}
+          <p class="px-4 py-8 text-sm text-zinc-500" data-templates-empty>No templates found.</p>
+        {:else}
+          <ul class="grid gap-3 p-4 sm:grid-cols-2" data-template-list>
+            {#each data.flows as flow}
+              <li>
+                <a
+                  class="block h-full rounded-lg border p-4 {flow.id === data.selectedFlow?.id
+                    ? 'border-sky-500 bg-sky-50 dark:border-sky-500 dark:bg-sky-950/40'
+                    : 'border-zinc-200 bg-white hover:border-sky-500 dark:border-zinc-700 dark:bg-zinc-900'}"
+                  href={templateFlowHref(flow.id)}
+                  data-template-card={flow.id}
+                  data-selected={flow.id === data.selectedFlow?.id ? 'true' : 'false'}
+                  aria-current={flow.id === data.selectedFlow?.id ? 'true' : undefined}
+                >
+                  <h2 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">{flow.name}</h2>
+                  <p class="mt-1 font-mono text-xs text-zinc-500">{flow.id}</p>
+                  <p class="mt-3 text-sm text-zinc-600 dark:text-zinc-300">
+                    {flow.keywords.length ? flow.keywords.join(', ') : 'No keywords'}
+                  </p>
+                  <p class="mt-2 text-xs text-zinc-500">
+                    {flow.fieldCount}
+                    {flow.fieldCount === 1 ? 'field' : 'fields'}
+                    · {flow.destination}
+                  </p>
+                </a>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      {:else}
       <div class="flex items-baseline justify-between gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
         <h2 class="text-sm font-medium text-zinc-800 dark:text-zinc-200">{data.folder}</h2>
         <div class="flex items-center gap-3">
@@ -740,6 +776,7 @@
           {/if}
         </tbody>
       </table>
+      {/if}
     </main>
 
     <aside
@@ -764,7 +801,19 @@
         on:keydown={(event) => onPaneKey('panel', event)}
       ></div>
 
-      {#if data.selected}
+      {#if data.folder === 'templates'}
+        <div class="min-h-0 flex-1 overflow-auto px-4 py-4" data-template-flow>
+          {#if data.selectedFlow}
+            <h2 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">{data.selectedFlow.name}</h2>
+            <p class="mt-1 font-mono text-xs text-zinc-500">{data.selectedFlow.id}</p>
+            <div class="mt-4" data-flow={data.selectedFlow.id}>
+              <FlowChart nodes={data.selectedFlow.nodes} label="Flow for {data.selectedFlow.name}" />
+            </div>
+          {:else}
+            <p class="text-sm text-zinc-500">Select a template to see its flow.</p>
+          {/if}
+        </div>
+      {:else if data.selected}
         <div class="shrink-0 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
           <h2 class="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-50" title={data.selected.filename}>{data.selected.filename}</h2>
           <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">

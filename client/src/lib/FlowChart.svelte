@@ -8,7 +8,7 @@
 <div class="mx-auto flex w-full max-w-xl flex-col items-center" role="list" aria-label={label} data-flow-nodes>
   {#each nodes as node, index}
     <article
-      class="w-full rounded-lg border border-zinc-200 bg-white p-4 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+      class="w-full rounded-lg border border-sky-300 bg-sky-100 p-4 text-zinc-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-zinc-100"
       role="listitem"
       data-node={node.kind}
       data-node-title={node.title}
@@ -19,7 +19,7 @@
       <dl class="mt-3 space-y-1.5">
         {#each node.lines as line}
           <div class="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-2 text-sm" data-line={line.label}>
-            <dt class="text-zinc-500">{line.label}</dt>
+            <dt class="text-zinc-600 dark:text-zinc-400">{line.label}</dt>
             <dd class="break-all font-mono text-xs leading-5 text-zinc-800 dark:text-zinc-200">{line.value}</dd>
           </div>
         {/each}
@@ -27,9 +27,9 @@
       {#if node.columns && node.columns.length}
         <table class="mt-3 w-full border-collapse text-xs" data-csv-columns>
           <thead>
-            <tr class="text-left text-zinc-500">
-              <th class="border-b border-zinc-200 py-1 pr-2 font-medium dark:border-zinc-700" scope="col">Header</th>
-              <th class="border-b border-zinc-200 py-1 font-medium dark:border-zinc-700" scope="col">Value</th>
+            <tr class="text-left text-zinc-600 dark:text-zinc-400">
+              <th class="border-b border-sky-200 py-1 pr-2 font-medium dark:border-sky-800" scope="col">Header</th>
+              <th class="border-b border-sky-200 py-1 font-medium dark:border-sky-800" scope="col">Value</th>
             </tr>
           </thead>
           <tbody>

@@ -15,6 +15,8 @@ import {
   safePdfName,
   parseOcrBoxes,
   summarizeDocument,
+  templateFlowHref,
+  visibleFolders,
   workspaceHref
 } from './access.js';
 
@@ -157,4 +159,8 @@ test('summarize reads the sidecar columns and approval confirms edited fields', 
 test('workspace links keep the folder and document', () => {
   assert.equal(workspaceHref('review'), '/?folder=review');
   assert.equal(workspaceHref('processed', '0626_001 Signed.pdf'), '/?folder=processed&doc=0626_001+Signed.pdf');
+  assert.equal(templateFlowHref('AccountsAP'), '/?folder=templates&flow=AccountsAP');
+  const folders = [{ id: 'review' }, { id: 'templates' }, { id: 'processed' }];
+  assert.deepEqual(visibleFolders(folders, true).map((folder) => folder.id), ['review', 'templates', 'processed']);
+  assert.deepEqual(visibleFolders(folders, false).map((folder) => folder.id), ['review', 'processed']);
 });

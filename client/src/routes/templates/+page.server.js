@@ -1,11 +1,5 @@
 import { redirect } from '@sveltejs/kit';
-import { isAdmin } from '$lib/access.js';
-import { readTemplateFlows } from '$lib/server/templateCatalog.js';
-import { userFromCookies } from '$lib/server/users.js';
 
-export async function load({ cookies }) {
-  const user = await userFromCookies(cookies);
-  if (!user) throw redirect(303, '/');
-  if (!isAdmin(user)) return { forbidden: true, flows: [] };
-  return { forbidden: false, flows: await readTemplateFlows() };
+export function load() {
+  throw redirect(303, '/?folder=templates');
 }
