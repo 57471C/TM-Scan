@@ -21,6 +21,10 @@ pub struct Template {
     pub confidence_threshold: f64,
     #[serde(default)]
     pub split: Option<String>,
+    /// When true, always route to review even if confidence is high.
+    /// Human verification is required before the document can be processed.
+    #[serde(default)]
+    pub require_review: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,7 +233,6 @@ fn extract_label_order(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -
         .unwrap_or_default()
 }
 
-/// Find the first WORD-NUMBERS token. Prefer OCR boxes (cleaner), then fall back to text.
 fn find_label_token(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -> Option<String> {
     for b in boxes {
         let t = b.text.trim();
@@ -257,7 +260,12 @@ fn is_word_numbers(s: &str) -> bool {
     }
 }
 
+/// Returns true if the document should auto-route to processed.
+/// Returns false if require_review is set (human must approve first).
 pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool {
+    if template.require_review {
+        return false;
+    }
     sidecar.status == "matched" && sidecar.overall_confidence > template.confidence_threshold
 }
 
@@ -675,5 +683,36 @@ mod tests {
         assert!(is_word_numbers("COLES-284326056"));
         assert!(!is_word_numbers("coles for business"));
         assert!(!is_word_numbers("284326056"));
+    }
+
+    #[test]
+    fn require_review_blocks_auto_processed() {
+        let template = Template {
+            id: "swp".into(),
+            name: "SWP".into(),
+            classification: Classification { keywords: vec![] },
+            fields: vec![],
+            output: Output {
+                output_type: "csv".into(),
+                path: "".into(),
+                rename: None,
+                csv_columns: vec![],
+            },
+            confidence_threshold: 0.5,
+            split: None,
+            require_review: true,
+        };
+        let sidecar = ReviewSidecar {
+            template_id: Some("swp".into()),
+            status: "matched".into(),
+            ocr_preview: "".into(),
+            fields: BTreeMap::new(),
+            overall_confidence: 1.0,
+            source_file: "test.pdf".into(),
+            processed_at: "".into(),
+            extraction_method: "ocr".into(),
+            ocr_boxes: vec![],
+        };
+        assert!(!routes_to_processed(&template, &sidecar));
     }
 }
