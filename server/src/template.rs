@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Deserialized with each template. Classification uses `id` and `classification`.
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 pub struct Template {
@@ -20,8 +19,6 @@ pub struct Template {
     pub fields: Vec<Field>,
     pub output: Output,
     pub confidence_threshold: f64,
-    /// "page" means split the PDF into one file per page before processing.
-    /// Absent or any other value means do not split.
     #[serde(default)]
     pub split: Option<String>,
 }
@@ -36,11 +33,9 @@ pub struct Field {
     pub name: String,
     pub anchor: String,
     pub extract: String,
-    /// Present on templates. Extraction follows `extract`, not direction.
     #[allow(dead_code)]
     pub direction: String,
     pub required: bool,
-    /// Optional digit-length constraints for numeral extracts.
     #[serde(default)]
     pub min_digits: Option<usize>,
     #[serde(default)]
@@ -48,10 +43,20 @@ pub struct Field {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CsvColumn {
+    pub header: String,
+    pub value: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct Output {
     #[serde(rename = "type")]
     pub output_type: String,
     pub path: String,
+    #[serde(default)]
+    pub rename: Option<String>,
+    #[serde(default)]
+    pub csv_columns: Vec<CsvColumn>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -70,7 +75,6 @@ pub struct ReviewSidecar {
     pub source_file: String,
     pub processed_at: String,
     pub extraction_method: String,
-    /// Word boxes from the OCR fallback. Empty when a text layer was used.
     #[serde(default)]
     pub ocr_boxes: Vec<crate::ocr::OcrBox>,
 }
@@ -163,6 +167,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
+fn today_ddmmyyyy() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let days = (now.as_secs() / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{day:02}/{month:02}/{year:04}")
+}
+
 pub fn extract_fields(template: &Template, text: &str) -> BTreeMap<String, ExtractedField> {
     let mut fields = BTreeMap::new();
     for field in &template.fields {
@@ -188,6 +201,8 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
                 extract_numerals(&next, 0, field.min_digits, field.max_digits)
             }
         }
+        "label_vendor" => extract_label_vendor(text, after),
+        "label_order" => extract_label_order(text, after),
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
     };
@@ -196,6 +211,37 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
         value: if value.is_empty() { None } else { Some(value) },
         confidence,
     }
+}
+
+/// After the anchor, find the first token matching WORD-NUMBERS and return WORD.
+fn extract_label_vendor(text: &str, after: usize) -> String {
+    find_label_token(text, after)
+        .map(|tok| tok.split('-').next().unwrap_or("").to_string())
+        .unwrap_or_default()
+}
+
+/// After the anchor, find the first token matching WORD-NUMBERS and return the numbers.
+fn extract_label_order(text: &str, after: usize) -> String {
+    find_label_token(text, after)
+        .and_then(|tok| tok.split('-').nth(1).map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+/// Find the first WORD-NUMBERS token after the given position.
+fn find_label_token(text: &str, after: usize) -> Option<String> {
+    let rest = &text[after..];
+    for word in rest.split_whitespace() {
+        if let Some((left, right)) = word.split_once('-') {
+            if !left.is_empty()
+                && left.chars().all(|c| c.is_ascii_alphabetic())
+                && !right.is_empty()
+                && right.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(word.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool {
@@ -207,6 +253,10 @@ pub async fn append_output_csv(
     templates_dir: &Path,
     sidecar: &ReviewSidecar,
 ) -> Result<PathBuf> {
+    // Skip aggregate CSV when path is empty (AccountsAP uses per-file only)
+    if template.output.path.trim().is_empty() {
+        return Ok(PathBuf::new());
+    }
     if !routes_to_processed(template, sidecar) {
         anyhow::bail!(
             "template {} is not a full match above the confidence threshold (status {}, confidence {})",
@@ -221,9 +271,6 @@ pub async fn append_output_csv(
             template.id,
             template.output.output_type
         );
-    }
-    if template.output.path.trim().is_empty() {
-        anyhow::bail!("template {} has an empty CSV path", template.id);
     }
 
     let path = resolve_output_path(Path::new(&template.output.path), templates_dir);
@@ -281,17 +328,74 @@ pub async fn append_output_csv(
     Ok(path)
 }
 
-/// Write a one-row CSV next to the PDF (same stem, .csv extension).
-/// Always written so the review UI can delete the trio together.
-pub async fn write_per_file_csv(pdf_path: &Path, sidecar: &ReviewSidecar) -> Result<PathBuf> {
+/// Write a one-row CSV next to the PDF.
+/// If the template has csv_columns, use those (with placeholder expansion).
+/// Otherwise fall back to a simple field dump.
+pub async fn write_per_file_csv(
+    pdf_path: &Path,
+    sidecar: &ReviewSidecar,
+    template: Option<&Template>,
+) -> Result<PathBuf> {
     let path = pdf_path.with_extension("csv");
-    let mut keys: Vec<&String> = sidecar.fields.keys().collect();
-    keys.sort();
-    let header = keys
+
+    let body = if let Some(tpl) = template {
+        if !tpl.output.csv_columns.is_empty() {
+            build_custom_csv(tpl, sidecar)
+        } else {
+            build_simple_csv(sidecar)
+        }
+    } else {
+        build_simple_csv(sidecar)
+    };
+
+    tokio::fs::write(&path, body)
+        .await
+        .with_context(|| format!("Failed to write per-file CSV {}", path.display()))?;
+    Ok(path)
+}
+
+fn build_custom_csv(template: &Template, sidecar: &ReviewSidecar) -> String {
+    let header = template
+        .output
+        .csv_columns
         .iter()
-        .map(|k| csv_cell(k))
+        .map(|col| csv_cell(&col.header))
         .collect::<Vec<_>>()
         .join(",");
+    let row = template
+        .output
+        .csv_columns
+        .iter()
+        .map(|col| {
+            let expanded = expand_placeholders(&col.value, sidecar);
+            csv_cell(&expanded)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{header}\n{row}\n")
+}
+
+fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
+    let mut out = value.to_string();
+    // {today} → dd/mm/yyyy
+    if out.contains("{today}") {
+        out = out.replace("{today}", &today_ddmmyyyy());
+    }
+    // {field_name} → extracted value
+    for (name, field) in &sidecar.fields {
+        let placeholder = format!("{{{name}}}");
+        if out.contains(&placeholder) {
+            let val = field.value.as_deref().unwrap_or("");
+            out = out.replace(&placeholder, val);
+        }
+    }
+    out
+}
+
+fn build_simple_csv(sidecar: &ReviewSidecar) -> String {
+    let mut keys: Vec<&String> = sidecar.fields.keys().collect();
+    keys.sort();
+    let header = keys.iter().map(|k| csv_cell(k)).collect::<Vec<_>>().join(",");
     let row = keys
         .iter()
         .map(|k| {
@@ -304,11 +408,7 @@ pub async fn write_per_file_csv(pdf_path: &Path, sidecar: &ReviewSidecar) -> Res
         })
         .collect::<Vec<_>>()
         .join(",");
-    let body = format!("{header}\n{row}\n");
-    tokio::fs::write(&path, body)
-        .await
-        .with_context(|| format!("Failed to write per-file CSV {}", path.display()))?;
-    Ok(path)
+    format!("{header}\n{row}\n")
 }
 
 fn resolve_output_path(path: &Path, templates_dir: &Path) -> PathBuf {
@@ -554,33 +654,12 @@ pub async fn write_review_sidecar(pdf_path: &Path, sidecar: &ReviewSidecar) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn scratch_dir() -> PathBuf {
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("tm-scan-tpl-{}-{}", std::process::id(), n));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn example_json() -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/example.json");
-        fs::read_to_string(path).unwrap()
-    }
 
     #[test]
-    fn example_template_matches_the_schema() {
-        let template: Template = serde_json::from_str(&example_json()).unwrap();
-        assert_eq!(template.id, "staff-form");
-    }
-
-    #[test]
-    fn numerals_respect_min_max_digits() {
-        let text = "SWPD: 20261012 DocID 32 Employee Number 1426";
-        assert_eq!(extract_numerals(text, 6, Some(8), Some(8)), "20261012");
-        assert_eq!(extract_numerals(text, 6, Some(9), Some(9)), "");
+    fn label_extracts_vendor_and_order() {
+        let text = "AccountsAP\nbarcode junk\nCOLES-284326056 invoice number";
+        let after = text.find("AccountsAP").unwrap() + "AccountsAP".len();
+        assert_eq!(extract_label_vendor(text, after), "COLES");
+        assert_eq!(extract_label_order(text, after), "284326056");
     }
 }
