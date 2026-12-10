@@ -3,6 +3,10 @@
 //! `pdftotext` pulls the existing text. When that text is empty or shorter
 //! than [`MIN_TEXT_LAYER_CHARS`] non-whitespace characters, the first page is
 //! rendered with `pdftoppm` and read with the `tesseract` CLI.
+//!
+//! [`ocr_pdf_force_ocr`] skips the text layer and always runs that render.
+//! `process_pdf` uses it when a usable text layer matches no template, so a
+//! sticker keyword that is not in the embedded text can still classify the PDF.
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -46,6 +50,19 @@ pub async fn ocr_pdf(path: &Path) -> Result<ExtractedText> {
     tokio::task::spawn_blocking(move || extract_text(&path))
         .await
         .context("Text extraction task panicked")?
+}
+
+/// Render the first page and read it with Tesseract, even when a text layer exists.
+///
+/// The returned method is [`METHOD_OCR`] and `boxes` are the Tesseract word boxes.
+pub async fn ocr_pdf_force_ocr(path: &Path) -> Result<ExtractedText> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        ensure_pdf_file(&path)?;
+        ocr_and_log(&path)
+    })
+    .await
+    .context("Forced OCR task panicked")?
 }
 
 fn extract_text(path: &Path) -> Result<ExtractedText> {
@@ -311,6 +328,9 @@ mod tests {
             WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let err = ocr_pdf(&missing).await.unwrap_err();
+        let msg = format!("{:#}", err);
+        assert!(msg.contains("PDF not found"), "{msg}");
+        let err = ocr_pdf_force_ocr(&missing).await.unwrap_err();
         let msg = format!("{:#}", err);
         assert!(msg.contains("PDF not found"), "{msg}");
     }
