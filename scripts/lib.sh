@@ -57,6 +57,12 @@ choose_client_port() {
   return 1
 }
 
+# A process can exit between the /proc glob and this read. Redirecting tr
+# does not hide the shell's own "No such file" message, so the group does.
+read_cmdline() {
+  { tr '\0' ' ' <"$1" || true; } 2>/dev/null
+}
+
 server_pids() {
   local dir pid exe
   for dir in /proc/[0-9]*; do
@@ -73,7 +79,7 @@ client_pids() {
   for dir in /proc/[0-9]*; do
     pid=${dir#/proc/}
     [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
-    cmd=$(tr '\0' ' ' < "$dir/cmdline" 2>/dev/null || true)
+    cmd=$(read_cmdline "$dir/cmdline")
     [[ -z "$cmd" ]] && continue
     # Port 8080 belongs to another app. Never select it.
     if [[ "$cmd" == *"--port 8080"* || "$cmd" == *"--port=8080"* || "$cmd" == *":8080"* ]]; then

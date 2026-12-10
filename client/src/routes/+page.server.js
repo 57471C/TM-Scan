@@ -17,6 +17,7 @@ import {
   readAdminLog,
   runAdminOp
 } from '$lib/server/admin.js';
+import { rustServerState } from '$lib/serverStatus.js';
 import { loadUsers, resolveRequestUser } from '$lib/server/users.js';
 
 const COOKIE = 'tm_scan_user';
@@ -67,21 +68,22 @@ export async function load({ url, cookies }) {
   const user = resolveRequestUser(users, cookies.get(COOKIE));
   const requested = url.searchParams.get('folder') || 'review';
   const folder = FOLDERS.includes(requested) ? requested : 'review';
+  const adminUnlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
+  const statusPromise = adminStatus().then(
+    (text) => ({ text, error: '' }),
+    (cause) => ({ text: '', error: cause?.message || 'Could not read service status' })
+  );
+  const logPromise = adminUnlocked ? readAdminLog().catch(() => '') : Promise.resolve('');
   const workspace = await loadWorkspace(shareRoot(), folder, user);
+  const [{ text: statusText, error: statusError }, adminLog] = await Promise.all([statusPromise, logPromise]);
+  const serverState = statusText
+    ? rustServerState(statusText)
+    : { running: false, detail: statusError || 'Rust server status unknown' };
+  const serviceStatus = adminUnlocked ? statusText || statusError : '';
   const requestedDoc = safePdfName(url.searchParams.get('doc') || '');
   const selected = requestedDoc
     ? workspace.documents.find((doc) => doc.filename === requestedDoc) || null
     : null;
-  const adminUnlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
-  let adminLog = '';
-  let serviceStatus = '';
-  if (adminUnlocked) {
-    try {
-      [adminLog, serviceStatus] = await Promise.all([readAdminLog(), adminStatus()]);
-    } catch (cause) {
-      serviceStatus = cause?.message || 'Could not read service status';
-    }
-  }
 
   return {
     root: workspace.root,
@@ -100,7 +102,8 @@ export async function load({ url, cookies }) {
     notice: noticeFor(url, folder),
     adminUnlocked,
     adminLog,
-    adminStatus: serviceStatus
+    adminStatus: serviceStatus,
+    serverState
   };
 }
 

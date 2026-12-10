@@ -77,6 +77,19 @@ test('vite port choice stays off 8080', () => {
   );
 });
 
+test('a process that exits during the scan does not print a cmdline error', async () => {
+  const lib = path.join(root, 'scripts', 'lib.sh');
+  const result = await exec('bash', [
+    '-c',
+    `set -euo pipefail
+     source ${JSON.stringify(lib)}
+     read_cmdline /tmp/tm-scan-missing-cmdline-$$
+     client_pids >/dev/null`
+  ]);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout, '');
+});
+
 test('shell port choice refuses 8080 and prefers 5173', async () => {
   const lib = path.join(root, 'scripts', 'lib.sh');
   const preferred = await exec('bash', [

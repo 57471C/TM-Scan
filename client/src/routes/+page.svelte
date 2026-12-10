@@ -65,6 +65,8 @@
   let previewHeight = PREVIEW_DEFAULT;
   let ocrHeight = OCR_DEFAULT;
   let previewRender = 0;
+  let serverRunning = data.serverState?.running === true;
+  let serverDetail = data.serverState?.detail || 'Rust server status unknown';
   /** @type {HTMLElement | null} */
   let asideEl = null;
   /** @type {null | { kind: 'column' | 'panel' | 'preview' | 'ocr', column?: string, origin: number, start: number }} */
@@ -184,6 +186,19 @@
     redrawTimer = setTimeout(() => {
       previewRender += 1;
     }, 180);
+  }
+
+  async function refreshServer() {
+    try {
+      const response = await fetch('/server-status', { headers: { accept: 'application/json' } });
+      if (!response.ok) throw new Error('status failed');
+      const body = await response.json();
+      serverRunning = body?.running === true;
+      serverDetail = typeof body?.detail === 'string' && body.detail ? body.detail : 'Rust server status unknown';
+    } catch {
+      serverRunning = false;
+      serverDetail = 'Rust server status unknown';
+    }
   }
 
   function setTheme(next) {
@@ -339,6 +354,8 @@
   }
 
   $: activeFolder = data.folders.find((folder) => folder.id === data.folder);
+  $: serverRunning = data.serverState?.running === true;
+  $: serverDetail = data.serverState?.detail || 'Rust server status unknown';
   $: approveError = form?.action === 'approve' && form.filename === data.selected?.filename ? form.error : '';
   $: if (layoutReady && !dragging) {
     void asideEl;
@@ -362,8 +379,15 @@
       schedulePreviewRedraw();
     };
     window.addEventListener('resize', onResize);
+    const serverTimer = setInterval(refreshServer, 15000);
+    const onFocus = () => {
+      refreshServer();
+    };
+    window.addEventListener('focus', onFocus);
     return () => {
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('focus', onFocus);
+      clearInterval(serverTimer);
       if (redrawTimer) clearTimeout(redrawTimer);
       finishDrag();
     };
@@ -390,6 +414,18 @@
     <div class="flex items-center gap-3">
       <p class="hidden max-w-md truncate text-xs text-zinc-500 sm:block" title={data.root}>{data.root}</p>
       <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
+      <button
+        class="rounded px-2.5 py-1 text-xs font-medium text-white {serverRunning
+          ? 'bg-emerald-600 hover:bg-emerald-500'
+          : 'bg-rose-700 hover:bg-rose-600'}"
+        type="button"
+        data-server-indicator={serverRunning ? 'running' : 'stopped'}
+        title="{serverDetail}. Click to check again."
+        aria-label="{serverDetail}. Click to check again."
+        on:click={refreshServer}
+      >
+        Server
+      </button>
       <div class="flex overflow-hidden rounded border border-zinc-300 dark:border-zinc-700" role="group" aria-label="Color theme">
         <button class="theme-choice" type="button" data-theme="light" aria-pressed={theme === 'light'} on:click={() => setTheme('light')}>
           Light
