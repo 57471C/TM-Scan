@@ -7,6 +7,10 @@
 //! [`ocr_pdf_force_ocr`] skips the text layer and always runs that render.
 //! `process_pdf` uses it when a usable text layer matches no template, so a
 //! sticker keyword that is not in the embedded text can still classify the PDF.
+//!
+//! [`ocr_sticker_region`] reads only the acknowledgement sticker. On these SWP
+//! pages that block is at the bottom, around the `SWPD` line. The top-right of
+//! the page is the `SWP-PRO` header and does not contain the staff number or DocID.
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -17,6 +21,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RENDER_DPI: &str = "300";
+/// Pixels above the SWPD word included in the sticker crop. The printed
+/// DocID line sits just below that word; this padding keeps the SWPD line in frame.
+const STICKER_PAD_ABOVE: u32 = 60;
+const STICKER_WIDTH: u32 = 1600;
+const STICKER_HEIGHT: u32 = 360;
+/// Used only when full-page OCR never saw an SWPD word. 77% down the page
+/// still covers the low sticker and leaves out the acknowledgement paragraph.
+const STICKER_FALLBACK_TOP_PERCENT: u32 = 77;
+const STICKER_FALLBACK_WIDTH: u32 = 1700;
+const FALLBACK_PAGE_PX: (u32, u32) = (2480, 3506);
 /// Whitespace does not count. `pdftotext -layout` pads short pages with spaces.
 const MIN_TEXT_LAYER_CHARS: usize = 50;
 
@@ -265,6 +279,175 @@ fn render_first_page(pdf: &Path, work: &Path) -> Result<PathBuf> {
     Ok(image)
 }
 
+/// Second pass for the acknowledgement sticker. Text only; word boxes stay from the full page.
+///
+/// The crop is the band around the lowest `SWPD` word. That word is at the bottom of the
+/// page, left of the signature. A top-right crop only sees the `SWP-PRO` header.
+pub async fn ocr_sticker_region(path: &Path, boxes: &[OcrBox]) -> Result<String> {
+    let path = path.to_path_buf();
+    let boxes = boxes.to_vec();
+    tokio::task::spawn_blocking(move || sticker_text(&path, &boxes))
+        .await
+        .context("Sticker OCR task panicked")?
+}
+
+fn sticker_text(path: &Path, boxes: &[OcrBox]) -> Result<String> {
+    ensure_pdf_file(path)?;
+    let (page_w, page_h) = page_size_px(path);
+    let (x, y, w, h) = sticker_window(boxes, page_w, page_h);
+    tracing::info!(
+        "Sticker crop for {:?}: x={} y={} w={} h={} (page {}x{})",
+        path,
+        x,
+        y,
+        w,
+        h,
+        page_w,
+        page_h
+    );
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let image = render_region(path, &work, x, y, w, h)?;
+    let base = work.join("ocr");
+    let ocr = Command::new("tesseract")
+        .arg(&image)
+        .arg(&base)
+        .arg("--dpi")
+        .arg(RENDER_DPI)
+        .arg("--psm")
+        .arg("6")
+        .arg("txt")
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run tesseract (install the tesseract-ocr system package)")?;
+    if !ocr.status.success() {
+        bail!(
+            "tesseract failed ({}): {}",
+            ocr.status,
+            command_output(&ocr)
+        );
+    }
+    let text_path = work.join("ocr.txt");
+    std::fs::read_to_string(&text_path)
+        .with_context(|| format!("Failed to read tesseract text {}", text_path.display()))
+}
+
+fn render_region(pdf: &Path, work: &Path, x: u32, y: u32, w: u32, h: u32) -> Result<PathBuf> {
+    let prefix = work.join("page");
+    let rendered = Command::new("pdftoppm")
+        .arg("-png")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg("1")
+        .arg("-r")
+        .arg(RENDER_DPI)
+        .arg("-x")
+        .arg(x.to_string())
+        .arg("-y")
+        .arg(y.to_string())
+        .arg("-W")
+        .arg(w.to_string())
+        .arg("-H")
+        .arg(h.to_string())
+        .arg("-singlefile")
+        .arg(pdf)
+        .arg(&prefix)
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run pdftoppm (install poppler-utils)")?;
+    if !rendered.status.success() {
+        bail!(
+            "pdftoppm failed ({}): {}",
+            rendered.status,
+            command_output(&rendered)
+        );
+    }
+    let image = work.join("page.png");
+    if !image.is_file() {
+        bail!("pdftoppm did not write a page image at {}", image.display());
+    }
+    Ok(image)
+}
+
+/// Crop rectangle in 300 DPI pixels: `(x, y, w, h)`.
+fn sticker_window(boxes: &[OcrBox], page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    if page_w > 0 && page_h > 0 {
+        if let Some(swpd) = lowest_swpd_box(boxes) {
+            let y = swpd.y.saturating_sub(STICKER_PAD_ABOVE);
+            if y < page_h {
+                let w = STICKER_WIDTH.min(page_w);
+                let h = STICKER_HEIGHT.min(page_h - y).max(1);
+                return (0, y, w, h);
+            }
+        }
+    }
+    bottom_sticker_band(page_w, page_h)
+}
+
+fn lowest_swpd_box(boxes: &[OcrBox]) -> Option<&OcrBox> {
+    boxes
+        .iter()
+        .filter(|word| is_swpd_word(&word.text))
+        .max_by_key(|word| word.y)
+}
+
+fn is_swpd_word(text: &str) -> bool {
+    let compact: String = text
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect();
+    compact == "swpd"
+}
+
+fn bottom_sticker_band(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    let page_w = page_w.max(1);
+    let page_h = page_h.max(1);
+    let mut y = page_h.saturating_mul(STICKER_FALLBACK_TOP_PERCENT) / 100;
+    if y >= page_h {
+        y = page_h - 1;
+    }
+    let h = page_h - y;
+    let w = STICKER_FALLBACK_WIDTH.min(page_w);
+    (0, y, w, h)
+}
+
+fn page_size_px(path: &Path) -> (u32, u32) {
+    let output = Command::new("pdfinfo")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output();
+    let Ok(out) = output else {
+        return FALLBACK_PAGE_PX;
+    };
+    if !out.status.success() {
+        return FALLBACK_PAGE_PX;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    page_size_px_from_pdfinfo(&text).unwrap_or(FALLBACK_PAGE_PX)
+}
+
+fn page_size_px_from_pdfinfo(text: &str) -> Option<(u32, u32)> {
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("Page size:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let width: f64 = parts.next()?.parse().ok()?;
+        if parts.next()? != "x" {
+            return None;
+        }
+        let height: f64 = parts.next()?.parse().ok()?;
+        return Some((pts_to_px(width), pts_to_px(height)));
+    }
+    None
+}
+
+fn pts_to_px(pts: f64) -> u32 {
+    (pts * 300.0 / 72.0).round().max(1.0) as u32
+}
+
 fn temp_work_dir() -> Result<PathBuf> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -402,5 +585,77 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             "word box, not the page: {date:?}"
         );
         assert!(date.y > 1500, "{date:?}");
+    }
+
+    #[test]
+    fn sticker_window_follows_the_lowest_swpd_word() {
+        let boxes = vec![
+            OcrBox {
+                text: "SWP-PRO".into(),
+                x: 1800,
+                y: 80,
+                w: 220,
+                h: 40,
+                page: 1,
+            },
+            OcrBox {
+                text: "SWPD:".into(),
+                x: 141,
+                y: 3092,
+                w: 183,
+                h: 68,
+                page: 1,
+            },
+        ];
+        assert_eq!(sticker_window(&boxes, 2480, 3506), (0, 3032, 1600, 360));
+        assert_eq!(
+            sticker_window(&[], 2480, 3506),
+            (0, 3506 * 77 / 100, 1700, 3506 - 3506 * 77 / 100)
+        );
+        let low = vec![OcrBox {
+            text: "SWPD".into(),
+            x: 100,
+            y: 3400,
+            w: 180,
+            h: 60,
+            page: 1,
+        }];
+        let (_x, y, _w, h) = sticker_window(&low, 2480, 3506);
+        assert_eq!(y, 3340);
+        assert_eq!(h, 3506 - 3340);
+    }
+
+    #[test]
+    fn page_size_uses_pdfinfo_points() {
+        let text = "Title:           1757_001\nPage size:       595.2 x 841.44 pts (A4)\n";
+        assert_eq!(page_size_px_from_pdfinfo(text), Some((2480, 3506)));
+    }
+
+    #[tokio::test]
+    async fn sticker_region_reads_the_printed_staff_and_doc_line() {
+        let path = Path::new("/mnt/k_drive/Temp/TM-Scan/review/MultiPageSigned-4.pdf");
+        if !path.is_file() {
+            return;
+        }
+        let boxes = vec![OcrBox {
+            text: "SWPD:".into(),
+            x: 141,
+            y: 3092,
+            w: 183,
+            h: 68,
+            page: 1,
+        }];
+        let text = ocr_sticker_region(path, &boxes).await.unwrap();
+        let swpd_at = text
+            .lines()
+            .position(|line| line.contains("SWPD"))
+            .unwrap_or_else(|| panic!("sticker text had no SWPD line: {text}"));
+        let staff_line = text
+            .lines()
+            .skip(swpd_at + 1)
+            .take(3)
+            .find(|line| line.contains("4144"));
+        assert!(staff_line.is_some(), "{text}");
+        assert!(text.contains("469"), "{text}");
     }
 }

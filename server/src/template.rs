@@ -2,7 +2,8 @@
 //!
 //! A template matches when the OCR text contains every classification
 //! keyword. Whitespace and case are ignored. If several templates match,
-//! the one with the most keywords wins.
+//! the one with the most keywords wins. If nothing matches, the SWP template
+//! still matches a bare `SWPD` token, without the colon in its listed keyword.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -204,9 +205,7 @@ fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> Ext
             extract_doc_id_number(text, after, field.min_digits, field.max_digits)
         }
         "numerals" => extract_numerals(text, after, field.min_digits, field.max_digits),
-        "numerals_next_line" => {
-            extract_staff_id(text, after, field.min_digits, field.max_digits)
-        }
+        "numerals_next_line" => extract_staff_id(text, after, field.min_digits, field.max_digits),
         "label_vendor" => extract_label_vendor(text, after, boxes),
         "label_order" => extract_label_order(text, after, boxes),
         "next_line" => extract_next_line(text, after),
@@ -256,6 +255,59 @@ fn is_word_numbers(s: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Full-page OCR matched SWP but left staff_id or doc_id empty.
+pub fn swp_needs_sticker(template: &Template, sidecar: &ReviewSidecar) -> bool {
+    template.id == "swp"
+        && sidecar.extraction_method == crate::ocr::METHOD_OCR
+        && ["staff_id", "doc_id"]
+            .into_iter()
+            .any(|name| named_field_missing(&sidecar.fields, name))
+}
+
+fn named_field_missing(fields: &BTreeMap<String, ExtractedField>, name: &str) -> bool {
+    fields.get(name).map(field_is_missing).unwrap_or(true)
+}
+
+/// Use sticker text for staff_id and doc_id only when the full page left them empty.
+pub fn fill_missing_swp_fields(
+    template: &Template,
+    sidecar: &mut ReviewSidecar,
+    sticker_text: &str,
+) {
+    if template.id != "swp" {
+        return;
+    }
+    let mut filled = false;
+    for name in ["staff_id", "doc_id"] {
+        if !named_field_missing(&sidecar.fields, name) {
+            continue;
+        }
+        let Some(field) = template.fields.iter().find(|field| field.name == name) else {
+            continue;
+        };
+        let extracted = extract_field(field, sticker_text, &[]);
+        if field_is_missing(&extracted) {
+            continue;
+        }
+        sidecar.fields.insert(name.to_string(), extracted);
+        filled = true;
+    }
+    if !filled {
+        return;
+    }
+    let incomplete = template
+        .fields
+        .iter()
+        .any(|field| field.required && named_field_missing(&sidecar.fields, &field.name));
+    sidecar.status = if incomplete {
+        "matched_incomplete"
+    } else {
+        "matched"
+    }
+    .to_string();
+    sidecar.overall_confidence = average_confidence(&sidecar.fields);
 }
 
 /// Returns true if the document should auto-route to processed.
@@ -408,7 +460,11 @@ fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
 fn build_simple_csv(sidecar: &ReviewSidecar) -> String {
     let mut keys: Vec<&String> = sidecar.fields.keys().collect();
     keys.sort();
-    let header = keys.iter().map(|k| csv_cell(k)).collect::<Vec<_>>().join(",");
+    let header = keys
+        .iter()
+        .map(|k| csv_cell(k))
+        .collect::<Vec<_>>()
+        .join(",");
     let row = keys
         .iter()
         .map(|k| {
@@ -472,13 +528,54 @@ fn field_is_missing(field: &ExtractedField) -> bool {
 }
 
 fn find_anchor_end(text: &str, anchor: &str) -> Option<usize> {
-    let pattern = anchor_pattern(anchor);
+    let swpd = is_swpd_anchor(anchor);
+    let pattern = if swpd {
+        // The template anchor is "SWPD:". The colon is optional on the page.
+        vec!['S', 'W', 'P', 'D']
+    } else {
+        anchor_pattern(anchor)
+    };
     if pattern.is_empty() {
         return None;
     }
     let doc_id = is_doc_id_anchor(anchor);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    (0..chars.len()).find_map(|start| match_anchor_at(&chars, start, &pattern, doc_id))
+    (0..chars.len()).find_map(|start| {
+        let end = match_anchor_at(&chars, start, &pattern, doc_id)?;
+        if swpd && !swpd_ends_at_boundary(text, end) {
+            return None;
+        }
+        if swpd {
+            Some(skip_optional_colon(text, end))
+        } else {
+            Some(end)
+        }
+    })
+}
+
+/// Date and staff anchors are stored as "SWPD:". Some pages print "SWPD" with no colon.
+fn is_swpd_anchor(anchor: &str) -> bool {
+    let compact: String = anchor
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect();
+    compact == "swpd" || compact == "swpd:"
+}
+
+fn swpd_ends_at_boundary(text: &str, end: usize) -> bool {
+    match text[end..].chars().next() {
+        Some(ch) if ch.is_ascii_alphanumeric() => false,
+        _ => true,
+    }
+}
+
+fn skip_optional_colon(text: &str, end: usize) -> usize {
+    if text[end..].starts_with(':') {
+        end + ':'.len_utf8()
+    } else {
+        end
+    }
 }
 
 /// DocID, DoclD, DociD, and DocId are the same label. OCR swaps I and l.
@@ -591,7 +688,9 @@ fn extract_staff_id(
     max_digits: Option<usize>,
 ) -> String {
     let lines: Vec<&str> = text[after..].lines().collect();
-    let date_on_same = lines.first().is_some_and(|line| contains_digit_run(line, 8));
+    let date_on_same = lines
+        .first()
+        .is_some_and(|line| contains_digit_run(line, 8));
     let date_on_next = lines.get(1).is_some_and(|line| contains_digit_run(line, 8));
     let start = if date_on_same {
         1
@@ -724,6 +823,43 @@ fn read_template(path: &Path) -> Result<Template> {
         .with_context(|| format!("Failed to parse template {}", path.display()))
 }
 
+/// Listed keywords win first. `keyword` is that listed text, or `SWPD` for the bare fallback.
+#[derive(Debug)]
+pub struct Classified<'a> {
+    pub template: &'a Template,
+    pub keyword: String,
+}
+
+pub fn classify<'a>(templates: &'a [Template], text: &str) -> Option<Classified<'a>> {
+    if let Some(template) = find_match(templates, text) {
+        return Some(Classified {
+            template,
+            keyword: template.classification.keywords.join(" "),
+        });
+    }
+    let template = templates.iter().find(|template| template.id == "swp")?;
+    if !has_bare_swpd_token(text) {
+        return None;
+    }
+    Some(Classified {
+        template,
+        keyword: "SWPD".to_string(),
+    })
+}
+
+fn has_bare_swpd_token(text: &str) -> bool {
+    text.split_whitespace().any(is_bare_swpd_token)
+}
+
+fn is_bare_swpd_token(token: &str) -> bool {
+    let compact: String = token
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect();
+    compact == "swpd"
+}
+
 pub fn find_match<'a>(templates: &'a [Template], text: &str) -> Option<&'a Template> {
     let haystack = normalize(text);
     let mut best: Option<(usize, &'a Template)> = None;
@@ -825,10 +961,7 @@ mod tests {
     #[test]
     fn doc_id_reads_the_same_line_or_the_following_line_only() {
         let field = swp_field("doc_id", "DocID", "numerals", 1, 5);
-        assert_eq!(
-            field_value("4130 DocID\n97", &field).as_deref(),
-            Some("97")
-        );
+        assert_eq!(field_value("4130 DocID\n97", &field).as_deref(), Some("97"));
         assert_eq!(field_value("DocID\n\n97", &field), None);
         assert_eq!(
             field_value("DocID 20261207 32", &field).as_deref(),
@@ -879,6 +1012,150 @@ mod tests {
             field_value("SWPD:               20261207\n4130 DocID 397", &field).as_deref(),
             Some("20261207")
         );
+        assert_eq!(
+            field_value("SWPD                 20261207\n4130 DocID 397", &field).as_deref(),
+            Some("20261207")
+        );
+        assert_eq!(field_value("SWPDE 20261207", &field), None);
+        assert_eq!(field_value("SWPD20261207", &field), None);
+    }
+
+    fn named_template(
+        id: &str,
+        keywords: &[&str],
+        fields: Vec<Field>,
+        require_review: bool,
+    ) -> Template {
+        Template {
+            id: id.into(),
+            name: id.into(),
+            classification: Classification {
+                keywords: keywords
+                    .iter()
+                    .map(|keyword| (*keyword).to_string())
+                    .collect(),
+            },
+            fields,
+            output: Output {
+                output_type: "csv".into(),
+                path: String::new(),
+                rename: None,
+                csv_columns: vec![],
+            },
+            confidence_threshold: 0.5,
+            split: None,
+            require_review,
+        }
+    }
+
+    fn swp_template() -> Template {
+        named_template(
+            "swp",
+            &["SWPD:"],
+            vec![
+                swp_field("swpd", "SWPD:", "numerals", 8, 8),
+                swp_field("doc_id", "DoclD", "numerals", 1, 5),
+                swp_field("staff_id", "SWPD:", "numerals_next_line", 3, 4),
+            ],
+            true,
+        )
+    }
+
+    fn accounts_template() -> Template {
+        named_template("AccountsAP", &["AccountsAP"], vec![], false)
+    }
+
+    #[test]
+    fn swpd_without_colon_classifies_as_swp_and_stays_in_review() {
+        let templates = vec![accounts_template(), swp_template()];
+        let bare = classify(&templates, "SWPD 20261207\n4157 DocID 469").unwrap();
+        assert_eq!(bare.template.id, "swp");
+        assert_eq!(bare.keyword, "SWPD");
+        let sidecar = ReviewSidecar {
+            template_id: Some("swp".into()),
+            status: "matched".into(),
+            ocr_preview: String::new(),
+            fields: BTreeMap::new(),
+            overall_confidence: 1.0,
+            source_file: "page.pdf".into(),
+            processed_at: String::new(),
+            extraction_method: "text-layer".into(),
+            ocr_boxes: vec![],
+        };
+        assert!(!routes_to_processed(bare.template, &sidecar));
+
+        let colon = classify(&templates, "SWPD: 20261012\n1426 DocID 32").unwrap();
+        assert_eq!(colon.template.id, "swp");
+        assert_eq!(colon.keyword, "SWPD:");
+
+        let accounts = classify(&templates, "AccountsAP\nSWPD 20261207").unwrap();
+        assert_eq!(accounts.template.id, "AccountsAP");
+        assert_eq!(accounts.keyword, "AccountsAP");
+
+        assert!(classify(&templates, "SWP-PRO SAHINLER").is_none());
+        assert!(classify(&[accounts_template()], "SWPD 20261207").is_none());
+    }
+
+    #[test]
+    fn sahinler_line_without_a_colon_extracts_date_staff_and_doc() {
+        let text = "\
+   SWPD                 20261207
+
+       4157    DocID             469      WHSA Signature
+";
+        let fields = extract_fields(&swp_template(), text, &[]);
+        assert_eq!(fields["swpd"].value.as_deref(), Some("20261207"));
+        assert_eq!(fields["staff_id"].value.as_deref(), Some("4157"));
+        assert_eq!(fields["doc_id"].value.as_deref(), Some("469"));
+    }
+
+    #[test]
+    fn sticker_text_fills_only_empty_staff_and_doc() {
+        let template = swp_template();
+        let mut sidecar = ReviewSidecar::from_template(
+            &template,
+            "SWPD: 20260819\n",
+            String::new(),
+            "page.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(sidecar.status, "matched_incomplete");
+        assert!(swp_needs_sticker(&template, &sidecar));
+
+        let sticker = "SWPD: 20260819\n4144 DoclD 469 WHSA Signature\n";
+        fill_missing_swp_fields(&template, &mut sidecar, sticker);
+        assert_eq!(sidecar.fields["swpd"].value.as_deref(), Some("20260819"));
+        assert_eq!(sidecar.fields["staff_id"].value.as_deref(), Some("4144"));
+        assert_eq!(sidecar.fields["doc_id"].value.as_deref(), Some("469"));
+        assert_eq!(sidecar.status, "matched");
+        assert!((sidecar.overall_confidence - 1.0).abs() < f64::EPSILON);
+        assert!(!routes_to_processed(&template, &sidecar));
+        assert!(!swp_needs_sticker(&template, &sidecar));
+
+        sidecar.fields.insert(
+            "staff_id".into(),
+            ExtractedField {
+                value: Some("4130".into()),
+                confidence: 1.0,
+            },
+        );
+        sidecar.fields.insert(
+            "doc_id".into(),
+            ExtractedField {
+                value: None,
+                confidence: 0.0,
+            },
+        );
+        sidecar.extraction_method = "text-layer".into();
+        assert!(!swp_needs_sticker(&template, &sidecar));
+        sidecar.extraction_method = "ocr".into();
+        assert!(swp_needs_sticker(&template, &sidecar));
+        assert!(!swp_needs_sticker(&accounts_template(), &sidecar));
+        fill_missing_swp_fields(&template, &mut sidecar, "SWPD: 20260819\n9999 DoclD 111\n");
+        assert_eq!(sidecar.fields["staff_id"].value.as_deref(), Some("4130"));
+        assert_eq!(sidecar.fields["doc_id"].value.as_deref(), Some("111"));
+        assert_eq!(sidecar.fields["swpd"].value.as_deref(), Some("20260819"));
     }
 
     #[test]

@@ -31,12 +31,13 @@ fn ocr_preview(text: &str) -> String {
     text.chars().take(OCR_PREVIEW_CHARS).collect()
 }
 
-fn log_match_path(path: &Path, match_path: &str, template: Option<&template::Template>) {
+fn log_match_path(path: &Path, match_path: &str, hit: Option<&template::Classified>) {
     tracing::info!(
-        "Match path for {:?}: {} template={}",
+        "Match path for {:?}: {} template={} keyword={}",
         path,
         match_path,
-        template.map(|t| t.id.as_str()).unwrap_or("none")
+        hit.map(|hit| hit.template.id.as_str()).unwrap_or("none"),
+        hit.map(|hit| hit.keyword.as_str()).unwrap_or("none")
     );
 }
 
@@ -190,7 +191,7 @@ async fn process_pdf(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let (sidecar, matched) = match ocr::ocr_pdf(path).await {
+    let (mut sidecar, matched) = match ocr::ocr_pdf(path).await {
         Ok(extracted) => {
             tracing::info!(
                 "Extracted text ({} chars) for {:?}",
@@ -198,8 +199,8 @@ async fn process_pdf(
                 path
             );
             let text_layer = extracted.method == ocr::METHOD_TEXT_LAYER;
-            let text_match = template::find_match(templates, &extracted.text);
-            if text_layer && text_match.is_none() {
+            let text_hit = template::classify(templates, &extracted.text);
+            if text_layer && text_hit.is_none() {
                 tracing::info!(
                     "Text layer for {:?} matched no template; trying ocr-fallback",
                     path
@@ -211,9 +212,12 @@ async fn process_pdf(
                             ocr.text.len(),
                             path
                         );
-                        let matched = template::find_match(templates, &ocr.text);
-                        log_match_path(path, "ocr-fallback", matched);
-                        (sidecar_for(matched, &ocr, &source_file), matched)
+                        let hit = template::classify(templates, &ocr.text);
+                        log_match_path(path, "ocr-fallback", hit.as_ref());
+                        (
+                            sidecar_for(hit.as_ref().map(|hit| hit.template), &ocr, &source_file),
+                            hit.map(|hit| hit.template),
+                        )
                     }
                     Err(e) => {
                         tracing::error!("OCR fallback failed for {:?}: {:#}", path, e);
@@ -223,10 +227,14 @@ async fn process_pdf(
                 }
             } else {
                 let match_path = if text_layer { "text-layer" } else { "ocr" };
-                log_match_path(path, match_path, text_match);
+                log_match_path(path, match_path, text_hit.as_ref());
                 (
-                    sidecar_for(text_match, &extracted, &source_file),
-                    text_match,
+                    sidecar_for(
+                        text_hit.as_ref().map(|hit| hit.template),
+                        &extracted,
+                        &source_file,
+                    ),
+                    text_hit.map(|hit| hit.template),
                 )
             }
         }
@@ -249,6 +257,15 @@ async fn process_pdf(
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => tracing::error!("Split failed for {:?}: {:#}", path, e),
+        }
+        if template::swp_needs_sticker(template, &sidecar) {
+            match ocr::ocr_sticker_region(path, &sidecar.ocr_boxes).await {
+                Ok(sticker) => {
+                    tracing::info!("Sticker OCR for {:?}: {}", path, sticker.trim());
+                    template::fill_missing_swp_fields(template, &mut sidecar, &sticker);
+                }
+                Err(e) => tracing::error!("Sticker OCR failed for {:?}: {:#}", path, e),
+            }
         }
     }
 
