@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { readTemplateFlows } from './server/templateCatalog.js';
+import { templateFlow } from './templateFlow.js';
+
+const repoTemplates = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../templates');
+
+function line(flow, kind, label, field) {
+  const node = flow.nodes.find((item) => item.kind === kind && (field ? item.field === field : true));
+  assert.ok(node, `${kind} ${field || ''}`.trim());
+  const found = node.lines.find((item) => item.label === label);
+  assert.ok(found, label);
+  return found.value;
+}
+
+test('SWP and AccountsAP JSON become vertical flows', async () => {
+  const swp = templateFlow(JSON.parse(await readFile(path.join(repoTemplates, 'swp.json'), 'utf8')));
+  const accounts = templateFlow(JSON.parse(await readFile(path.join(repoTemplates, 'AccountsAP.json'), 'utf8')));
+  assert.ok(swp);
+  assert.ok(accounts);
+
+  assert.deepEqual(swp.nodes.map((node) => node.kind), ['trigger', 'field', 'field', 'field', 'route', 'output']);
+  assert.equal(line(swp, 'trigger', 'Keywords'), 'SWPD:');
+  assert.equal(line(swp, 'field', 'Anchor', 'swpd'), 'SWPD:');
+  assert.equal(line(swp, 'field', 'Extract', 'swpd'), 'numerals');
+  assert.equal(line(swp, 'field', 'Min digits', 'swpd'), '8');
+  assert.equal(line(swp, 'field', 'Max digits', 'swpd'), '8');
+  assert.equal(line(swp, 'field', 'Anchor', 'doc_id'), 'DoclD');
+  assert.equal(line(swp, 'field', 'Extract', 'staff_id'), 'numerals_next_line');
+  assert.equal(line(swp, 'field', 'Min digits', 'staff_id'), '3');
+  assert.equal(line(swp, 'field', 'Max digits', 'staff_id'), '4');
+  assert.equal(line(swp, 'route', 'Require review'), 'true');
+  assert.equal(line(swp, 'route', 'Destination'), 'review');
+  assert.equal(line(swp, 'output', 'CSV path'), '../processed/swp.csv');
+  assert.equal(line(swp, 'output', 'Rename'), '—');
+  assert.deepEqual(swp.nodes.at(-1).columns, []);
+
+  assert.deepEqual(accounts.nodes.map((node) => node.kind), ['trigger', 'field', 'field', 'route', 'output']);
+  assert.equal(line(accounts, 'trigger', 'Keywords'), 'AccountsAP');
+  assert.equal(line(accounts, 'field', 'Extract', 'vendor'), 'label_vendor');
+  assert.equal(line(accounts, 'field', 'Min digits', 'order'), '—');
+  assert.equal(line(accounts, 'field', 'Max digits', 'order'), '—');
+  assert.equal(line(accounts, 'route', 'Require review'), 'false');
+  assert.equal(line(accounts, 'route', 'Destination'), 'processed');
+  assert.equal(line(accounts, 'output', 'CSV path'), '—');
+  assert.equal(line(accounts, 'output', 'Rename'), '{vendor}-{order}.PDF');
+  assert.equal(accounts.nodes.at(-1).columns.length, 7);
+  assert.equal(accounts.nodes.at(-1).columns[0].header, 'ImportType');
+  assert.equal(accounts.nodes.at(-1).columns[1].value, '\\\\abbyy\\abbyyexport\\GeneralScans\\.pdf');
+});
+
+test('the catalog reads template files and skips junk', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-flows-'));
+  try {
+    await writeFile(path.join(dir, 'swp.json'), await readFile(path.join(repoTemplates, 'swp.json')));
+    await writeFile(path.join(dir, 'AccountsAP.json'), await readFile(path.join(repoTemplates, 'AccountsAP.json')));
+    await writeFile(path.join(dir, 'notes.txt'), 'nope');
+    await writeFile(path.join(dir, 'broken.json'), '{');
+    const flows = await readTemplateFlows(dir);
+    assert.deepEqual(
+      flows.map((flow) => flow.id),
+      ['AccountsAP', 'swp']
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
