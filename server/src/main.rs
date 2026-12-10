@@ -10,6 +10,13 @@ use tokio::time::{sleep, Duration};
 
 const OCR_PREVIEW_CHARS: usize = 2000;
 
+fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false)
+}
+
 fn output_place(template_matched: bool, accepted_for_processed: bool) -> &'static str {
     if accepted_for_processed {
         "processed"
@@ -199,7 +206,6 @@ async fn process_pdf(
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
     }
-    // Per-file CSV (same stem) so the UI can delete pdf+json+csv together
     match template::write_per_file_csv(&dest, &sidecar).await {
         Ok(csv_path) => tracing::info!("Wrote per-file CSV {:?}", csv_path),
         Err(e) => tracing::error!("Per-file CSV failed for {:?}: {:#}", dest, e),
@@ -235,7 +241,7 @@ async fn main() -> Result<()> {
     if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
-            if path.extension().map(|e| e == "pdf").unwrap_or(false) {
+            if is_pdf(&path) {
                 process_pdf(
                     &path,
                     &cfg.review,
@@ -260,7 +266,7 @@ async fn main() -> Result<()> {
                 let path = entry.path();
                 current.insert(path.clone());
 
-                if path.extension().map(|e| e == "pdf").unwrap_or(false) && !seen.contains(&path) {
+                if is_pdf(&path) && !seen.contains(&path) {
                     process_pdf(
                         &path,
                         &cfg.review,
@@ -300,5 +306,14 @@ mod tests {
         assert_eq!(super::output_place(false, false), "exceptions");
         assert_eq!(super::output_place(true, false), "review");
         assert_eq!(super::output_place(true, true), "processed");
+    }
+
+    #[test]
+    fn pdf_extension_is_case_insensitive() {
+        use std::path::Path;
+        assert!(super::is_pdf(Path::new("file.pdf")));
+        assert!(super::is_pdf(Path::new("file.PDF")));
+        assert!(super::is_pdf(Path::new("file.Pdf")));
+        assert!(!super::is_pdf(Path::new("file.txt")));
     }
 }
