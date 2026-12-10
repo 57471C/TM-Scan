@@ -247,6 +247,117 @@ export async function deleteDocuments({ root, folder, filenames, user }) {
 }
 
 /**
+ * Move one review PDF and the .json and .csv with the same stem to processed.
+ * A missing companion is skipped. The sidecar is not rewritten and no template CSV is appended.
+ * @param {{ root: string, filename: string, user: { username: string, templates?: string[] } }} input
+ */
+export async function moveDocument({ root, filename, user }) {
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+  const srcPdf = containedJoin(root, 'review', name);
+  const destPdf = containedJoin(root, 'processed', name);
+  const srcGroup = srcPdf ? documentGroup(srcPdf) : null;
+  const destGroup = destPdf ? documentGroup(destPdf) : null;
+  if (!srcGroup || !destGroup) throw new ShareError('Document not found', 404);
+
+  const reviewDir = path.resolve(root, 'review');
+  if ((await folderEntryKind(srcGroup.pdf, reviewDir)) !== 'file') {
+    throw new ShareError('Document not found', 404);
+  }
+  const read = await readSidecar(srcGroup.json);
+  const summary = summarizeDocument(name, read.sidecar, read.state);
+  if (!canSeeDocument(user, summary)) throw new ShareError('Document not found', 404);
+
+  const pairs = [
+    [srcGroup.csv, destGroup.csv],
+    [srcGroup.json, destGroup.json],
+    [srcGroup.pdf, destGroup.pdf]
+  ];
+  /** @type {{ fromPath: string, toPath: string }[]} */
+  const planned = [];
+  for (const [fromPath, toPath] of pairs) {
+    const kind = await folderEntryKind(fromPath, reviewDir);
+    if (kind === 'missing' || kind === 'other') continue;
+    if (kind !== 'file' && kind !== 'symlink') throw new ShareError('Document not found', 404);
+    if (await pathExists(toPath)) {
+      throw new ShareError(`${path.basename(toPath)} is already in processed`);
+    }
+    planned.push({ fromPath, toPath });
+  }
+  if (!planned.some((entry) => path.basename(entry.fromPath) === name)) {
+    throw new ShareError('Document not found', 404);
+  }
+
+  await mkdir(path.dirname(destPdf), { recursive: true });
+  /** @type {{ fromPath: string, toPath: string }[]} */
+  const done = [];
+  try {
+    for (const entry of planned) {
+      if (await pathExists(entry.toPath)) {
+        throw new ShareError(`${path.basename(entry.toPath)} is already in processed`);
+      }
+      await moveEntry(entry.fromPath, entry.toPath);
+      done.push(entry);
+    }
+  } catch (error) {
+    for (const entry of done.reverse()) {
+      try {
+        if (await pathExists(entry.toPath)) await moveEntry(entry.toPath, entry.fromPath);
+      } catch (rollbackError) {
+        console.error(rollbackError);
+      }
+    }
+    throw error;
+  }
+
+  return { filename: name, moved: planned.map((entry) => path.basename(entry.fromPath)) };
+}
+
+/**
+ * Move each selected review PDF and the JSON and CSV with the same stem to processed.
+ * Files the user cannot see are skipped and reported. Other folders are refused.
+ * @param {{ root: string, from: string, to: string, filenames: string[], user: { username: string, templates?: string[] } }} input
+ */
+export async function moveDocuments({ root, from, to, filenames, user }) {
+  if (from !== 'review' || to !== 'processed') {
+    throw new ShareError('Documents can only be moved from review to processed');
+  }
+
+  /** @type {string[]} */
+  const unique = [];
+  const seen = new Set();
+  for (const raw of filenames || []) {
+    const name = safePdfName(String(raw || ''));
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  if (unique.length === 0) throw new ShareError('Choose a document to move');
+  if (unique.length > 200) throw new ShareError('Too many documents selected');
+
+  /** @type {string[]} */
+  const moved = [];
+  /** @type {string[]} */
+  const failed = [];
+  /** @type {unknown} */
+  let lastError = null;
+  for (const name of unique) {
+    try {
+      const result = await moveDocument({ root, filename: name, user });
+      moved.push(result.filename);
+    } catch (cause) {
+      failed.push(name);
+      lastError = cause;
+    }
+  }
+  if (moved.length === 0) {
+    if (lastError instanceof ShareError || lastError?.name === 'ShareError') throw lastError;
+    throw new ShareError('Document not found', 404);
+  }
+  return { from, to, moved, failed };
+}
+
+/**
  * @param {string} root
  * @param {string} folder
  */
@@ -401,6 +512,39 @@ async function realFileInside(full) {
   return { path: real, size: info.size };
 }
 
+/**
+ * Classify one directory entry without following links.
+ * `file` is a regular file whose real path stays in the folder.
+ * @param {string} full
+ * @param {string} folderDir
+ */
+async function folderEntryKind(full, folderDir) {
+  const resolved = path.resolve(full);
+  if (path.dirname(resolved) !== path.resolve(folderDir)) return 'outside';
+  let linked;
+  try {
+    linked = await lstat(resolved);
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'missing';
+    throw error;
+  }
+  if (linked.isSymbolicLink()) return 'symlink';
+  if (!linked.isFile()) return 'other';
+  const info = await realFileInside(resolved);
+  return info ? 'file' : 'outside';
+}
+
+/** @param {string} file */
+async function pathExists(file) {
+  try {
+    await lstat(file);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 /** @param {string} from @param {string} to */
 async function moveFile(from, to) {
   try {
@@ -410,6 +554,16 @@ async function moveFile(from, to) {
     await copyFile(from, to);
     await unlink(from);
   }
+}
+
+/** Move a regular file, or rename a symlink without copying its target. */
+async function moveEntry(from, to) {
+  const linked = await lstat(from);
+  if (linked.isSymbolicLink()) {
+    await rename(from, to);
+    return;
+  }
+  await moveFile(from, to);
 }
 
 /**

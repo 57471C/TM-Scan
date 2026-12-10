@@ -4,7 +4,16 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { canSeeDocument } from '../access.js';
-import { ShareError, approveDocument, deleteDocument, deleteDocuments, loadWorkspace, openPdf } from './share.js';
+import {
+  ShareError,
+  approveDocument,
+  deleteDocument,
+  deleteDocuments,
+  loadWorkspace,
+  moveDocument,
+  moveDocuments,
+  openPdf
+} from './share.js';
 
 const swpTemplate = {
   id: 'swp',
@@ -291,6 +300,118 @@ test('delete selected removes each chosen pdf, json, and csv', async () => {
     assert.equal(await readFile(path.join(root, 'review', 'notes.csv'), 'utf8'), 'leave\n');
     assert.equal(await readFile(path.join(root, 'processed', 'alpha.pdf'), 'utf8'), '%PDF-1.4\n');
     assert.equal(await readFile(path.join(root, 'processed', 'alpha.csv'), 'utf8'), 'processed\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('move to processed relocates the pdf, json, and csv without rewriting them', async () => {
+  const root = await makeShare();
+  const outside = await mkdtemp(path.join(tmpdir(), 'tm-scan-outside-'));
+  try {
+    const body = sidecar();
+    await putReview(root, 'scan.pdf', body);
+    await writeFile(path.join(root, 'review', 'scan.csv'), 'per-file\n');
+    await writeFile(path.join(root, 'processed', 'swp.csv'), 'template\n');
+    await writeFile(path.join(root, 'review', 'notes.csv'), 'leave\n');
+    await writeFile(path.join(root, 'intake', 'scan.pdf'), '%PDF-1.4 intake\n');
+    const jsonBefore = await readFile(path.join(root, 'review', 'scan.json'), 'utf8');
+
+    const result = await moveDocument({ root, filename: 'scan.pdf', user: admin });
+    assert.deepEqual(result.moved.sort(), ['scan.csv', 'scan.json', 'scan.pdf']);
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.json'), 'utf8'), jsonBefore);
+    assert.equal(JSON.parse(jsonBefore).status, 'matched_incomplete');
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.csv'), 'utf8'), 'per-file\n');
+    for (const name of ['scan.pdf', 'scan.json', 'scan.csv']) {
+      await assert.rejects(readFile(path.join(root, 'review', name)));
+    }
+    assert.equal(await readFile(path.join(root, 'processed', 'swp.csv'), 'utf8'), 'template\n');
+    assert.equal(await readFile(path.join(root, 'review', 'notes.csv'), 'utf8'), 'leave\n');
+    assert.equal(await readFile(path.join(root, 'intake', 'scan.pdf'), 'utf8'), '%PDF-1.4 intake\n');
+
+    await putReview(root, 'bare.pdf', sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'bare.pdf' }));
+    await rm(path.join(root, 'review', 'bare.json'));
+    const bare = await moveDocument({ root, filename: 'bare.pdf', user: admin });
+    assert.deepEqual(bare.moved, ['bare.pdf']);
+    assert.equal(await readFile(path.join(root, 'processed', 'bare.pdf'), 'utf8'), '%PDF-1.4\n');
+
+    await writeFile(path.join(outside, 'linked.csv'), 'outside\n');
+    await putReview(root, 'link.pdf', sidecar({ source_file: 'link.pdf' }));
+    await symlink(path.join(outside, 'linked.csv'), path.join(root, 'review', 'link.csv'));
+    await moveDocument({ root, filename: 'link.pdf', user: admin });
+    assert.equal((await lstat(path.join(root, 'processed', 'link.csv'))).isSymbolicLink(), true);
+    assert.equal(await readFile(path.join(outside, 'linked.csv'), 'utf8'), 'outside\n');
+    await assert.rejects(lstat(path.join(root, 'review', 'link.csv')));
+
+    await putReview(root, 'dir.pdf', sidecar({ source_file: 'dir.pdf' }));
+    await mkdir(path.join(root, 'review', 'dir.csv'));
+    const directoryLeft = await moveDocument({ root, filename: 'dir.pdf', user: admin });
+    assert.deepEqual(directoryLeft.moved.sort(), ['dir.json', 'dir.pdf']);
+    assert.equal((await lstat(path.join(root, 'review', 'dir.csv'))).isDirectory(), true);
+
+    await putReview(root, 'taken.pdf', sidecar({ source_file: 'taken.pdf' }));
+    await writeFile(path.join(root, 'review', 'taken.csv'), 'review\n');
+    await writeFile(path.join(root, 'processed', 'taken.pdf'), 'already\n');
+    await assert.rejects(
+      moveDocument({ root, filename: 'taken.pdf', user: admin }),
+      (error) => error instanceof ShareError && error.message.includes('already in processed')
+    );
+    assert.equal(await readFile(path.join(root, 'review', 'taken.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'review', 'taken.csv'), 'utf8'), 'review\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'taken.pdf'), 'utf8'), 'already\n');
+
+    await assert.rejects(
+      moveDocuments({ root, from: 'intake', to: 'processed', filenames: ['scan.pdf'], user: admin }),
+      (error) => error instanceof ShareError
+    );
+    assert.equal(await readFile(path.join(root, 'intake', 'scan.pdf'), 'utf8'), '%PDF-1.4 intake\n');
+
+    await putReview(root, 'keep.pdf', sidecar({ source_file: 'keep.pdf' }));
+    await assert.rejects(
+      moveDocument({ root, filename: 'keep.pdf', user: staffUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    assert.equal(await readFile(path.join(root, 'review', 'keep.pdf'), 'utf8'), '%PDF-1.4\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('move selected relocates each chosen trio and leaves the rest', async () => {
+  const root = await makeShare();
+  try {
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      await putReview(root, `${name}.pdf`, sidecar({ source_file: `${name}.pdf` }));
+      await writeFile(path.join(root, 'review', `${name}.csv`), `${name}\n`);
+    }
+    await writeFile(path.join(root, 'processed', 'alpha.pdf'), 'already\n');
+    await writeFile(path.join(root, 'processed', 'swp.csv'), 'template\n');
+
+    const result = await moveDocuments({
+      root,
+      from: 'review',
+      to: 'processed',
+      filenames: ['beta.pdf', 'alpha.pdf', 'beta.pdf', '../processed/beta.pdf'],
+      user: admin
+    });
+    assert.deepEqual(result.moved, ['beta.pdf']);
+    assert.deepEqual(result.failed, ['alpha.pdf']);
+    assert.equal(await readFile(path.join(root, 'processed', 'beta.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'beta.csv'), 'utf8'), 'beta\n');
+    assert.equal(JSON.parse(await readFile(path.join(root, 'processed', 'beta.json'), 'utf8')).status, 'matched_incomplete');
+    await assert.rejects(readFile(path.join(root, 'review', 'beta.pdf')));
+    assert.equal(await readFile(path.join(root, 'review', 'alpha.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'review', 'alpha.csv'), 'utf8'), 'alpha\n');
+    assert.equal(await readFile(path.join(root, 'review', 'gamma.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'alpha.pdf'), 'utf8'), 'already\n');
+    assert.equal(await readFile(path.join(root, 'processed', 'swp.csv'), 'utf8'), 'template\n');
+
+    const listed = await loadWorkspace(root, 'review', admin);
+    assert.deepEqual(listed.documents.map((doc) => doc.filename), ['alpha.pdf', 'gamma.pdf']);
+    const processed = await loadWorkspace(root, 'processed', admin);
+    assert.equal(processed.documents.some((doc) => doc.filename === 'beta.pdf'), true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

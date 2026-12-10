@@ -50,6 +50,19 @@ function noticeFor(url, folder) {
     const stem = deletedName.replace(/\.pdf$/i, '');
     return `Deleted ${stem}.pdf, ${stem}.json, and ${stem}.csv from ${folder}.`;
   }
+  const relocatedCount = Number(url.searchParams.get('relocatedCount') || '');
+  if (Number.isInteger(relocatedCount) && relocatedCount > 1) {
+    const failed = Number(url.searchParams.get('moveFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be moved.` : '';
+    return `Moved ${relocatedCount} documents from review to processed. Each PDF, JSON, and CSV was moved.${extra}`;
+  }
+  const relocatedName = safePdfName(url.searchParams.get('relocated') || '');
+  if (relocatedName) {
+    const stem = relocatedName.replace(/\.pdf$/i, '');
+    const failed = Number(url.searchParams.get('moveFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be moved.` : '';
+    return `Moved ${stem}.pdf, ${stem}.json, and ${stem}.csv from review to processed.${extra}`;
+  }
   const movedName = safePdfName(url.searchParams.get('moved') || '');
   if (!movedName) return null;
   if (url.searchParams.get('csv') === '0') {

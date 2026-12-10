@@ -53,6 +53,8 @@
   };
 
   let submitting = false;
+  let moving = false;
+  let moveError = '';
   let theme = 'dark';
   let layoutReady = false;
   let dragging = false;
@@ -143,6 +145,43 @@
   function askDeleteSelected() {
     pendingNames = visibleNames.filter((name) => checked.includes(name));
     if (pendingNames.length > 0) deleteDialog?.showModal();
+  }
+
+  async function moveSelected() {
+    const files = visibleNames.filter((name) => checked.includes(name));
+    if (files.length === 0 || data.folder !== 'review' || moving) return;
+    moving = true;
+    moveError = '';
+    try {
+      const response = await fetch('/api/move', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ files, from: 'review', to: 'processed' })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not move these documents';
+        return;
+      }
+      const moved = Array.isArray(body.moved) ? body.moved.filter((name) => typeof name === 'string') : [];
+      const failed = Array.isArray(body.failed) ? body.failed : [];
+      if (moved.length === 0) {
+        moveError = 'Could not move these documents';
+        return;
+      }
+      const params = new URLSearchParams({ folder: 'review' });
+      if (moved.length === 1) params.set('relocated', moved[0]);
+      else if (moved.length > 1) params.set('relocatedCount', String(moved.length));
+      if (failed.length > 0) params.set('moveFailed', String(failed.length));
+      const open = data.selected?.filename || '';
+      if (open && !moved.includes(open)) params.set('doc', open);
+      checked = checked.filter((name) => !moved.includes(name));
+      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+    } catch {
+      moveError = 'Could not move these documents';
+    } finally {
+      moving = false;
+    }
   }
 
   function closeDelete() {
@@ -450,6 +489,15 @@
       {data.notice}
     </p>
   {/if}
+  {#if moveError}
+    <p
+      class="shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"
+      role="alert"
+      data-move-error
+    >
+      {moveError}
+    </p>
+  {/if}
 
   <div class="flex min-h-0 flex-1 flex-col lg:flex-row">
     <nav
@@ -511,6 +559,17 @@
       <div class="flex items-baseline justify-between gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
         <h2 class="text-sm font-medium text-zinc-800 dark:text-zinc-200">{data.folder}</h2>
         <div class="flex items-center gap-3">
+          {#if data.folder === 'review' && selectedCount > 0}
+            <button
+              class="rounded border border-emerald-300 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:cursor-wait disabled:opacity-60 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950"
+              type="button"
+              data-move-selected
+              disabled={moving}
+              on:click={moveSelected}
+            >
+              {moving ? 'Moving…' : 'Move to processed'}
+            </button>
+          {/if}
           {#if selectedCount > 0}
             <button
               class="rounded border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
