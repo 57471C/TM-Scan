@@ -107,7 +107,7 @@ impl ReviewSidecar {
         extraction_method: &str,
         ocr_boxes: Vec<crate::ocr::OcrBox>,
     ) -> Self {
-        let fields = extract_fields(template, text);
+        let fields = extract_fields(template, text, &ocr_boxes);
         let incomplete = template.fields.iter().any(|field| {
             field.required
                 && fields
@@ -176,15 +176,19 @@ fn today_ddmmyyyy() -> String {
     format!("{day:02}/{month:02}/{year:04}")
 }
 
-pub fn extract_fields(template: &Template, text: &str) -> BTreeMap<String, ExtractedField> {
+pub fn extract_fields(
+    template: &Template,
+    text: &str,
+    boxes: &[crate::ocr::OcrBox],
+) -> BTreeMap<String, ExtractedField> {
     let mut fields = BTreeMap::new();
     for field in &template.fields {
-        fields.insert(field.name.clone(), extract_field(field, text));
+        fields.insert(field.name.clone(), extract_field(field, text, boxes));
     }
     fields
 }
 
-fn extract_field(field: &Field, text: &str) -> ExtractedField {
+fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> ExtractedField {
     let Some(after) = find_anchor_end(text, &field.anchor) else {
         return ExtractedField {
             value: None,
@@ -201,8 +205,8 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
                 extract_numerals(&next, 0, field.min_digits, field.max_digits)
             }
         }
-        "label_vendor" => extract_label_vendor(text, after),
-        "label_order" => extract_label_order(text, after),
+        "label_vendor" => extract_label_vendor(text, after, boxes),
+        "label_order" => extract_label_order(text, after, boxes),
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
     };
@@ -213,35 +217,46 @@ fn extract_field(field: &Field, text: &str) -> ExtractedField {
     }
 }
 
-/// After the anchor, find the first token matching WORD-NUMBERS and return WORD.
-fn extract_label_vendor(text: &str, after: usize) -> String {
-    find_label_token(text, after)
+fn extract_label_vendor(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -> String {
+    find_label_token(text, after, boxes)
         .map(|tok| tok.split('-').next().unwrap_or("").to_string())
         .unwrap_or_default()
 }
 
-/// After the anchor, find the first token matching WORD-NUMBERS and return the numbers.
-fn extract_label_order(text: &str, after: usize) -> String {
-    find_label_token(text, after)
+fn extract_label_order(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -> String {
+    find_label_token(text, after, boxes)
         .and_then(|tok| tok.split('-').nth(1).map(|s| s.to_string()))
         .unwrap_or_default()
 }
 
-/// Find the first WORD-NUMBERS token after the given position.
-fn find_label_token(text: &str, after: usize) -> Option<String> {
+/// Find the first WORD-NUMBERS token. Prefer OCR boxes (cleaner), then fall back to text.
+fn find_label_token(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -> Option<String> {
+    // First check OCR boxes for a clean WORD-NUMBERS token
+    for box in boxes {
+        let t = box.text.trim();
+        if is_word_numbers(t) {
+            return Some(t.to_string());
+        }
+    }
+    // Fall back to scanning the text after the anchor
     let rest = &text[after..];
     for word in rest.split_whitespace() {
-        if let Some((left, right)) = word.split_once('-') {
-            if !left.is_empty()
-                && left.chars().all(|c| c.is_ascii_alphabetic())
-                && !right.is_empty()
-                && right.chars().all(|c| c.is_ascii_digit())
-            {
-                return Some(word.to_string());
-            }
+        if is_word_numbers(word) {
+            return Some(word.to_string());
         }
     }
     None
+}
+
+fn is_word_numbers(s: &str) -> bool {
+    if let Some((left, right)) = s.split_once('-') {
+        !left.is_empty()
+            && left.chars().all(|c| c.is_ascii_alphabetic())
+            && !right.is_empty()
+            && right.chars().all(|c| c.is_ascii_digit())
+    } else {
+        false
+    }
 }
 
 pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool {
@@ -253,7 +268,6 @@ pub async fn append_output_csv(
     templates_dir: &Path,
     sidecar: &ReviewSidecar,
 ) -> Result<PathBuf> {
-    // Skip aggregate CSV when path is empty (AccountsAP uses per-file only)
     if template.output.path.trim().is_empty() {
         return Ok(PathBuf::new());
     }
@@ -328,9 +342,6 @@ pub async fn append_output_csv(
     Ok(path)
 }
 
-/// Write a one-row CSV next to the PDF.
-/// If the template has csv_columns, use those (with placeholder expansion).
-/// Otherwise fall back to a simple field dump.
 pub async fn write_per_file_csv(
     pdf_path: &Path,
     sidecar: &ReviewSidecar,
@@ -377,11 +388,9 @@ fn build_custom_csv(template: &Template, sidecar: &ReviewSidecar) -> String {
 
 fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
     let mut out = value.to_string();
-    // {today} → dd/mm/yyyy
     if out.contains("{today}") {
         out = out.replace("{today}", &today_ddmmyyyy());
     }
-    // {field_name} → extracted value
     for (name, field) in &sidecar.fields {
         let placeholder = format!("{{{name}}}");
         if out.contains(&placeholder) {
@@ -659,7 +668,14 @@ mod tests {
     fn label_extracts_vendor_and_order() {
         let text = "AccountsAP\nbarcode junk\nCOLES-284326056 invoice number";
         let after = text.find("AccountsAP").unwrap() + "AccountsAP".len();
-        assert_eq!(extract_label_vendor(text, after), "COLES");
-        assert_eq!(extract_label_order(text, after), "284326056");
+        assert_eq!(extract_label_vendor(text, after, &[]), "COLES");
+        assert_eq!(extract_label_order(text, after, &[]), "284326056");
+    }
+
+    #[test]
+    fn is_word_numbers_matches_label() {
+        assert!(is_word_numbers("COLES-284326056"));
+        assert!(!is_word_numbers("coles for business"));
+        assert!(!is_word_numbers("284326056"));
     }
 }
