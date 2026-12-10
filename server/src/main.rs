@@ -83,7 +83,6 @@ fn page_count(path: &Path) -> usize {
     1
 }
 
-/// Split only when the matched template asks for it and the PDF has >1 page.
 async fn split_for_template(path: &Path, template: &template::Template) -> Result<bool> {
     if template.split.as_deref() != Some("page") {
         return Ok(false);
@@ -188,10 +187,9 @@ async fn process_pdf(
         }
     };
 
-    // Split only if the matched template wants it
     if let Some(template) = matched {
         match split_for_template(path, template).await {
-            Ok(true) => return, // pages will be picked up on next poll
+            Ok(true) => return,
             Ok(false) => {}
             Err(e) => tracing::error!("Split failed for {:?}: {:#}", path, e),
         }
@@ -211,7 +209,9 @@ async fn process_pdf(
         Some(template) if template::routes_to_processed(template, &sidecar) => {
             match template::append_output_csv(template, templates_dir, &sidecar).await {
                 Ok(csv_path) => {
-                    tracing::info!("Appended CSV row to {}", csv_path.display());
+                    if !csv_path.as_os_str().is_empty() {
+                        tracing::info!("Appended CSV row to {}", csv_path.display());
+                    }
                     true
                 }
                 Err(e) => {
@@ -251,7 +251,7 @@ async fn process_pdf(
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
     }
-    match template::write_per_file_csv(&dest, &sidecar).await {
+    match template::write_per_file_csv(&dest, &sidecar, matched).await {
         Ok(csv_path) => tracing::info!("Wrote per-file CSV {:?}", csv_path),
         Err(e) => tracing::error!("Per-file CSV failed for {:?}: {:#}", dest, e),
     }
