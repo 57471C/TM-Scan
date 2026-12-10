@@ -1,0 +1,47 @@
+{
+  "id": "AccountsAP",
+  "name": "Accounts AP Invoice",
+  "classification": {
+    "keywords": ["AccountsAP"]
+  },
+  "fields": [
+    {
+      "name": "vendor",
+      "anchor": "coles",
+      "extract": "rest_of_line",
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "order",
+      "anchor": "Invoice number",
+      "extract": "numerals",
+      "min_digits": 6,
+      "max_digits": 12,
+      "direction": "right",
+      "required": true
+    },
+    {
+      "name": "file_date",
+      "anchor": "Invoice date",
+      "extract": "rest_of_line",
+      "direction": "right",
+      "required": false
+    }
+  ],
+  "output": {
+    "type": "csv",
+    "path": "../processed/AccountsAP.csv",
+    "rename": "{vendor}-{order}.PDF",
+    "csv_columns": [
+      {"header": "ImportType", "value": "Document"},
+      {"header": "ImportFileName", "value": "\\\\abbyy\\abbyyexport\\GeneralScans\\.pdf"},
+      {"header": "DocumentSchema", "value": "ScanAccounts"},
+      {"header": "Document Name", "value": "{vendor}-{order}.PDF"},
+      {"header": "Key Word Search", "value": "{vendor}"},
+      {"header": "FileDate", "value": "{file_date}"},
+      {"header": "Auto-filing Destination", "value": "A Triple M/Scanned Files//Accounts"}
+    ]
+  },
+  "confidence_threshold": 0.5
+}
