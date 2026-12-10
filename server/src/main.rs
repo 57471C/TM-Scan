@@ -118,6 +118,66 @@ async fn split_for_template(path: &Path, template: &template::Template) -> Resul
     Ok(true)
 }
 
+/// Expand {field} placeholders in a rename pattern using sidecar field values.
+fn expand_rename(pattern: &str, sidecar: &template::ReviewSidecar) -> String {
+    let mut out = pattern.to_string();
+    for (name, field) in &sidecar.fields {
+        let placeholder = format!("{{{name}}}");
+        if out.contains(&placeholder) {
+            let val = field.value.as_deref().unwrap_or("");
+            out = out.replace(&placeholder, val);
+        }
+    }
+    out
+}
+
+/// If the template has a rename pattern, rename the PDF (and its JSON/CSV) to match.
+async fn maybe_rename(
+    dest: &Path,
+    template: Option<&template::Template>,
+    sidecar: &template::ReviewSidecar,
+) -> PathBuf {
+    let Some(template) = template else {
+        return dest.to_path_buf();
+    };
+    let Some(pattern) = &template.output.rename else {
+        return dest.to_path_buf();
+    };
+    if pattern.trim().is_empty() {
+        return dest.to_path_buf();
+    }
+
+    let new_name = expand_rename(pattern, sidecar);
+    if new_name.is_empty() || new_name == pattern {
+        return dest.to_path_buf();
+    }
+
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let new_path = parent.join(&new_name);
+
+    if new_path == dest {
+        return dest.to_path_buf();
+    }
+
+    match tokio::fs::rename(dest, &new_path).await {
+        Ok(()) => {
+            tracing::info!("Renamed {:?} -> {:?}", dest, new_path);
+            // Rename the sidecar JSON and CSV to match
+            let old_json = dest.with_extension("json");
+            let new_json = new_path.with_extension("json");
+            let _ = tokio::fs::rename(&old_json, &new_json).await;
+            let old_csv = dest.with_extension("csv");
+            let new_csv = new_path.with_extension("csv");
+            let _ = tokio::fs::rename(&old_csv, &new_csv).await;
+            new_path
+        }
+        Err(e) => {
+            tracing::error!("Rename failed {:?} -> {:?}: {}", dest, new_path, e);
+            dest.to_path_buf()
+        }
+    }
+}
+
 async fn process_pdf(
     path: &PathBuf,
     review: &PathBuf,
@@ -247,6 +307,8 @@ async fn process_pdf(
         return;
     }
     tracing::info!("Moved to {}: {:?}", place, dest);
+
+    // Write sidecar and CSV first (so rename can move them)
     match template::write_review_sidecar(&dest, &sidecar).await {
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
@@ -255,6 +317,9 @@ async fn process_pdf(
         Ok(csv_path) => tracing::info!("Wrote per-file CSV {:?}", csv_path),
         Err(e) => tracing::error!("Per-file CSV failed for {:?}: {:#}", dest, e),
     }
+
+    // Rename PDF + JSON + CSV if the template asks for it
+    let _final = maybe_rename(&dest, matched, &sidecar).await;
 }
 
 #[tokio::main]
