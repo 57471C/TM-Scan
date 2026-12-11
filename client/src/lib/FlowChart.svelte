@@ -8,34 +8,34 @@
 <div class="mx-auto flex w-full max-w-xl flex-col items-center" role="list" aria-label={label} data-flow-nodes>
   {#each nodes as node, index}
     <article
-      class="w-full rounded-lg border border-sky-300 bg-sky-100 p-4 text-zinc-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-zinc-100"
+      class="w-full rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
       role="listitem"
       data-node={node.kind}
       data-node-title={node.title}
       data-field={node.field}
     >
-      <p class="text-[11px] font-medium uppercase tracking-[0.14em] text-sky-700 dark:text-sky-400">{node.kind}</p>
-      <h2 class="mt-1 text-sm font-semibold">{node.title}</h2>
+      <p class="type-eyebrow inline-block rounded-full bg-sky-500/10 px-2 py-0.5 text-sky-700 dark:bg-sky-400/10 dark:text-sky-300">{node.kind}</p>
+      <h2 class="type-card-title mt-1">{node.title}</h2>
       <dl class="mt-3 space-y-1.5">
         {#each node.lines as line}
-          <div class="grid grid-cols-[7.5rem_minmax(0,1fr)] gap-2 text-sm" data-line={line.label}>
-            <dt class="text-zinc-600 dark:text-zinc-400">{line.label}</dt>
-            <dd class="break-all font-mono text-xs leading-5 text-zinc-800 dark:text-zinc-200">{line.value}</dd>
+          <div class="grid grid-cols-1 gap-0.5 text-sm sm:grid-cols-[7.5rem_minmax(0,1fr)] sm:gap-2" data-line={line.label}>
+            <dt class="text-xs font-medium text-zinc-600 dark:text-zinc-400">{line.label}</dt>
+            <dd class="type-data break-all text-zinc-900 dark:text-zinc-100">{line.value}</dd>
           </div>
         {/each}
       </dl>
       {#if node.columns && node.columns.length}
         <table class="mt-3 w-full border-collapse text-xs" data-csv-columns>
           <thead>
-            <tr class="text-left text-zinc-600 dark:text-zinc-400">
-              <th class="border-b border-sky-200 py-1 pr-2 font-medium dark:border-sky-800" scope="col">Header</th>
-              <th class="border-b border-sky-200 py-1 font-medium dark:border-sky-800" scope="col">Value</th>
+            <tr class="type-table-head text-left text-zinc-600 dark:text-zinc-400">
+              <th class="border-b border-zinc-200 py-1 pr-2 font-semibold dark:border-zinc-800" scope="col">Header</th>
+              <th class="border-b border-zinc-200 py-1 font-semibold dark:border-zinc-800" scope="col">Value</th>
             </tr>
           </thead>
           <tbody>
             {#each node.columns as column}
               <tr data-csv-column={column.header}>
-                <th class="py-1 pr-2 text-left font-medium text-zinc-800 dark:text-zinc-200" scope="row">{column.header}</th>
+                <th class="py-1 pr-2 text-left font-medium text-zinc-900 dark:text-zinc-100" scope="row">{column.header}</th>
                 <td class="break-all py-1 font-mono text-zinc-700 dark:text-zinc-300">{column.value}</td>
               </tr>
             {/each}

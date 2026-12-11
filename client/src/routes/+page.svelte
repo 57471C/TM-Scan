@@ -1,10 +1,13 @@
 <script>
+  import { dev } from '$app/environment';
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
-  import { onMount } from 'svelte';
+  import { page } from '$app/stores';
+  import { onMount, tick } from 'svelte';
   import { templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import AdminGate from '$lib/AdminGate.svelte';
   import FlowChart from '$lib/FlowChart.svelte';
+  import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
   import {
@@ -12,24 +15,23 @@
     COLUMN_DEFAULTS,
     COLUMN_MAX,
     COLUMN_MIN,
-    OCR_DEFAULT,
-    OCR_MIN,
-    ACTION_COLUMN,
+    FIELDS_DEFAULT,
+    FIELDS_MIN,
     PANEL_DEFAULT,
     PANEL_MAX,
     PANEL_MIN,
-    PREVIEW_DEFAULT,
-    PREVIEW_MIN,
+    QUEUE_DEFAULT,
+    QUEUE_MIN,
     SELECT_COLUMN,
     STORAGE,
     columnWidthsFrom,
-    ocrLimit,
+    fieldsLimit,
     panelLimit,
-    previewLimit,
+    queueLimit,
     readSize,
     resizeColumn,
+    resizeFields,
     resizeFromBottom,
-    resizeFromTop,
     resizePanel,
     tableWidth
   } from '$lib/panes.js';
@@ -38,6 +40,16 @@
   export let data;
   /** @type {import('./$types').ActionData} */
   export let form = null;
+
+  const COLUMN_LABELS = {
+    filename: 'Filename',
+    template: 'Template',
+    status: 'Status',
+    staff_id: 'Staff ID',
+    doc_id: 'Doc ID',
+    swpd: 'SWPD',
+    processed_at: 'Processed'
+  };
 
   const STATUS_CLASS = {
     matched:
@@ -54,6 +66,32 @@
     unknown: 'bg-zinc-200 text-zinc-700 ring-1 ring-zinc-300 dark:bg-zinc-800 dark:text-zinc-300 dark:ring-zinc-700'
   };
 
+  const STATUS_LABELS = {
+    matched: 'Matched',
+    approved: 'Approved',
+    matched_incomplete: 'Needs fields',
+    unmatched: 'Unmatched',
+    'no sidecar': 'No sidecar',
+    'invalid sidecar': 'Invalid sidecar',
+    'unreadable sidecar': 'Unreadable'
+  };
+
+  const TIME_FORMAT = new Intl.DateTimeFormat('en-AU', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  });
+
+  const COUNT_FORMAT = new Intl.NumberFormat('en-AU');
+  const COMPACT_COUNT_FORMAT = new Intl.NumberFormat('en-AU', {
+    notation: 'compact',
+    maximumFractionDigits: 1
+  });
+  const PAGE_SIZE = 100;
+  const RIGHT_ALIGN_COLUMNS = new Set(['staff_id', 'doc_id', 'swpd', 'processed_at']);
+
   let submitting = false;
   let moving = false;
   let moveError = '';
@@ -63,17 +101,30 @@
   let viewportWidth = 1440;
   let columnWidths = { ...COLUMN_DEFAULTS };
   let preferredPanel = PANEL_DEFAULT;
-  let preferredPreview = PREVIEW_DEFAULT;
-  let preferredOcr = OCR_DEFAULT;
+  let preferredQueue = QUEUE_DEFAULT;
+  let preferredFields = FIELDS_DEFAULT;
   let panelWidth = PANEL_DEFAULT;
-  let previewHeight = PREVIEW_DEFAULT;
-  let ocrHeight = OCR_DEFAULT;
+  let queueHeight = QUEUE_DEFAULT;
+  let fieldsWidth = FIELDS_DEFAULT;
   let previewRender = 0;
+  let activeField = '';
+  let hoveredField = '';
+  let lastSelectedDoc = '';
+  let pageIndex = 0;
+  let lastListKey = '';
+  let visibleNotice = '';
+  let lastNoticeValue = '';
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let noticeTimer = null;
   let serverRunning = data.serverState?.running === true;
   let serverDetail = data.serverState?.detail || 'Rust server status unknown';
   /** @type {HTMLElement | null} */
-  let asideEl = null;
-  /** @type {null | { kind: 'column' | 'panel' | 'preview' | 'ocr', column?: string, origin: number, start: number }} */
+  let workspaceEl = null;
+  /** @type {HTMLFormElement | null} */
+  let approveFormEl = null;
+  /** @type {HTMLDialogElement | null} */
+  let shortcutsDialog = null;
+  /** @type {null | { kind: 'column' | 'panel' | 'queue' | 'fields', column?: string, origin: number, start: number }} */
   let drag = null;
   /** @type {ReturnType<typeof setTimeout> | null} */
   let redrawTimer = null;
@@ -82,13 +133,72 @@
     return STATUS_CLASS[status] || STATUS_CLASS.unknown;
   }
 
+  function statusLabel(status) {
+    return STATUS_LABELS[status] || status || 'Unknown';
+  }
+
+  function formatTimestamp(value) {
+    if (!value) return '—';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return TIME_FORMAT.format(date);
+  }
+
   function blank(value) {
     return value ? value : '—';
+  }
+
+  function formatCount(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? COUNT_FORMAT.format(n) : '—';
+  }
+
+  function formatBadgeCount(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '—';
+    return n >= 10000 ? COMPACT_COUNT_FORMAT.format(n) : COUNT_FORMAT.format(n);
+  }
+
+  /** @param {string | null | undefined} text @param {number} [max] */
+  function truncateMiddle(text, max = 38) {
+    if (!text) return '';
+    if (text.length <= max) return text;
+    const head = Math.ceil(max * 0.55);
+    const tail = Math.floor(max * 0.4);
+    return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
   }
 
   function confidence(value) {
     if (typeof value !== 'number' || Number.isNaN(value)) return '—';
     return value.toFixed(2);
+  }
+
+  function confidenceClass(value) {
+    if (typeof value !== 'number' || Number.isNaN(value)) return 'text-zinc-600 dark:text-zinc-400';
+    if (value < 0.5) return 'text-amber-700 dark:text-amber-400';
+    if (value >= 0.8) return 'text-emerald-700 dark:text-emerald-400';
+    return 'text-zinc-700 dark:text-zinc-300';
+  }
+
+  function fieldInputClass(field, currentValue) {
+    const emptyRequired = field?.required && !String(currentValue ?? '').trim();
+    const score = field?.confidence;
+    if (emptyRequired || (typeof score === 'number' && !Number.isNaN(score) && score < 0.5)) {
+      return 'border-amber-400 bg-amber-50/60 text-amber-950 dark:border-amber-600 dark:bg-amber-950/30 dark:text-amber-100';
+    }
+    if (typeof score === 'number' && !Number.isNaN(score) && score >= 0.8) {
+      return 'border-emerald-400/70 bg-white text-zinc-900 dark:border-emerald-700 dark:bg-zinc-950 dark:text-zinc-100';
+    }
+    return 'border-zinc-300 bg-white text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100';
+  }
+
+  function folderCountClass(folder, active) {
+    if (active) return 'text-sky-700 dark:text-sky-300';
+    if (!folder.missing && folder.count > 0) {
+      if (folder.id === 'exceptions') return 'text-rose-700 dark:text-rose-400';
+      if (folder.id === 'review') return 'text-amber-700 dark:text-amber-400';
+    }
+    return 'text-zinc-600 dark:text-zinc-400';
   }
 
   function fieldValue(field) {
@@ -118,7 +228,7 @@
   /** @type {HTMLInputElement | null} */
   let selectAllEl = null;
 
-  $: visibleNames = (data.documents || []).map((doc) => doc.filename);
+  $: visibleNames = pagedDocuments.map((doc) => doc.filename);
   $: selectedCount = visibleNames.filter((name) => checked.includes(name)).length;
   $: allChecked = visibleNames.length > 0 && selectedCount === visibleNames.length;
   $: someChecked = selectedCount > 0 && !allChecked;
@@ -196,6 +306,65 @@
     if (deleteDialog?.open) deleteDialog.close();
   }
 
+  function startNoticeTimer() {
+    if (noticeTimer) clearTimeout(noticeTimer);
+    if (!visibleNotice) return;
+    noticeTimer = setTimeout(() => {
+      visibleNotice = '';
+      noticeTimer = null;
+    }, 4500);
+  }
+
+  function pauseNoticeTimer() {
+    if (noticeTimer) {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+    }
+  }
+
+  function dismissNotice() {
+    pauseNoticeTimer();
+    visibleNotice = '';
+  }
+
+  const BREAK_SWITCH_OPTIONS = [
+    { id: 'demo', label: 'Demo data' },
+    { id: 'worst', label: 'Worst case' },
+    { id: 'empty', label: 'Empty' },
+    { id: 'one', label: 'One' },
+    { id: 'huge', label: '1,000 rows' }
+  ];
+
+  function viewHref(folder, doc) {
+    const base = workspaceHref(folder, doc);
+    if (!dev || !data.breakMode || data.breakMode === 'demo' || folder === 'templates') return base;
+    return `${base}&data=${encodeURIComponent(data.breakMode)}`;
+  }
+
+  function setBreakMode(mode) {
+    if (!dev) return;
+    const params = new URLSearchParams($page.url.searchParams);
+    params.delete('doc');
+    if (mode === 'demo') params.delete('data');
+    else params.set('data', mode);
+    const qs = params.toString();
+    goto(qs ? `/?${qs}` : '/', { keepFocus: true });
+  }
+
+  /** @param {string} fieldName */
+  function focusFieldInput(fieldName) {
+    if (!approveFormEl || !fieldName) return;
+    const safe = typeof CSS !== 'undefined' ? CSS.escape(fieldName) : fieldName;
+    const input = approveFormEl.querySelector(`[name="field__${safe}"]`);
+    if (input instanceof HTMLInputElement) {
+      input.focus();
+      input.select();
+      return;
+    }
+    const btn = approveFormEl.querySelector(`[data-readonly-field="${safe}"]`);
+    if (btn instanceof HTMLElement) btn.focus();
+  }
+
   /** @param {string} filename */
   function fileStem(filename) {
     return filename.replace(/\.pdf$/i, '');
@@ -219,12 +388,13 @@
 
   function applyFit() {
     const nextPanel = readSize(preferredPanel, PANEL_DEFAULT, PANEL_MIN, panelLimit(viewportWidth));
-    const height = asideEl?.clientHeight || 0;
-    const nextPreview = Math.min(preferredPreview, previewLimit(height, preferredOcr));
-    const nextOcr = Math.min(preferredOcr, ocrLimit(height, nextPreview));
+    const wsHeight = workspaceEl?.clientHeight || 0;
+    const wsWidth = workspaceEl?.clientWidth || viewportWidth;
+    const nextQueue = readSize(preferredQueue, QUEUE_DEFAULT, QUEUE_MIN, queueLimit(wsHeight));
+    const nextFields = readSize(preferredFields, FIELDS_DEFAULT, FIELDS_MIN, fieldsLimit(wsWidth));
     if (nextPanel !== panelWidth) panelWidth = nextPanel;
-    if (nextPreview !== previewHeight) previewHeight = nextPreview;
-    if (nextOcr !== ocrHeight) ocrHeight = nextOcr;
+    if (nextQueue !== queueHeight) queueHeight = nextQueue;
+    if (nextFields !== fieldsWidth) fieldsWidth = nextFields;
   }
 
   function schedulePreviewRedraw() {
@@ -259,7 +429,7 @@
 
   /**
    * @param {PointerEvent} event
-   * @param {{ kind: 'column' | 'panel' | 'preview' | 'ocr', column?: string, origin: number, start: number }} next
+   * @param {{ kind: 'column' | 'panel' | 'queue' | 'fields', column?: string, origin: number, start: number }} next
    */
   function armDrag(event, next) {
     if (event.button !== 0) return;
@@ -282,18 +452,20 @@
 
   function onPointerMove(event) {
     if (!drag) return;
-    const delta = (drag.kind === 'column' || drag.kind === 'panel' ? event.clientX : event.clientY) - drag.origin;
+    const delta =
+      (drag.kind === 'column' || drag.kind === 'panel' || drag.kind === 'fields' ? event.clientX : event.clientY) -
+      drag.origin;
     if (drag.kind === 'column' && drag.column) {
       columnWidths = { ...columnWidths, [drag.column]: resizeColumn(drag.start, delta) };
     } else if (drag.kind === 'panel') {
       panelWidth = resizePanel(drag.start, delta, viewportWidth);
       preferredPanel = panelWidth;
-    } else if (drag.kind === 'preview') {
-      previewHeight = resizeFromBottom(drag.start, delta, PREVIEW_MIN, previewLimit(asideEl?.clientHeight || 0, ocrHeight));
-      preferredPreview = previewHeight;
-    } else if (drag.kind === 'ocr') {
-      ocrHeight = resizeFromTop(drag.start, delta, OCR_MIN, ocrLimit(asideEl?.clientHeight || 0, previewHeight));
-      preferredOcr = ocrHeight;
+    } else if (drag.kind === 'queue') {
+      queueHeight = resizeFromBottom(drag.start, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
+      preferredQueue = queueHeight;
+    } else if (drag.kind === 'fields') {
+      fieldsWidth = resizeFields(drag.start, delta, workspaceEl?.clientWidth || viewportWidth);
+      preferredFields = fieldsWidth;
     }
   }
 
@@ -310,13 +482,14 @@
       writeStored(STORAGE.panel, panelWidth);
       previewRender += 1;
     }
-    if (kind === 'preview') {
-      preferredPreview = previewHeight;
-      writeStored(STORAGE.preview, previewHeight);
+    if (kind === 'queue') {
+      preferredQueue = queueHeight;
+      writeStored(STORAGE.queue, queueHeight);
     }
-    if (kind === 'ocr') {
-      preferredOcr = ocrHeight;
-      writeStored(STORAGE.ocr, ocrHeight);
+    if (kind === 'fields') {
+      preferredFields = fieldsWidth;
+      writeStored(STORAGE.fields, fieldsWidth);
+      previewRender += 1;
     }
     dragging = false;
   }
@@ -352,33 +525,34 @@
       preferredPanel = panelWidth;
       writeStored(STORAGE.panel, panelWidth);
       previewRender += 1;
-    } else if (kind === 'preview') {
-      previewHeight = resizeFromBottom(previewHeight, delta, PREVIEW_MIN, previewLimit(asideEl?.clientHeight || 0, ocrHeight));
-      preferredPreview = previewHeight;
-      writeStored(STORAGE.preview, previewHeight);
-    } else if (kind === 'ocr') {
-      ocrHeight = resizeFromTop(ocrHeight, delta, OCR_MIN, ocrLimit(asideEl?.clientHeight || 0, previewHeight));
-      preferredOcr = ocrHeight;
-      writeStored(STORAGE.ocr, ocrHeight);
+    } else if (kind === 'queue') {
+      queueHeight = resizeFromBottom(queueHeight, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
+      preferredQueue = queueHeight;
+      writeStored(STORAGE.queue, queueHeight);
+    } else if (kind === 'fields') {
+      fieldsWidth = resizeFields(fieldsWidth, delta, workspaceEl?.clientWidth || viewportWidth);
+      preferredFields = fieldsWidth;
+      writeStored(STORAGE.fields, fieldsWidth);
+      previewRender += 1;
     }
   }
 
   /**
-   * @param {'panel' | 'preview' | 'ocr'} kind
+   * @param {'panel' | 'queue' | 'fields'} kind
    * @param {KeyboardEvent} event
    */
   function onPaneKey(kind, event) {
-    const horizontal = kind === 'panel';
-    const growLeft = event.key === 'ArrowLeft';
-    const shrinkLeft = event.key === 'ArrowRight';
-    const growDown = event.key === 'ArrowDown';
-    const shrinkDown = event.key === 'ArrowUp';
-    if (horizontal && (growLeft || shrinkLeft)) {
+    const horizontal = kind === 'panel' || kind === 'fields';
+    const goLeft = event.key === 'ArrowLeft';
+    const goRight = event.key === 'ArrowRight';
+    const goDown = event.key === 'ArrowDown';
+    const goUp = event.key === 'ArrowUp';
+    if (horizontal && (goLeft || goRight)) {
       event.preventDefault();
-      nudgePane('panel', growLeft ? -16 : 16);
-    } else if (!horizontal && (growDown || shrinkDown)) {
+      nudgePane(kind, goLeft ? -16 : 16);
+    } else if (!horizontal && (goDown || goUp)) {
       event.preventDefault();
-      nudgePane(kind, growDown ? 16 : -16);
+      nudgePane(kind, goDown ? 16 : -16);
     }
   }
 
@@ -388,24 +562,92 @@
       writeStored(STORAGE.panel, preferredPanel);
       applyFit();
       previewRender += 1;
-    } else if (kind === 'preview') {
-      preferredPreview = PREVIEW_DEFAULT;
-      writeStored(STORAGE.preview, preferredPreview);
+    } else if (kind === 'queue') {
+      preferredQueue = QUEUE_DEFAULT;
+      writeStored(STORAGE.queue, preferredQueue);
       applyFit();
-    } else if (kind === 'ocr') {
-      preferredOcr = OCR_DEFAULT;
-      writeStored(STORAGE.ocr, preferredOcr);
+    } else if (kind === 'fields') {
+      preferredFields = FIELDS_DEFAULT;
+      writeStored(STORAGE.fields, preferredFields);
       applyFit();
+      previewRender += 1;
+    }
+  }
+
+  /** @param {KeyboardEvent} event */
+  function onWorkspaceKey(event) {
+    if (!data.authenticated || deleteDialog?.open) return;
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      if (data.folder === 'review' && data.selected && !submitting && !shortcutsDialog?.open) {
+        event.preventDefault();
+        approveFormEl?.requestSubmit();
+      }
+      return;
+    }
+    if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+      if (data.folder === 'templates' || !data.selected || shortcutsDialog?.open) return;
+      const target = event.key === 'ArrowUp' ? prevDoc : nextDoc;
+      if (target) {
+        event.preventDefault();
+        goto(viewHref(data.folder, target.filename));
+      }
+      return;
+    }
+    if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      const active = document.activeElement;
+      const editing =
+        active instanceof HTMLElement &&
+        (active.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName));
+      if (!editing) {
+        event.preventDefault();
+        if (shortcutsDialog?.open) shortcutsDialog.close();
+        else shortcutsDialog?.showModal();
+      }
     }
   }
 
   $: activeFolder = (data.folders || []).find((folder) => folder.id === data.folder);
+  $: exceptionsFolder = (data.folders || []).find((folder) => folder.id === 'exceptions');
   $: navFolders = visibleFolders(data.folders, data.user?.admin);
   $: serverRunning = data.serverState?.running === true;
   $: serverDetail = data.serverState?.detail || 'Rust server status unknown';
   $: approveError = form?.action === 'approve' && form.filename === data.selected?.filename ? form.error : '';
+  $: selectedIndex = data.selected
+    ? (data.documents || []).findIndex((doc) => doc.filename === data.selected?.filename)
+    : -1;
+  $: prevDoc = selectedIndex > 0 ? data.documents[selectedIndex - 1] : null;
+  $: nextDoc =
+    selectedIndex >= 0 && selectedIndex < (data.documents || []).length - 1
+      ? data.documents[selectedIndex + 1]
+      : null;
+  $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
+  $: listKey = `${data.folder}:${data.breakMode || 'demo'}`;
+  $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
+  $: if (listKey !== lastListKey) {
+    lastListKey = listKey;
+    pageIndex = 0;
+  }
+  $: if (currentSelectedKey !== lastSelectedDoc) {
+    lastSelectedDoc = currentSelectedKey;
+    activeField = '';
+    hoveredField = '';
+    if (selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
+    if (layoutReady && data.selected?.filename && typeof CSS !== 'undefined') {
+      const targetName = data.selected.filename;
+      tick().then(() => {
+        document.querySelector(`tr[data-doc="${CSS.escape(targetName)}"]`)?.scrollIntoView({ block: 'nearest' });
+      });
+    }
+  }
+  $: if (pageIndex >= totalPages) pageIndex = totalPages - 1;
+  $: pagedDocuments = (data.documents || []).slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
+  $: if ((data.notice || '') !== lastNoticeValue) {
+    lastNoticeValue = data.notice || '';
+    visibleNotice = lastNoticeValue;
+    if (layoutReady && visibleNotice) startNoticeTimer();
+  }
   $: if (layoutReady && !dragging) {
-    void asideEl;
+    void workspaceEl;
     void data.selected;
     void viewportWidth;
     applyFit();
@@ -416,10 +658,11 @@
     theme = document.documentElement.classList.contains('dark') ? 'dark' : 'light';
     columnWidths = columnWidthsFrom(readStored(STORAGE.columns));
     preferredPanel = readSize(readStored(STORAGE.panel), PANEL_DEFAULT, PANEL_MIN, PANEL_MAX);
-    preferredPreview = readSize(readStored(STORAGE.preview), PREVIEW_DEFAULT, PREVIEW_MIN, 4000);
-    preferredOcr = readSize(readStored(STORAGE.ocr), OCR_DEFAULT, OCR_MIN, 4000);
+    preferredQueue = readSize(readStored(STORAGE.queue), QUEUE_DEFAULT, QUEUE_MIN, 4000);
+    preferredFields = readSize(readStored(STORAGE.fields), FIELDS_DEFAULT, FIELDS_MIN, 4000);
     layoutReady = true;
     applyFit();
+    if (visibleNotice) startNoticeTimer();
 
     const onResize = () => {
       viewportWidth = window.innerWidth;
@@ -436,10 +679,13 @@
       window.removeEventListener('focus', onFocus);
       clearInterval(serverTimer);
       if (redrawTimer) clearTimeout(redrawTimer);
+      if (noticeTimer) clearTimeout(noticeTimer);
       finishDrag();
     };
   });
 </script>
+
+<svelte:window on:keydown={onWorkspaceKey} />
 
 <svelte:head>
   <title>{data.authenticated ? `TM-Scan · ${data.folder}` : 'TM-Scan · Sign in'}</title>
@@ -454,98 +700,125 @@
   class="flex min-h-screen flex-col lg:h-screen lg:overflow-hidden"
   class:select-none={dragging}
   data-layout-ready={layoutReady ? 'true' : 'false'}
-  style={dragging ? `cursor: ${drag?.kind === 'preview' || drag?.kind === 'ocr' ? 'row-resize' : 'col-resize'}` : ''}
+  style={dragging ? `cursor: ${drag?.kind === 'queue' ? 'row-resize' : 'col-resize'}` : ''}
 >
   <header
     class="flex shrink-0 items-center justify-between gap-4 border-b border-t-2 border-zinc-200 border-t-sky-500 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900"
   >
     <div class="min-w-0">
-      <p class="text-[11px] font-medium uppercase tracking-[0.16em] text-sky-700 dark:text-sky-400">TM-Scan</p>
-      <h1 class="truncate text-lg font-semibold text-zinc-900 dark:text-zinc-50">Review</h1>
+      <p class="type-eyebrow text-sky-700 dark:text-sky-400">TM-Scan</p>
+      <h1 class="type-page-title truncate text-zinc-900 dark:text-zinc-50">Review</h1>
     </div>
-    <div class="flex items-center gap-3">
-      <p class="hidden max-w-md truncate text-xs text-zinc-500 sm:block" title={data.root}>{data.root}</p>
-      {#if data.user.admin}
-        <a
-          href="/users"
-          class="rounded border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
-          data-users-link
+    <div class="flex flex-wrap items-center gap-3">
+      <div class="flex items-center gap-2.5">
+        <p class="type-meta hidden max-w-xs truncate font-mono text-zinc-600 sm:block dark:text-zinc-400" title={data.root}>{truncateMiddle(data.root, 40)}</p>
+        <button
+          class="motion-btn inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ring-1 ring-inset {serverRunning
+            ? 'bg-emerald-500/10 text-emerald-700 ring-emerald-500/25 hover:bg-emerald-500/15 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/25 dark:hover:bg-emerald-500/20'
+            : 'bg-rose-500/10 text-rose-700 ring-rose-500/25 hover:bg-rose-500/15 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/25 dark:hover:bg-rose-500/20'}"
+          type="button"
+          data-server-indicator={serverRunning ? 'running' : 'stopped'}
+          title="{serverDetail}. Click to check again."
+          aria-label="{serverDetail}. Click to check again."
+          on:click={refreshServer}
         >
-          Users
-        </a>
-      {/if}
-      <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
-      <button
-        class="rounded px-2.5 py-1 text-xs font-medium text-white {serverRunning
-          ? 'bg-emerald-600 hover:bg-emerald-500'
-          : 'bg-rose-700 hover:bg-rose-600'}"
-        type="button"
-        data-server-indicator={serverRunning ? 'running' : 'stopped'}
-        title="{serverDetail}. Click to check again."
-        aria-label="{serverDetail}. Click to check again."
-        on:click={refreshServer}
-      >
-        Server
-      </button>
-      <div class="flex overflow-hidden rounded border border-zinc-300 dark:border-zinc-700" role="group" aria-label="Color theme">
-        <button class="theme-choice" type="button" data-theme="light" aria-pressed={theme === 'light'} on:click={() => setTheme('light')}>
-          Light
+          <span
+            class="h-1.5 w-1.5 rounded-full {serverRunning ? 'bg-emerald-500 dark:bg-emerald-400 motion-live-dot' : 'bg-rose-500 dark:bg-rose-400'}"
+            aria-hidden="true"
+          ></span>
+          <span>Server · {serverRunning ? 'Live' : 'Off'}</span>
         </button>
-        <button class="theme-choice" type="button" data-theme="dark" aria-pressed={theme === 'dark'} on:click={() => setTheme('dark')}>
-          Dark
-        </button>
+      </div>
+      <div class="hidden h-4 w-px bg-zinc-300 sm:block dark:bg-zinc-700" aria-hidden="true"></div>
+      <div class="flex items-center gap-2">
+        {#if data.user.admin}
+          <a
+            href="/users"
+            class="motion-btn rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+            data-users-link
+          >
+            Users
+          </a>
+        {/if}
+        <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
+        <div class="flex gap-0.5 rounded-md bg-zinc-100 p-0.5 ring-1 ring-inset ring-zinc-200 dark:bg-zinc-800/80 dark:ring-zinc-700/80" role="group" aria-label="Color theme">
+          <button class="theme-choice" type="button" data-theme="light" aria-pressed={theme === 'light'} on:click={() => setTheme('light')}>
+            Light
+          </button>
+          <button class="theme-choice" type="button" data-theme="dark" aria-pressed={theme === 'dark'} on:click={() => setTheme('dark')}>
+            Dark
+          </button>
+        </div>
       </div>
     </div>
   </header>
 
   {#if data.shareMissing}
-    <p class="shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">
-      Share folder was not found at {data.root}.
-    </p>
-  {/if}
-  {#if data.notice}
-    <p
-      class="shrink-0 border-b border-emerald-200 bg-emerald-50 px-4 py-2 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200"
-      role="status"
-    >
-      {data.notice}
-    </p>
+    <div class="motion-banner shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">
+      <p class="type-prose">Share folder was not found at {data.root}.</p>
+    </div>
   {/if}
   {#if moveError}
-    <p
-      class="shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"
+    <div
+      class="motion-banner shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"
       role="alert"
       data-move-error
     >
-      {moveError}
-    </p>
+      <p class="type-prose">{moveError}</p>
+    </div>
   {/if}
 
   <div class="flex min-h-0 flex-1 flex-col lg:flex-row">
     <nav
-      class="flex shrink-0 flex-col border-b border-zinc-200 bg-white lg:w-56 lg:overflow-auto lg:border-b-0 lg:border-r dark:border-zinc-800 dark:bg-zinc-900"
+      class="flex shrink-0 flex-col border-b border-zinc-200 bg-zinc-50 lg:w-56 lg:overflow-auto lg:border-b-0 lg:border-r dark:border-zinc-800 dark:bg-zinc-950/70"
       aria-label="Folders"
     >
-      <div class="px-3 py-3">
-        <p class="px-2 pb-2 text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">Folders</p>
-        <ul class="space-y-0.5">
+      <div class="px-3 py-2.5 lg:py-3">
+        <p class="type-eyebrow hidden px-2 pb-2 text-zinc-600 lg:block dark:text-zinc-400">Folders</p>
+        <ul class="flex gap-1 overflow-x-auto lg:block lg:space-y-1">
           {#each navFolders as folder}
-            <li>
+            <li class="shrink-0">
               <a
-                href={workspaceHref(folder.id)}
+                href={viewHref(folder.id)}
                 data-folder={folder.id}
                 data-active={folder.id === data.folder ? 'true' : 'false'}
-                class="flex items-center justify-between rounded px-2 py-1.5 text-sm {folder.id === data.folder
-                  ? 'bg-zinc-200 text-zinc-900 dark:bg-zinc-800 dark:text-white'
+                class="motion-surface flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-sm {folder.id === data.folder
+                  ? 'bg-sky-100 text-sky-950 ring-1 ring-inset ring-sky-300 dark:bg-sky-950/70 dark:text-sky-100 dark:ring-sky-800'
                   : 'text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800/70 dark:hover:text-white'}"
                 aria-current={folder.id === data.folder ? 'page' : undefined}
               >
-                <span>{folder.id}</span>
-                <span class="tabular-nums text-xs text-zinc-500">
-                  {#if folder.id === 'templates'}
-                    {(data.flows || []).length}
+                <span class="flex items-center gap-2 font-medium capitalize">
+                  {#if folder.id === 'intake'}
+                    <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M2.5 9.5V12.5H13.5V9.5M8 2.5V9.5M5.25 6.75L8 9.5L10.75 6.75" />
+                    </svg>
+                  {:else if folder.id === 'review'}
+                    <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 2.5H10L13 5.5V13.5H4.5V2.5ZM6.5 8.5H11M6.5 11H9.5" />
+                    </svg>
+                  {:else if folder.id === 'exceptions'}
+                    <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M8 2.5L14 13H2L8 2.5ZM8 6.5V9.25M8 11.25V11.3" />
+                    </svg>
+                  {:else if folder.id === 'processed'}
+                    <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M13 8A5 5 0 1 1 3 8A5 5 0 0 1 13 8ZM5.75 8.25L7.25 9.75L10.5 6.25" />
+                    </svg>
                   {:else}
-                    {folder.missing ? '—' : folder.count}
+                    <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M2.5 3.5H6.5V6.5H2.5V3.5ZM9.5 3.5H13.5V6.5H9.5V3.5ZM6 9.5H10V12.5H6V9.5ZM6.5 5H9.5M8 6.5V9.5" />
+                    </svg>
+                  {/if}
+                  <span>{folder.id}</span>
+                </span>
+                <span
+                  class="tabular-nums text-xs font-medium {folderCountClass(folder, folder.id === data.folder)}"
+                  title={folder.id === 'templates' ? formatCount((data.flows || []).length) : folder.missing ? undefined : formatCount(folder.count)}
+                >
+                  {#if folder.id === 'templates'}
+                    {formatBadgeCount((data.flows || []).length)}
+                  {:else}
+                    {folder.missing ? '—' : formatBadgeCount(folder.count)}
                   {/if}
                 </span>
               </a>
@@ -554,12 +827,14 @@
         </ul>
       </div>
 
-      <div class="mt-auto border-t border-zinc-200 px-3 py-3 dark:border-zinc-800">
-        <p class="text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">Signed in</p>
-        <p class="mt-2 text-sm text-zinc-900 dark:text-zinc-100" data-user={data.user.username}>{data.user.username}</p>
-        <p class="mt-1 text-xs leading-5 text-zinc-500">{data.user.accessLabel}</p>
+      <div class="flex items-center justify-between gap-3 border-t border-zinc-200 px-3 py-2.5 lg:mt-auto lg:block lg:py-3 dark:border-zinc-800">
+        <div class="min-w-0">
+          <p class="type-eyebrow hidden text-zinc-600 lg:block dark:text-zinc-400">Signed in</p>
+          <p class="truncate text-sm font-medium text-zinc-900 lg:mt-2 dark:text-zinc-100" data-user={data.user.username}>{data.user.username}</p>
+          <p class="type-meta mt-0.5 truncate text-zinc-600 lg:mt-1 dark:text-zinc-400">{data.user.accessLabel}</p>
+        </div>
         <button
-          class="mt-3 rounded border border-zinc-300 px-2.5 py-1 text-xs text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+          class="motion-btn shrink-0 rounded-md border border-zinc-300 px-2.5 py-1 text-xs text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 lg:mt-3 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
           type="button"
           data-logout
           on:click={logout}
@@ -569,72 +844,112 @@
       </div>
     </nav>
 
-    <main class="min-h-[16rem] min-w-0 flex-1 overflow-auto">
+    <main bind:this={workspaceEl} class="flex min-h-[16rem] min-w-0 flex-1 flex-col overflow-hidden">
       {#if data.folder === 'templates'}
-        <div class="border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
-          <h2 class="text-sm font-medium text-zinc-800 dark:text-zinc-200">templates</h2>
+        <div class="pane-header pane-header-compact shrink-0 border-b border-zinc-200 dark:border-zinc-800">
+          <h2 class="type-section-title capitalize text-zinc-900 dark:text-zinc-100">templates</h2>
+          <p class="type-meta tabular-nums text-zinc-600 dark:text-zinc-400">
+            {(data.flows || []).length}
+            {(data.flows || []).length === 1 ? 'template' : 'templates'}
+          </p>
         </div>
-        {#if (data.flows || []).length === 0}
-          <p class="px-4 py-8 text-sm text-zinc-500" data-templates-empty>No templates found.</p>
-        {:else}
-          <ul class="grid gap-3 p-4 sm:grid-cols-2" data-template-list>
-            {#each data.flows as flow}
-              <li>
-                <a
-                  class="block h-full rounded-lg border p-4 {flow.id === data.selectedFlow?.id
-                    ? 'border-sky-500 bg-sky-50 dark:border-sky-500 dark:bg-sky-950/40'
-                    : 'border-zinc-200 bg-white hover:border-sky-500 dark:border-zinc-700 dark:bg-zinc-900'}"
-                  href={templateFlowHref(flow.id)}
-                  data-template-card={flow.id}
-                  data-selected={flow.id === data.selectedFlow?.id ? 'true' : 'false'}
-                  aria-current={flow.id === data.selectedFlow?.id ? 'true' : undefined}
-                >
-                  <h2 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">{flow.name}</h2>
-                  <p class="mt-1 font-mono text-xs text-zinc-500">{flow.id}</p>
-                  <p class="mt-3 text-sm text-zinc-600 dark:text-zinc-300">
-                    {flow.keywords.length ? flow.keywords.join(', ') : 'No keywords'}
-                  </p>
-                  <p class="mt-2 text-xs text-zinc-500">
-                    {flow.fieldCount}
-                    {flow.fieldCount === 1 ? 'field' : 'fields'}
-                    · {flow.destination}
-                  </p>
-                </a>
-              </li>
-            {/each}
-          </ul>
-        {/if}
+        <div class="min-h-0 flex-1 overflow-auto">
+          {#if (data.flows || []).length === 0}
+            <p class="px-4 py-8 text-sm text-zinc-600 dark:text-zinc-400" data-templates-empty>No templates found.</p>
+          {:else}
+            <ul class="grid gap-3 p-4 sm:grid-cols-2" data-template-list>
+              {#each data.flows as flow}
+                {@const selectedTemplate = flow.id === data.selectedFlow?.id}
+                <li>
+                  <a
+                    class="motion-surface flex h-full flex-col rounded-xl border p-4 {selectedTemplate
+                      ? 'border-sky-500 bg-sky-50 text-sky-950 shadow-sm dark:border-sky-500 dark:bg-sky-950/40 dark:text-sky-50'
+                      : 'border-zinc-200 bg-white shadow-sm hover:border-sky-500 dark:border-zinc-700 dark:bg-zinc-900'}"
+                    href={templateFlowHref(flow.id)}
+                    data-template-card={flow.id}
+                    data-selected={selectedTemplate ? 'true' : 'false'}
+                    aria-current={selectedTemplate ? 'true' : undefined}
+                  >
+                    <h2 class="type-card-title {selectedTemplate ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-900 dark:text-zinc-50'}">{flow.name}</h2>
+                    <p class="type-data mt-1 {selectedTemplate ? 'text-sky-800 dark:text-sky-300' : 'text-zinc-600 dark:text-zinc-400'}">{flow.id}</p>
+                    <p class="mt-3 text-sm leading-relaxed {selectedTemplate ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}">
+                      {flow.keywords.length ? flow.keywords.join(', ') : 'No keywords'}
+                    </p>
+                    <p class="type-meta mt-auto pt-3 {selectedTemplate ? 'text-sky-800 dark:text-sky-300' : 'text-zinc-600 dark:text-zinc-400'}">
+                      {flow.fieldCount}
+                      {flow.fieldCount === 1 ? 'field' : 'fields'}
+                      · {flow.destination}
+                    </p>
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
       {:else}
-      <div class="flex items-baseline justify-between gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
-        <h2 class="text-sm font-medium text-zinc-800 dark:text-zinc-200">{data.folder}</h2>
-        <div class="flex items-center gap-3">
-          {#if data.folder === 'review' && selectedCount > 0}
-            <button
-              class="rounded border border-emerald-300 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:cursor-wait disabled:opacity-60 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950"
-              type="button"
-              data-move-selected
-              disabled={moving}
-              on:click={moveSelected}
-            >
-              {moving ? 'Moving…' : 'Move to processed'}
-            </button>
-          {/if}
+      <div
+        class="{data.selected ? 'queue-panel shrink-0' : 'min-h-0 flex-1'} flex flex-col overflow-hidden bg-white dark:bg-zinc-900/50"
+        style={data.selected ? `--queue-h: ${queueHeight}px` : undefined}
+        data-queue-pane
+        data-queue-height={data.selected ? queueHeight : undefined}
+      >
+      <div class="pane-header pane-header-compact shrink-0 border-b border-zinc-200 dark:border-zinc-800">
+        <h2 class="type-section-title capitalize text-zinc-900 dark:text-zinc-100">{data.folder}</h2>
+        <div class="flex flex-wrap items-center gap-3">
           {#if selectedCount > 0}
-            <button
-              class="rounded border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
-              type="button"
-              data-delete-selected
-              on:click={askDeleteSelected}
-            >
-              Delete selected
-            </button>
+            <div class="motion-banner flex items-center gap-2">
+              {#if data.folder === 'review'}
+                <button
+                  class="motion-btn rounded-md border border-emerald-300 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:cursor-wait disabled:opacity-60 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                  type="button"
+                  data-move-selected
+                  disabled={moving}
+                  on:click={moveSelected}
+                >
+                  {moving ? 'Moving…' : 'Move to processed'}
+                </button>
+              {/if}
+              <button
+                class="motion-btn rounded-md border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
+                type="button"
+                data-delete-selected
+                on:click={askDeleteSelected}
+              >
+                Delete selected
+              </button>
+            </div>
           {/if}
-          <p class="text-xs tabular-nums text-zinc-500">
-          {data.documents.length}
+          {#if (data.documents || []).length > PAGE_SIZE}
+            <div class="flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400" data-queue-pagination>
+              <span class="tabular-nums">
+                {formatCount(pageIndex * PAGE_SIZE + 1)}–{formatCount(Math.min((pageIndex + 1) * PAGE_SIZE, data.documents.length))} of {formatCount(data.documents.length)}
+              </span>
+              <button
+                class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300"
+                type="button"
+                data-page-prev
+                disabled={pageIndex === 0}
+                on:click={() => (pageIndex = Math.max(0, pageIndex - 1))}
+              >
+                Prev
+              </button>
+              <button
+                class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300"
+                type="button"
+                data-page-next
+                disabled={pageIndex >= totalPages - 1}
+                on:click={() => (pageIndex = Math.min(totalPages - 1, pageIndex + 1))}
+              >
+                Next
+              </button>
+            </div>
+          {/if}
+          <p class="type-meta tabular-nums text-zinc-600 dark:text-zinc-400">
+          {formatCount(data.documents.length)}
           {data.documents.length === 1 ? 'PDF' : 'PDFs'}
           <span data-selected-count={selectedCount}>
             {#if selectedCount > 0}
-              · {selectedCount} selected
+              · {formatCount(selectedCount)} selected
             {/if}
           </span>
           {#if activeFolder?.missing}
@@ -646,147 +961,454 @@
         </div>
       </div>
 
-      <table class="border-collapse text-sm" style="width: {tableWidth(columnWidths)}px; table-layout: fixed">
-        <caption class="sr-only">PDFs in {data.folder}</caption>
-        <colgroup>
-          <col style="width: {SELECT_COLUMN}px" />
-          {#each COLUMNS as column}
-            <col style="width: {columnWidths[column]}px" />
-          {/each}
-          <col style="width: {ACTION_COLUMN}px" />
-        </colgroup>
-        <thead class="sticky top-0 z-10 bg-zinc-200 text-xs text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-          <tr>
-            <th class="border border-zinc-300 px-1 py-1.5 text-center font-medium dark:border-zinc-700" scope="col">
-              <input
-                bind:this={selectAllEl}
-                class="h-3.5 w-3.5 accent-sky-600"
-                type="checkbox"
-                aria-label="Select all visible PDFs"
-                data-select-all
-                checked={allChecked}
-                disabled={data.documents.length === 0}
-                on:click|preventDefault={toggleVisible}
-              />
-            </th>
+
+      <div class="min-h-0 flex-1 overflow-auto">
+        <table class="w-full border-collapse text-sm" style="width: max(100%, {tableWidth(columnWidths)}px); table-layout: fixed">
+          <caption class="sr-only">PDFs in {data.folder}</caption>
+          <colgroup>
+            <col style="width: {SELECT_COLUMN}px" />
             {#each COLUMNS as column}
-              <th
-                class="relative border border-zinc-300 px-2 py-1.5 text-left font-medium dark:border-zinc-700"
-                scope="col"
-                data-column={column}
-                data-col-width={columnWidths[column]}
-              >
-                <span class="block truncate pr-2">{column}</span>
-                <div
-                  class="absolute inset-y-0 right-0 z-20 w-2 translate-x-1/2 cursor-col-resize touch-none hover:bg-sky-500 focus-visible:bg-sky-500"
-                  tabindex="0"
-                  role="slider"
-                  aria-orientation="vertical"
-                  aria-label="Resize {column} column"
-                  title="Drag to resize. Double-click to reset."
-                  data-resize="column"
-                  data-column={column}
-                  aria-valuemin={COLUMN_MIN}
-                  aria-valuemax={COLUMN_MAX}
-                  aria-valuenow={columnWidths[column]}
-                  on:pointerdown={(event) => armDrag(event, { kind: 'column', column, origin: event.clientX, start: columnWidths[column] })}
-                  on:dblclick={() => setColumnWidth(column, COLUMN_DEFAULTS[column])}
-                  on:keydown={(event) => onColumnKey(column, event)}
-                ></div>
-              </th>
+              <col style="width: {columnWidths[column]}px" />
             {/each}
-            <th class="border border-zinc-300 px-2 py-1.5 text-left font-medium dark:border-zinc-700" scope="col">
-              actions
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {#if data.documents.length === 0}
+            <col />
+          </colgroup>
+          <thead class="type-table-head sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-zinc-600 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400">
             <tr>
-              <td class="border border-zinc-200 px-3 py-8 text-center text-zinc-500 dark:border-zinc-800" colspan={COLUMNS.length + 2}>
-                {#if activeFolder?.missing}
-                  The {data.folder} folder is not on the share.
-                {:else}
-                  No PDFs in {data.folder} for {data.user.username}.
-                {/if}
-              </td>
+              <th class="px-1 py-2 text-center font-semibold" scope="col">
+                <input
+                  bind:this={selectAllEl}
+                  class="h-3.5 w-3.5 accent-sky-600"
+                  type="checkbox"
+                  aria-label="Select all visible PDFs"
+                  data-select-all
+                  checked={allChecked}
+                  disabled={data.documents.length === 0}
+                  on:click|preventDefault={toggleVisible}
+                />
+              </th>
+              {#each COLUMNS as column}
+                {@const alignRight = RIGHT_ALIGN_COLUMNS.has(column)}
+                <th
+                  class="relative px-2 py-2 font-semibold {alignRight ? 'pr-3 text-right' : 'text-left'}"
+                  scope="col"
+                  data-column={column}
+                  data-col-width={columnWidths[column]}
+                >
+                  <span class="block truncate {alignRight ? '' : 'pr-2'}">{COLUMN_LABELS[column] || column}</span>
+                  <div
+                    class="motion-surface absolute inset-y-0 right-0 z-20 w-2 translate-x-1/2 cursor-col-resize touch-none hover:bg-sky-500/70 focus-visible:bg-sky-500/70"
+                    tabindex="0"
+                    role="slider"
+                    aria-orientation="vertical"
+                    aria-label="Resize {column} column"
+                    title="Drag to resize. Double-click to reset."
+                    data-resize="column"
+                    data-column={column}
+                    aria-valuemin={COLUMN_MIN}
+                    aria-valuemax={COLUMN_MAX}
+                    aria-valuenow={columnWidths[column]}
+                    on:pointerdown={(event) => armDrag(event, { kind: 'column', column, origin: event.clientX, start: columnWidths[column] })}
+                    on:dblclick={() => setColumnWidth(column, COLUMN_DEFAULTS[column])}
+                    on:keydown={(event) => onColumnKey(column, event)}
+                  ></div>
+                </th>
+              {/each}
+              <th class="px-2 py-2 pr-3 text-right font-semibold" scope="col">
+                <span class="sr-only">Actions</span>
+              </th>
             </tr>
-          {:else}
-            {#each data.documents as doc}
-              {@const href = workspaceHref(data.folder, doc.filename)}
-              {@const selected = data.selected?.filename === doc.filename}
-              <tr
-                data-doc={doc.filename}
-                data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
-                aria-selected={selected}
-                class="cursor-pointer {selected
-                  ? 'bg-sky-100 dark:bg-sky-950/80'
-                  : 'odd:bg-white even:bg-zinc-50 hover:bg-zinc-100 dark:odd:bg-zinc-950 dark:even:bg-zinc-900/60 dark:hover:bg-zinc-800/80'}"
-                on:click={(event) => openRow(href, event)}
-              >
-                <td class="border border-zinc-200 px-1 py-1 text-center dark:border-zinc-800" on:click|stopPropagation>
-                  <input
-                    class="h-3.5 w-3.5 accent-sky-600"
-                    type="checkbox"
-                    aria-label="Select {doc.filename}"
-                    data-select={doc.filename}
-                    checked={checked.includes(doc.filename)}
-                    on:click|preventDefault={() => toggleOne(doc.filename)}
-                  />
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-medium dark:border-zinc-800" title={doc.filename}>
-                  <a
-                    href={href}
-                    class="block truncate text-zinc-900 hover:text-sky-700 dark:text-zinc-100 dark:hover:text-sky-300"
-                    on:click|stopPropagation
-                  >
-                    {doc.filename}
-                  </a>
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-mono text-xs text-zinc-700 dark:border-zinc-800 dark:text-zinc-300" title={doc.template || ''}>
-                  <span class="block truncate">{blank(doc.template)}</span>
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 dark:border-zinc-800">
-                  <span class="inline-flex max-w-full truncate rounded px-1.5 py-0.5 text-[11px] {statusClass(doc.status)}">{doc.status}</span>
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-mono text-xs tabular-nums text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
-                  <span class="block truncate">{blank(doc.staff_id)}</span>
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-mono text-xs tabular-nums text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
-                  <span class="block truncate">{blank(doc.doc_id)}</span>
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-mono text-xs tabular-nums text-zinc-800 dark:border-zinc-800 dark:text-zinc-200">
-                  <span class="block truncate">{blank(doc.swpd)}</span>
-                </td>
-                <td class="overflow-hidden border border-zinc-200 px-2 py-1 font-mono text-[11px] text-zinc-600 dark:border-zinc-800 dark:text-zinc-400" title={doc.processed_at || ''}>
-                  <span class="block truncate">{blank(doc.processed_at)}</span>
-                </td>
-                <td class="border border-zinc-200 px-2 py-1 text-center dark:border-zinc-800" on:click|stopPropagation>
-                  <button
-                    class="rounded border border-rose-300 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
-                    type="button"
-                    data-delete={doc.filename}
-                    on:click={() => askDelete(doc.filename)}
-                  >
-                    Delete
-                  </button>
+          </thead>
+          <tbody>
+            {#if data.documents.length === 0}
+              <tr>
+                <td class="border-b border-zinc-200/70 px-3 py-8 text-center text-sm text-zinc-600 dark:border-zinc-800/80 dark:text-zinc-400" colspan={COLUMNS.length + 2}>
+                  {#if activeFolder?.missing}
+                    The {data.folder} folder is not on the share.
+                  {:else if data.folder === 'review'}
+                    <div class="mx-auto flex max-w-sm flex-col items-center gap-2 py-2">
+                      <svg viewBox="0 0 20 20" class="h-5 w-5 text-emerald-600 dark:text-emerald-400" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10A6.5 6.5 0 1 1 3.5 10A6.5 6.5 0 0 1 16.5 10ZM7.25 10.25L9.25 12.25L13 8.25" />
+                      </svg>
+                      <p class="font-medium text-zinc-900 dark:text-zinc-100">Review queue clear</p>
+                      <div class="flex items-center gap-3 text-xs">
+                        <a class="font-medium text-sky-700 hover:underline dark:text-sky-400" href={workspaceHref('processed')}>
+                          View processed
+                        </a>
+                        {#if exceptionsFolder && !exceptionsFolder.missing && exceptionsFolder.count > 0}
+                          <a class="font-medium text-rose-700 hover:underline dark:text-rose-400" href={workspaceHref('exceptions')}>
+                            {exceptionsFolder.count} {exceptionsFolder.count === 1 ? 'exception' : 'exceptions'}
+                          </a>
+                        {/if}
+                      </div>
+                    </div>
+                  {:else}
+                    No PDFs in {data.folder} for {data.user.username}.
+                  {/if}
                 </td>
               </tr>
-            {/each}
-          {/if}
-        </tbody>
-      </table>
+            {:else}
+              {#each pagedDocuments as doc}
+                {@const href = viewHref(data.folder, doc.filename)}
+                {@const selected = data.selected?.filename === doc.filename}
+                <tr
+                  data-doc={doc.filename}
+                  data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
+                  aria-selected={selected}
+                  class="group motion-surface cursor-pointer border-b border-zinc-200/70 dark:border-zinc-800/80 {selected
+                    ? 'bg-sky-50/90 row-selected dark:bg-sky-950/60'
+                    : 'hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'}"
+                  on:click={(event) => openRow(href, event)}
+                >
+                  <td class="px-1 py-1.5 text-center" on:click|stopPropagation>
+                    <input
+                      class="h-3.5 w-3.5 accent-sky-600"
+                      type="checkbox"
+                      aria-label="Select {doc.filename}"
+                      data-select={doc.filename}
+                      checked={checked.includes(doc.filename)}
+                      on:click|preventDefault={() => toggleOne(doc.filename)}
+                    />
+                  </td>
+                  <td class="overflow-hidden px-2 py-1.5 font-medium" title={doc.filename}>
+                    <a
+                      href={href}
+                      dir="auto"
+                      class="flex items-center gap-2 {selected
+                        ? 'text-sky-950 hover:text-sky-700 dark:text-sky-50 dark:hover:text-sky-200'
+                        : 'text-zinc-900 hover:text-sky-700 dark:text-zinc-100 dark:hover:text-sky-300'}"
+                      on:click|stopPropagation
+                    >
+                      <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-55" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 2.5H10L13 5.5V13.5H4.5V2.5ZM6.5 8.5H11M6.5 11H9.5" />
+                      </svg>
+                      <span class="min-w-0 truncate leading-6">{truncateMiddle(doc.filename, 56)}</span>
+                    </a>
+                  </td>
+                  <td class="type-data overflow-hidden px-2 py-1.5 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template || ''}>
+                    <span class="block truncate leading-6" dir="auto">{blank(doc.template)}</span>
+                  </td>
+                  <td class="overflow-hidden px-2 py-1.5">
+                    <span
+                      class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(doc.status)}"
+                      data-status={doc.status}
+                      title={doc.status}
+                    >{statusLabel(doc.status)}</span>
+                  </td>
+                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
+                    <span class="block truncate leading-6" dir="auto">{blank(doc.staff_id)}</span>
+                  </td>
+                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.doc_id || ''}>
+                    <span class="block truncate leading-6" dir="auto">{blank(doc.doc_id)}</span>
+                  </td>
+                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.swpd || ''}>
+                    <span class="block truncate leading-6" dir="auto">{blank(doc.swpd)}</span>
+                  </td>
+                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right text-xs {selected ? 'text-sky-800 dark:text-sky-200' : 'text-zinc-600 dark:text-zinc-400'}" title={doc.processed_at || ''}>
+                    <span class="block truncate leading-6">{formatTimestamp(doc.processed_at)}</span>
+                  </td>
+                  <td class="px-2 py-1.5 pr-3 text-right" on:click|stopPropagation>
+                    <button
+                      class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1.5 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+                      type="button"
+                      aria-label="Delete {doc.filename}"
+                      title="Delete {doc.filename}"
+                      data-delete={doc.filename}
+                      on:click={() => askDelete(doc.filename)}
+                    >
+                      <svg viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M3 4.5H13M6 4.5V3H10V4.5M5 4.5V12.5H11V4.5" />
+                      </svg>
+                    </button>
+                  </td>
+                </tr>
+              {/each}
+            {/if}
+          </tbody>
+        </table>
+      </div>
+
+      </div>
+
+      {#if data.selected}
+        <div
+          class="splitter-h motion-surface hidden h-2 w-full shrink-0 cursor-row-resize touch-none bg-transparent hover:bg-sky-500/15 focus-visible:bg-sky-500/15 lg:flex"
+          tabindex="0"
+          role="slider"
+          aria-orientation="horizontal"
+          aria-label="Resize queue table"
+          title="Drag to resize. Double-click to reset."
+          data-resize="queue"
+          aria-valuemin={QUEUE_MIN}
+          aria-valuemax={queueLimit(workspaceEl?.clientHeight || 0)}
+          aria-valuenow={queueHeight}
+          on:pointerdown={(event) => armDrag(event, { kind: 'queue', origin: event.clientY, start: queueHeight })}
+          on:dblclick={() => resetPane('queue')}
+          on:keydown={(event) => onPaneKey('queue', event)}
+        ></div>
+
+        <section
+          class="flex min-h-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-900"
+          aria-label="Document verification"
+          data-verification-workbench
+        >
+          <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
+            <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+              <div class="flex items-center gap-1" role="group" aria-label="Document navigation">
+                <button
+                  class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+                  type="button"
+                  title="Previous document (Alt+Up)"
+                  data-prev-doc
+                  disabled={!prevDoc}
+                  on:click={() => prevDoc && goto(viewHref(data.folder, prevDoc.filename))}
+                >
+                  <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M10 3.5L5.5 8L10 12.5" />
+                  </svg>
+                  <span>Prev</span>
+                </button>
+                <button
+                  class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+                  type="button"
+                  title="Next document (Alt+Down)"
+                  data-next-doc
+                  disabled={!nextDoc}
+                  on:click={() => nextDoc && goto(viewHref(data.folder, nextDoc.filename))}
+                >
+                  <span>Next</span>
+                  <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 3.5L10.5 8L6 12.5" />
+                  </svg>
+                </button>
+                {#if selectedIndex >= 0}
+                  <span class="type-data px-1 text-xs text-zinc-600 dark:text-zinc-400" data-doc-position>
+                    {formatCount(selectedIndex + 1)} / {formatCount(data.documents.length)}
+                  </span>
+                {/if}
+              </div>
+              <h3 class="type-section-title max-w-[26rem] min-w-0 truncate text-zinc-900 dark:text-zinc-50" dir="auto" title={data.selected.filename}>
+                {truncateMiddle(data.selected.filename, 44)}
+              </h3>
+              <span class="type-data text-zinc-600 dark:text-zinc-400">
+                {data.selected.template || 'no template'}
+                {#if data.selected.template_name}
+                  · {data.selected.template_name}
+                {/if}
+              </span>
+              <span
+                class="type-chip inline-flex rounded-full px-2 py-0.5 {statusClass(data.selected.status)}"
+                data-status={data.selected.status}
+                title={data.selected.status}
+              >
+                {statusLabel(data.selected.status)}
+              </span>
+              {#if typeof data.selected.overall_confidence === 'number'}
+                <span class="type-data text-xs {confidenceClass(data.selected.overall_confidence)}">
+                  conf {confidence(data.selected.overall_confidence)}
+                </span>
+              {/if}
+            </div>
+            <div class="flex shrink-0 items-center gap-2">
+              <button
+                class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 text-xs font-medium text-zinc-600 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-zinc-500 dark:hover:text-white"
+                type="button"
+                aria-label="Keyboard shortcuts"
+                title="Keyboard shortcuts (?)"
+                data-shortcuts-trigger
+                on:click={() => shortcutsDialog?.showModal()}
+              >
+                ?
+              </button>
+              <a
+                class="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-sky-700 hover:text-sky-600 dark:text-sky-400 dark:hover:text-sky-300"
+                href={data.selected.pdfUrl}
+                target="_blank"
+                rel="noopener"
+              >
+                <span>Open PDF</span>
+                <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9.5 3H13V6.5M13 3L7 9M11.5 9V13H3V4.5H7" />
+                </svg>
+              </a>
+            </div>
+          </div>
+
+          <div class="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
+            <div
+              class="fields-panel relative flex w-full shrink-0 flex-col overflow-hidden border-b border-zinc-200 lg:border-b-0 lg:border-r dark:border-zinc-800"
+              style="--fields-w: {fieldsWidth}px"
+              data-fields-panel
+              data-fields-width={fieldsWidth}
+            >
+              <form
+                bind:this={approveFormEl}
+                method="POST"
+                action="?/approve"
+                class="flex min-h-0 flex-1 flex-col overflow-hidden"
+                use:enhance={() => {
+                  submitting = true;
+                  return async ({ update }) => {
+                    await update();
+                    submitting = false;
+                  };
+                }}
+              >
+                <div class="min-h-0 flex-1 space-y-1 overflow-auto px-4 py-3">
+                  <input type="hidden" name="filename" value={data.selected.filename} />
+                  {#if data.selected.fields.length === 0}
+                    <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
+                  {:else}
+                    {#each data.selected.fields as field}
+                      {@const currentValue = fieldValue(field)}
+                      {@const isFocused = activeField === field.name}
+                      {@const isHovered = hoveredField === field.name}
+                      <label
+                        class="-mx-2 grid grid-cols-[minmax(5.5rem,7.25rem)_minmax(0,1fr)] items-start gap-2 rounded-md px-2 py-1 transition-colors {isFocused
+                          ? 'bg-sky-50/80 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-950/45 dark:ring-sky-400/25'
+                          : isHovered
+                            ? 'bg-sky-50/40 dark:bg-sky-950/25'
+                            : ''}"
+                        on:mouseenter={() => (hoveredField = field.name)}
+                        on:mouseleave={() => {
+                          if (hoveredField === field.name) hoveredField = '';
+                        }}
+                      >
+                        <span
+                          class="flex items-start gap-1.5 pt-1.5 text-xs font-medium leading-tight {isFocused || isHovered
+                            ? 'text-sky-900 dark:text-sky-100'
+                            : 'text-zinc-700 dark:text-zinc-300'}"
+                          title={field.name}
+                        >
+                          <span
+                            class="mt-1 h-2 w-2 shrink-0 rounded-full"
+                            style="background: {fieldStyle(field.name).border}"
+                            aria-hidden="true"
+                          ></span>
+                          <span class="line-clamp-2 break-words">
+                            {field.name}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
+                          </span>
+                        </span>
+                        <div class="flex min-w-0 items-start gap-2">
+                          {#if data.folder === 'review'}
+                            <input
+                              dir="auto"
+                              maxlength="255"
+                              class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue)}"
+                              name="field__{field.name}"
+                              value={currentValue}
+                              autocomplete="off"
+                              spellcheck="false"
+                              on:focus={() => (activeField = field.name)}
+                              on:blur={() => {
+                                if (activeField === field.name) activeField = '';
+                              }}
+                            />
+                          {:else}
+                            <button
+                              type="button"
+                              dir="auto"
+                              data-readonly-field={field.name}
+                              class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
+                              on:click={() => (activeField = field.name)}
+                              on:focus={() => (activeField = field.name)}
+                              on:blur={() => {
+                                if (activeField === field.name) activeField = '';
+                              }}
+                            >
+                              {blank(field.value)}
+                            </button>
+                          {/if}
+                          <span class="w-9 shrink-0 pt-1.5 text-right font-mono text-xs tabular-nums {confidenceClass(field.confidence)}">
+                            {confidence(field.confidence)}
+                          </span>
+                        </div>
+                      </label>
+                    {/each}
+                  {/if}
+
+                  {#if approveError}
+                    <p class="motion-banner rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert">
+                      {approveError}
+                    </p>
+                  {/if}
+                </div>
+
+                <div class="shrink-0 border-t border-zinc-200 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+                  {#if data.folder === 'review'}
+                    <button
+                      class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-wait disabled:opacity-60"
+                      type="submit"
+                      title="Saves the edited fields, moves this PDF and its sidecar to processed, and appends the template CSV. (Ctrl+Enter)"
+                      disabled={submitting}
+                    >
+                      <span>{submitting ? 'Approving…' : 'Approve'}</span>
+                      {#if !submitting}
+                        <kbd class="ml-2 rounded bg-white/15 px-1.5 py-0.5 font-mono text-xs font-normal text-emerald-50">Ctrl↵</kbd>
+                      {/if}
+                    </button>
+                  {:else}
+                    <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">Approve is available for documents in the review folder.</p>
+                  {/if}
+                </div>
+              </form>
+
+              <details class="group shrink-0 border-t border-zinc-200 dark:border-zinc-800" data-ocr-drawer>
+                <summary class="flex cursor-pointer select-none items-center justify-between px-4 py-2 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200">
+                  <span class="type-eyebrow">OCR / Raw text</span>
+                  <span class="text-xs text-zinc-600 group-open:hidden dark:text-zinc-400">Show</span>
+                  <span class="hidden text-xs text-zinc-600 group-open:inline dark:text-zinc-400">Hide</span>
+                </summary>
+                <pre class="type-ocr max-h-40 overflow-auto whitespace-pre-wrap border-t border-zinc-200 bg-zinc-50 px-4 py-2 text-zinc-800 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200" dir="auto">{data.selected.ocr_preview || 'No OCR text for this document.'}</pre>
+              </details>
+            </div>
+
+            <div
+              class="motion-surface hidden w-1.5 shrink-0 cursor-col-resize touch-none bg-zinc-200/70 hover:bg-sky-500 focus-visible:bg-sky-500 lg:block dark:bg-zinc-800/80"
+              tabindex="0"
+              role="slider"
+              aria-orientation="vertical"
+              aria-label="Resize fields panel"
+              title="Drag to resize. Double-click to reset."
+              data-resize="fields"
+              aria-valuemin={FIELDS_MIN}
+              aria-valuemax={fieldsLimit(workspaceEl?.clientWidth || viewportWidth)}
+              aria-valuenow={fieldsWidth}
+              on:pointerdown={(event) => armDrag(event, { kind: 'fields', origin: event.clientX, start: fieldsWidth })}
+              on:dblclick={() => resetPane('fields')}
+              on:keydown={(event) => onPaneKey('fields', event)}
+            ></div>
+
+            <div class="min-h-[22rem] min-w-0 flex-1 overflow-hidden bg-zinc-100 lg:min-h-0 dark:bg-zinc-950" data-preview-pane>
+              {#if layoutReady}
+                {#key `${data.folder}:${data.selected.filename}:${previewRender}`}
+                  <PdfPreview
+                    src={data.selected.pdfUrl}
+                    marks={data.selected.fields}
+                    extractionMethod={data.selected.extraction_method}
+                    ocrBoxes={data.selected.ocr_boxes}
+                    {activeField}
+                    {hoveredField}
+                    on:selectfield={(event) => focusFieldInput(event.detail.field)}
+                  />
+                {/key}
+              {:else}
+                <p class="px-2 py-6 text-center text-sm text-zinc-600 dark:text-zinc-400">Rendering PDF…</p>
+              {/if}
+            </div>
+          </div>
+        </section>
+      {/if}
       {/if}
     </main>
 
+    {#if data.folder === 'templates'}
     <aside
-      bind:this={asideEl}
       class="preview-panel relative flex w-full shrink-0 flex-col border-t border-zinc-200 bg-white lg:min-h-0 lg:overflow-auto lg:border-l lg:border-t-0 dark:border-zinc-800 dark:bg-zinc-900"
       style="--panel-w: {panelWidth}px"
       data-panel-width={panelWidth}
     >
       <div
-        class="absolute bottom-0 left-0 top-0 z-30 hidden w-1.5 -translate-x-1/2 cursor-col-resize touch-none hover:bg-sky-500 focus-visible:bg-sky-500 lg:block"
+        class="motion-surface absolute bottom-0 left-0 top-0 z-30 hidden w-1.5 -translate-x-1/2 cursor-col-resize touch-none hover:bg-sky-500 focus-visible:bg-sky-500 lg:block"
         tabindex="0"
         role="slider"
         aria-orientation="vertical"
@@ -801,186 +1423,28 @@
         on:keydown={(event) => onPaneKey('panel', event)}
       ></div>
 
-      {#if data.folder === 'templates'}
-        <div class="min-h-0 flex-1 overflow-auto px-4 py-4" data-template-flow>
-          {#if data.selectedFlow}
-            <h2 class="text-sm font-semibold text-zinc-900 dark:text-zinc-50">{data.selectedFlow.name}</h2>
-            <p class="mt-1 font-mono text-xs text-zinc-500">{data.selectedFlow.id}</p>
-            <div class="mt-4" data-flow={data.selectedFlow.id}>
-              <FlowChart nodes={data.selectedFlow.nodes} label="Flow for {data.selectedFlow.name}" />
+      <div class="min-h-0 flex-1 overflow-auto px-4 py-4" data-template-flow>
+        {#if data.selectedFlow}
+          {#key data.selectedFlow.id}
+            <div class="motion-settle">
+              <h2 class="type-section-title text-zinc-900 dark:text-zinc-50">{data.selectedFlow.name}</h2>
+              <p class="type-data mt-1 text-zinc-600 dark:text-zinc-400">{data.selectedFlow.id}</p>
+              <div class="mt-4" data-flow={data.selectedFlow.id}>
+                <FlowChart nodes={data.selectedFlow.nodes} label="Flow for {data.selectedFlow.name}" />
+              </div>
             </div>
-          {:else}
-            <p class="text-sm text-zinc-500">Select a template to see its flow.</p>
-          {/if}
-        </div>
-      {:else if data.selected}
-        <div class="shrink-0 border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
-          <h2 class="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-50" title={data.selected.filename}>{data.selected.filename}</h2>
-          <div class="mt-2 flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-            <span class="font-mono text-zinc-700 dark:text-zinc-300">
-              {data.selected.template || 'no template'}
-              {#if data.selected.template_name}
-                · {data.selected.template_name}
-              {/if}
-            </span>
-            <span class="inline-flex rounded px-1.5 py-0.5 text-[11px] {statusClass(data.selected.status)}">{data.selected.status}</span>
-          </div>
-          <p class="mt-2 text-[11px] leading-5 text-zinc-500">
-            {data.selected.source_file}
-            {#if data.selected.extraction_method}
-              · {data.selected.extraction_method}
-            {/if}
-            {#if typeof data.selected.overall_confidence === 'number'}
-              · confidence {confidence(data.selected.overall_confidence)}
-            {/if}
-          </p>
-        </div>
-
-        <div
-          class="flex shrink-0 flex-col overflow-hidden border-b border-zinc-200 dark:border-zinc-800"
-          style="height: {previewHeight}px"
-          data-preview-pane
-          data-preview-height={previewHeight}
-        >
-          <div class="flex shrink-0 items-center justify-between px-4 pt-3">
-            <h3 class="text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">Preview</h3>
-            <a class="text-xs text-sky-700 hover:text-sky-600 dark:text-sky-400 dark:hover:text-sky-300" href={data.selected.pdfUrl} target="_blank" rel="noopener">
-              Open PDF
-            </a>
-          </div>
-          <div class="min-h-0 flex-1 overflow-auto px-4 pb-3 pt-2">
-            {#if layoutReady}
-              {#key `${data.folder}:${data.selected.filename}:${previewRender}`}
-                <PdfPreview
-                  src={data.selected.pdfUrl}
-                  marks={data.selected.fields}
-                  extractionMethod={data.selected.extraction_method}
-                  ocrBoxes={data.selected.ocr_boxes}
-                />
-              {/key}
-            {:else}
-              <p class="px-2 py-6 text-center text-sm text-zinc-500">Rendering PDF…</p>
-            {/if}
-          </div>
-        </div>
-
-        <div
-          class="h-2 w-full shrink-0 cursor-row-resize touch-none bg-zinc-200 hover:bg-sky-500 focus-visible:bg-sky-500 dark:bg-zinc-800"
-          tabindex="0"
-          role="slider"
-          aria-orientation="horizontal"
-          aria-label="Resize preview window"
-          title="Drag to resize. Double-click to reset."
-          data-resize="preview"
-          aria-valuemin={PREVIEW_MIN}
-          aria-valuemax={previewLimit(asideEl?.clientHeight || 0, ocrHeight)}
-          aria-valuenow={previewHeight}
-          on:pointerdown={(event) => armDrag(event, { kind: 'preview', origin: event.clientY, start: previewHeight })}
-          on:dblclick={() => resetPane('preview')}
-          on:keydown={(event) => onPaneKey('preview', event)}
-        ></div>
-
-        <form
-          method="POST"
-          action="?/approve"
-          class="flex min-h-[9rem] flex-1 flex-col gap-3 overflow-auto px-4 py-3"
-          use:enhance={() => {
-            submitting = true;
-            return async ({ update }) => {
-              await update();
-              submitting = false;
-            };
-          }}
-        >
-          <input type="hidden" name="filename" value={data.selected.filename} />
-          <h3 class="text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">Fields</h3>
-          {#if data.selected.fields.length === 0}
-            <p class="text-sm text-zinc-500">No sidecar fields.</p>
-          {:else}
-            {#each data.selected.fields as field}
-              <label class="block">
-                <span class="mb-1 flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-                  <span>
-                    {field.name}
-                    {#if field.required}
-                      <span class="text-rose-600 dark:text-rose-400" title="Required">*</span>
-                    {/if}
-                  </span>
-                  <span class="font-mono tabular-nums text-zinc-500">{confidence(field.confidence)}</span>
-                </span>
-                {#if data.folder === 'review'}
-                  <input
-                    class="w-full rounded border border-zinc-300 bg-white px-2 py-1.5 font-mono text-sm text-zinc-900 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                    name="field__{field.name}"
-                    value={fieldValue(field)}
-                    autocomplete="off"
-                    spellcheck="false"
-                  />
-                {:else}
-                  <span class="block truncate rounded border border-zinc-200 bg-zinc-50 px-2 py-1.5 font-mono text-sm text-zinc-800 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300">{blank(field.value)}</span>
-                {/if}
-              </label>
-            {/each}
-          {/if}
-
-          {#if approveError}
-            <p class="rounded border border-rose-200 bg-rose-50 px-2 py-1.5 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert">
-              {approveError}
-            </p>
-          {/if}
-
-          {#if data.folder === 'review'}
-            <button
-              class="rounded bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-wait disabled:opacity-60"
-              type="submit"
-              disabled={submitting}
-            >
-              {submitting ? 'Approving…' : 'Approve'}
-            </button>
-            <p class="text-xs leading-5 text-zinc-500">
-              Saves the edited fields, moves this PDF and its sidecar to processed, and appends the template CSV.
-            </p>
-          {:else}
-            <p class="text-xs leading-5 text-zinc-500">Approve is available for documents in the review folder.</p>
-          {/if}
-        </form>
-
-        <div
-          class="h-2 w-full shrink-0 cursor-row-resize touch-none bg-zinc-200 hover:bg-sky-500 focus-visible:bg-sky-500 dark:bg-zinc-800"
-          tabindex="0"
-          role="slider"
-          aria-orientation="horizontal"
-          aria-label="Resize OCR window"
-          title="Drag to resize. Double-click to reset."
-          data-resize="ocr"
-          aria-valuemin={OCR_MIN}
-          aria-valuemax={ocrLimit(asideEl?.clientHeight || 0, previewHeight)}
-          aria-valuenow={ocrHeight}
-          on:pointerdown={(event) => armDrag(event, { kind: 'ocr', origin: event.clientY, start: ocrHeight })}
-          on:dblclick={() => resetPane('ocr')}
-          on:keydown={(event) => onPaneKey('ocr', event)}
-        ></div>
-
-        <div
-          class="flex shrink-0 flex-col overflow-hidden"
-          style="height: {ocrHeight}px"
-          data-ocr-pane
-          data-ocr-height={ocrHeight}
-        >
-          <h3 class="shrink-0 px-4 pt-2 text-[11px] font-medium uppercase tracking-[0.14em] text-zinc-500">OCR</h3>
-          <pre class="min-h-0 flex-1 overflow-auto whitespace-pre-wrap px-4 pb-3 pt-2 font-mono text-[11px] leading-4 text-zinc-700 dark:text-zinc-300">{data.selected.ocr_preview || 'No OCR text for this document.'}</pre>
-        </div>
-      {:else}
-        <div class="px-4 py-10 text-sm text-zinc-500">
-          <p>Select a row to preview the PDF and its sidecar fields.</p>
-        </div>
-      {/if}
+          {/key}
+        {:else}
+          <p class="text-sm text-zinc-600 dark:text-zinc-400">Select a template to see its flow.</p>
+        {/if}
+      </div>
     </aside>
+    {/if}
   </div>
 
   <dialog
     bind:this={deleteDialog}
-    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-lg border border-zinc-200 bg-white p-4 text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
     aria-labelledby="delete-title"
     data-delete-dialog
     on:close={() => (pendingNames = [])}
@@ -1004,14 +1468,14 @@
         <input type="hidden" name="filename" value={name} />
       {/each}
       <input type="hidden" name="open" value={data.selected?.filename || ''} />
-      <h2 id="delete-title" class="text-sm font-semibold">
+      <h2 id="delete-title" class="type-section-title">
         {#if pendingNames.length > 1}
           Delete {pendingNames.length} selected PDFs?
         {:else}
           Delete {pendingNames[0] || 'this PDF'}?
         {/if}
       </h2>
-      <p class="mt-2 text-sm text-zinc-600 dark:text-zinc-300">
+      <p class="mt-2 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
         {#if pendingNames.length > 1}
           This removes the PDF, JSON, and CSV for each selected file from {data.folder}.
         {:else}
@@ -1024,7 +1488,7 @@
       {/if}
       <div class="mt-4 flex justify-end gap-2">
         <button
-          class="rounded border border-zinc-300 px-3 py-1.5 text-sm text-zinc-700 dark:border-zinc-700 dark:text-zinc-300"
+          class="motion-btn rounded-md border border-zinc-300 px-3 py-1.5 text-sm text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
           type="button"
           data-delete-cancel
           on:click={closeDelete}
@@ -1032,7 +1496,7 @@
           Cancel
         </button>
         <button
-          class="rounded bg-rose-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-600 disabled:opacity-60"
+          class="motion-btn rounded-md bg-rose-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-rose-600 disabled:opacity-60"
           type="submit"
           data-delete-confirm
           disabled={pendingNames.length === 0}
@@ -1042,5 +1506,96 @@
       </div>
     </form>
   </dialog>
+
+  <dialog
+    bind:this={shortcutsDialog}
+    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+    aria-labelledby="shortcuts-title"
+    data-shortcuts-dialog
+  >
+    <div class="flex items-center justify-between gap-3 border-b border-zinc-200 pb-2.5 dark:border-zinc-800">
+      <h2 id="shortcuts-title" class="type-section-title">Keyboard shortcuts</h2>
+      <button
+        class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 text-xs text-zinc-600 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+        type="button"
+        on:click={() => shortcutsDialog?.close()}
+      >
+        Close
+      </button>
+    </div>
+    <dl class="mt-3 space-y-2 text-sm">
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Approve document</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Ctrl + Enter</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Previous / Next document</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Alt + ↑ / ↓</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Zoom PDF preview</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Ctrl + Scroll</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Jump to field input</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Click highlight</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Reset pane size</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Double-click divider</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Toggle shortcuts</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">?</kbd></dd>
+      </div>
+    </dl>
+  </dialog>
+
+  {#if visibleNotice}
+    <div
+      class="floating-pill motion-banner fixed bottom-4 left-4 z-40 flex max-w-md items-center gap-2.5 rounded-lg border border-emerald-200/90 bg-white/95 px-3.5 py-2.5 text-sm text-emerald-900 shadow-lg dark:border-emerald-800/80 dark:bg-zinc-900/95 dark:text-emerald-200"
+      role="status"
+      data-notice-toast
+      on:mouseenter={pauseNoticeTimer}
+      on:mouseleave={startNoticeTimer}
+    >
+      <svg viewBox="0 0 16 16" class="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M13 8A5 5 0 1 1 3 8A5 5 0 0 1 13 8ZM5.75 8.25L7.25 9.75L10.5 6.25" />
+      </svg>
+      <p class="type-prose flex-1">{visibleNotice}</p>
+      <button
+        class="motion-btn shrink-0 rounded px-1.5 py-0.5 text-xs font-medium text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300 dark:hover:bg-emerald-400/15"
+        type="button"
+        aria-label="Dismiss notification"
+        on:click={dismissNotice}
+      >
+        ×
+      </button>
+    </div>
+  {/if}
+
+  {#if dev && data.folder !== 'templates'}
+    <div
+      class="fixed bottom-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-0.5 rounded-full bg-zinc-200/95 p-0.5 font-sans text-xs shadow-md ring-1 ring-zinc-300 dark:bg-zinc-800/95 dark:ring-zinc-700"
+      role="group"
+      aria-label="Break UI data mode"
+      data-break-ui-toggle
+    >
+      {#each BREAK_SWITCH_OPTIONS as opt}
+        {@const active = (data.breakMode || 'demo') === opt.id}
+        <button
+          type="button"
+          data-break-mode={opt.id}
+          aria-pressed={active}
+          class="rounded-full px-2.5 py-1 font-medium {active
+            ? 'bg-white text-zinc-900 shadow-sm'
+            : 'text-zinc-700 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white'}"
+          on:click={() => setBreakMode(opt.id)}
+        >
+          {opt.label}
+        </button>
+      {/each}
+    </div>
+  {/if}
 </div>
 {/if}
