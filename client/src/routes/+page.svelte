@@ -1,8 +1,6 @@
 <script>
-  import { dev } from '$app/environment';
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
-  import { page } from '$app/stores';
   import { onMount, tick } from 'svelte';
   import { templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import AdminGate from '$lib/AdminGate.svelte';
@@ -327,30 +325,6 @@
     visibleNotice = '';
   }
 
-  const BREAK_SWITCH_OPTIONS = [
-    { id: 'demo', label: 'Demo data' },
-    { id: 'worst', label: 'Worst case' },
-    { id: 'empty', label: 'Empty' },
-    { id: 'one', label: 'One' },
-    { id: 'huge', label: '1,000 rows' }
-  ];
-
-  function viewHref(folder, doc) {
-    const base = workspaceHref(folder, doc);
-    if (!dev || !data.breakMode || data.breakMode === 'demo' || folder === 'templates') return base;
-    return `${base}&data=${encodeURIComponent(data.breakMode)}`;
-  }
-
-  function setBreakMode(mode) {
-    if (!dev) return;
-    const params = new URLSearchParams($page.url.searchParams);
-    params.delete('doc');
-    if (mode === 'demo') params.delete('data');
-    else params.set('data', mode);
-    const qs = params.toString();
-    goto(qs ? `/?${qs}` : '/', { keepFocus: true });
-  }
-
   /** @param {string} fieldName */
   function focusFieldInput(fieldName) {
     if (!approveFormEl || !fieldName) return;
@@ -589,7 +563,7 @@
       const target = event.key === 'ArrowUp' ? prevDoc : nextDoc;
       if (target) {
         event.preventDefault();
-        goto(viewHref(data.folder, target.filename));
+        goto(workspaceHref(data.folder, target.filename));
       }
       return;
     }
@@ -621,7 +595,7 @@
       ? data.documents[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
-  $: listKey = `${data.folder}:${data.breakMode || 'demo'}`;
+  $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
     lastListKey = listKey;
@@ -779,7 +753,7 @@
           {#each navFolders as folder}
             <li class="shrink-0">
               <a
-                href={viewHref(folder.id)}
+                href={workspaceHref(folder.id)}
                 data-folder={folder.id}
                 data-active={folder.id === data.folder ? 'true' : 'false'}
                 class="motion-surface flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-sm {folder.id === data.folder
@@ -1048,7 +1022,7 @@
               </tr>
             {:else}
               {#each pagedDocuments as doc}
-                {@const href = viewHref(data.folder, doc.filename)}
+                {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
                 <tr
                   data-doc={doc.filename}
@@ -1160,7 +1134,7 @@
                   title="Previous document (Alt+Up)"
                   data-prev-doc
                   disabled={!prevDoc}
-                  on:click={() => prevDoc && goto(viewHref(data.folder, prevDoc.filename))}
+                  on:click={() => prevDoc && goto(workspaceHref(data.folder, prevDoc.filename))}
                 >
                   <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M10 3.5L5.5 8L10 12.5" />
@@ -1173,7 +1147,7 @@
                   title="Next document (Alt+Down)"
                   data-next-doc
                   disabled={!nextDoc}
-                  on:click={() => nextDoc && goto(viewHref(data.folder, nextDoc.filename))}
+                  on:click={() => nextDoc && goto(workspaceHref(data.folder, nextDoc.filename))}
                 >
                   <span>Next</span>
                   <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
@@ -1574,28 +1548,5 @@
     </div>
   {/if}
 
-  {#if dev && data.folder !== 'templates'}
-    <div
-      class="fixed bottom-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-0.5 rounded-full bg-zinc-200/95 p-0.5 font-sans text-xs shadow-md ring-1 ring-zinc-300 dark:bg-zinc-800/95 dark:ring-zinc-700"
-      role="group"
-      aria-label="Break UI data mode"
-      data-break-ui-toggle
-    >
-      {#each BREAK_SWITCH_OPTIONS as opt}
-        {@const active = (data.breakMode || 'demo') === opt.id}
-        <button
-          type="button"
-          data-break-mode={opt.id}
-          aria-pressed={active}
-          class="rounded-full px-2.5 py-1 font-medium {active
-            ? 'bg-white text-zinc-900 shadow-sm'
-            : 'text-zinc-700 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-white'}"
-          on:click={() => setBreakMode(opt.id)}
-        >
-          {opt.label}
-        </button>
-      {/each}
-    </div>
-  {/if}
 </div>
 {/if}

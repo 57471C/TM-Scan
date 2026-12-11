@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher, onMount, tick } from 'svelte';
   import { matchBoxes, matchOcrBoxes, placeholderBox, whenTextLayerRendered } from '$lib/highlight.js';
+  import { initialPreviewZoom } from '$lib/pdfZoom.js';
 
   const dispatch = createEventDispatcher();
   const ZOOM_MIN = 0.5;
@@ -27,6 +28,7 @@
   let message = '';
   let zoom = 1;
   let hasMatches = false;
+  let pagePortrait = false;
 
   function clampZoom(next) {
     return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(next * 100) / 100));
@@ -146,6 +148,7 @@
           const page = await pdf.getPage(pageNumber);
           if (!alive) return;
           const unscaled = page.getViewport({ scale: 1 });
+          if (pageNumber === 1) pagePortrait = unscaled.height > unscaled.width;
           const cssWidth = Math.max((viewportEl?.clientWidth || host.clientWidth || 480) - 24, 240);
           const viewport = page.getViewport({ scale: cssWidth / unscaled.width });
           const outputScale = Math.max((window.devicePixelRatio || 1) * 1.5, 2);
@@ -209,7 +212,7 @@
         for (const page of drawn) paintMatches(page.frame, page.boxes);
         if (!alive) return;
         hasMatches = realFound;
-        zoom = realFound ? 1.25 : 1;
+        zoom = initialPreviewZoom(pagePortrait, realFound);
         status = 'ready';
         await tick();
         if (!alive) return;
@@ -300,6 +303,8 @@
 <div
   class="relative flex h-full min-h-0 flex-col overflow-hidden"
   data-pdf-status={status}
+  data-page-orientation={pagePortrait ? 'portrait' : 'landscape'}
+  data-zoom={zoom}
   aria-busy={status === 'loading'}
 >
   <div

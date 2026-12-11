@@ -1,6 +1,4 @@
 import { error, fail, isRedirect, redirect } from '@sveltejs/kit';
-import { dev } from '$app/environment';
-import { BREAK_MODES, applyBreakFixture } from '$lib/server/breakUiFixtures.js';
 import {
   FOLDERS,
   accessLabel,
@@ -137,16 +135,8 @@ export async function load({ url, cookies }) {
     adminUnlocked,
     adminLog,
     adminStatus: serviceStatus,
-    serverState,
-    breakMode: /** @type {string | null} */ (null)
+    serverState
   };
-
-  if (dev) {
-    const rawMode = url.searchParams.get('data') || 'demo';
-    const breakMode = BREAK_MODES.includes(rawMode) ? rawMode : 'demo';
-    const finalPayload = breakMode === 'demo' ? payload : applyBreakFixture(breakMode, payload, requestedDoc);
-    return { ...finalPayload, breakMode };
-  }
 
   return payload;
 }
