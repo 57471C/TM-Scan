@@ -11,6 +11,9 @@
 //! [`ocr_sticker_region`] reads only the acknowledgement sticker. On these SWP
 //! pages that block is at the bottom, around the `SWPD` line. The top-right of
 //! the page is the `SWP-PRO` header and does not contain the staff number or DocID.
+//!
+//! [`ocr_top_right_retries`] reads the upper-right AccountsAP barcode sticker.
+//! `process_pdf` uses it only after the full page matched no template.
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -30,6 +33,13 @@ const STICKER_HEIGHT: u32 = 360;
 /// still covers the low sticker and leaves out the acknowledgement paragraph.
 const STICKER_FALLBACK_TOP_PERCENT: u32 = 77;
 const STICKER_FALLBACK_WIDTH: u32 = 1700;
+/// AccountsAP barcode label on the invoices that missed full-page OCR.
+/// It sits in the upper right, inset from the corner. A crop flush with the
+/// top edge misreads this sticker; these fractions keep the label and leave
+/// out most of the invoice body. Tuned on BAYFORD-500560 (849 x 597 pt).
+const TOP_RIGHT_X_PERCENT: u32 = 65;
+const TOP_RIGHT_Y_PERCENT: u32 = 12;
+const TOP_RIGHT_H_PERCENT: u32 = 25;
 const FALLBACK_PAGE_PX: (u32, u32) = (2480, 3506);
 /// Whitespace does not count. `pdftotext -layout` pads short pages with spaces.
 const MIN_TEXT_LAYER_CHARS: usize = 50;
@@ -57,6 +67,15 @@ pub struct ExtractedText {
     pub method: &'static str,
     /// Word boxes from the OCR pass. Empty when the text layer was used.
     pub boxes: Vec<OcrBox>,
+}
+
+/// One Tesseract pass over the top-right sticker crop.
+/// `label` is the match-path name (`sticker-retry` or `sticker-retry-psm11`).
+/// Box coordinates are page pixels, not crop pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrAttempt {
+    pub label: &'static str,
+    pub extracted: ExtractedText,
 }
 
 pub async fn ocr_pdf(path: &Path) -> Result<ExtractedText> {
@@ -165,16 +184,18 @@ fn ocr_first_page(path: &Path) -> Result<(String, Vec<OcrBox>)> {
     let work = temp_work_dir()?;
     let _cleanup = RemoveDir(work.clone());
     let image = render_first_page(path, &work)?;
-    let base = work.join("ocr");
+    tesseract_image(&image, &work, "6")
+}
 
-    // One pass writes the plain text used for matching and a TSV of word boxes.
+fn tesseract_image(image: &Path, work: &Path, psm: &str) -> Result<(String, Vec<OcrBox>)> {
+    let base = work.join(format!("ocr-{psm}"));
     let ocr = Command::new("tesseract")
-        .arg(&image)
+        .arg(image)
         .arg(&base)
         .arg("--dpi")
         .arg(RENDER_DPI)
         .arg("--psm")
-        .arg("6")
+        .arg(psm)
         .arg("txt")
         .arg("tsv")
         .stdin(Stdio::null())
@@ -189,13 +210,102 @@ fn ocr_first_page(path: &Path) -> Result<(String, Vec<OcrBox>)> {
         );
     }
 
-    let text_path = work.join("ocr.txt");
-    let tsv_path = work.join("ocr.tsv");
+    let text_path = work.join(format!("ocr-{psm}.txt"));
+    let tsv_path = work.join(format!("ocr-{psm}.tsv"));
     let text = std::fs::read_to_string(&text_path)
         .with_context(|| format!("Failed to read tesseract text {}", text_path.display()))?;
     let tsv = std::fs::read_to_string(&tsv_path)
         .with_context(|| format!("Failed to read tesseract TSV {}", tsv_path.display()))?;
     Ok((text, parse_tsv(&tsv)))
+}
+
+/// Re-read the upper-right sticker. Page-segmentation 6 runs first; psm 11
+/// is the second attempt. Callers stop when one attempt classifies.
+pub async fn ocr_top_right_retries(path: &Path) -> Result<Vec<OcrAttempt>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || top_right_retries(&path))
+        .await
+        .context("Top-right sticker OCR task panicked")?
+}
+
+fn top_right_retries(path: &Path) -> Result<Vec<OcrAttempt>> {
+    ensure_pdf_file(path)?;
+    let (page_w, page_h) = page_size_px(path);
+    let (x, y, w, h) = top_right_window(page_w, page_h);
+    tracing::info!(
+        "Top-right sticker crop for {:?}: x={} y={} w={} h={} (page {}x{})",
+        path,
+        x,
+        y,
+        w,
+        h,
+        page_w,
+        page_h
+    );
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let image = render_region(path, &work, x, y, w, h)?;
+    let mut attempts = Vec::new();
+    for (label, psm) in [("sticker-retry", "6"), ("sticker-retry-psm11", "11")] {
+        match tesseract_image(&image, &work, psm) {
+            Ok((text, mut boxes)) => {
+                for word in &mut boxes {
+                    word.x = word.x.saturating_add(x);
+                    word.y = word.y.saturating_add(y);
+                }
+                tracing::info!(
+                    "Top-right sticker OCR {} for {:?}: {} chars, {} words",
+                    label,
+                    path,
+                    text.len(),
+                    boxes.len()
+                );
+                attempts.push(OcrAttempt {
+                    label,
+                    extracted: ExtractedText {
+                        text,
+                        method: METHOD_OCR,
+                        boxes,
+                    },
+                });
+            }
+            Err(err) => {
+                tracing::error!(
+                    "Top-right sticker OCR {} failed for {:?}: {:#}",
+                    label,
+                    path,
+                    err
+                );
+            }
+        }
+    }
+    if attempts.is_empty() {
+        bail!("top-right sticker OCR produced no text for {:?}", path);
+    }
+    Ok(attempts)
+}
+
+/// Crop rectangle in 300 DPI pixels: `(x, y, w, h)`.
+fn top_right_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    let page_w = page_w.max(1);
+    let page_h = page_h.max(1);
+    let mut x = page_w.saturating_mul(TOP_RIGHT_X_PERCENT) / 100;
+    if x >= page_w {
+        x = page_w - 1;
+    }
+    let mut y = page_h.saturating_mul(TOP_RIGHT_Y_PERCENT) / 100;
+    if y >= page_h {
+        y = page_h - 1;
+    }
+    let w = (page_w - x).max(1);
+    let mut h = page_h.saturating_mul(TOP_RIGHT_H_PERCENT) / 100;
+    if h == 0 {
+        h = 1;
+    }
+    if y.saturating_add(h) > page_h {
+        h = page_h - y;
+    }
+    (x, y, w, h.max(1))
 }
 
 /// Word rows (level 5) from a Tesseract TSV. Blank words are dropped.
@@ -585,6 +695,18 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             "word box, not the page: {date:?}"
         );
         assert!(date.y > 1500, "{date:?}");
+    }
+
+    #[test]
+    fn top_right_window_covers_the_bayford_sticker() {
+        let (x, y, w, h) = top_right_window(3538, 2488);
+        assert_eq!((x, y, w, h), (2299, 298, 1239, 622));
+        let (sticker_x, sticker_y) = (2860, 713);
+        assert!(sticker_x >= x && sticker_x < x + w);
+        assert!(sticker_y >= y && sticker_y < y + h);
+        let (x, _y, w, h) = top_right_window(1, 1);
+        assert!(w >= 1 && h >= 1);
+        assert!(x < 1);
     }
 
     #[test]
