@@ -115,7 +115,7 @@ export async function load({ url, cookies }) {
   const requestedFlow = url.searchParams.get('flow') || '';
   const selectedFlow = folder === 'templates' ? flows.find((flow) => flow.id === requestedFlow) || null : null;
 
-  return {
+  const payload = {
     authenticated: true,
     root: workspace.root,
     shareMissing: workspace.shareMissing,
@@ -137,6 +137,8 @@ export async function load({ url, cookies }) {
     adminStatus: serviceStatus,
     serverState
   };
+
+  return payload;
 }
 
 export const actions = {

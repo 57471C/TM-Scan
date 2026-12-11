@@ -7,3 +7,9 @@ node_modules/
 /client/build/
 scripts/logs/
 server/.session_secret
+
+.projectmem/events.jsonl
+.projectmem/watch.pid
+.projectmem/watch.log
+.projectmem/structure.json
+.local-demo/

@@ -5,16 +5,24 @@ import {
   COLUMN_DEFAULTS,
   COLUMN_MAX,
   COLUMN_MIN,
+  FIELDS_DEFAULT,
+  FIELDS_MAX,
+  FIELDS_MIN,
   OCR_MIN,
   PANEL_MAX,
   PANEL_MIN,
   PREVIEW_MIN,
+  QUEUE_DEFAULT,
+  QUEUE_MIN,
   SELECT_COLUMN,
   columnWidthsFrom,
+  fieldsLimit,
   ocrLimit,
   panelLimit,
   previewLimit,
+  queueLimit,
   resizeColumn,
+  resizeFields,
   resizeFromTop,
   resizePanel,
   tableWidth
@@ -53,4 +61,15 @@ test('panel, preview, and OCR drags follow the pointer and stop at the edges', (
   assert.equal(resizeFromTop(160, 40, OCR_MIN, 300), 120);
   assert.equal(resizeFromTop(160, -40, OCR_MIN, 300), 200);
   assert.equal(Math.max(PREVIEW_MIN, 140), 140);
+
+  assert.equal(queueLimit(300), QUEUE_DEFAULT);
+  assert.equal(queueLimit(800), 540);
+  assert.equal(queueLimit(370), QUEUE_MIN);
+
+  assert.equal(fieldsLimit(500), FIELDS_DEFAULT);
+  assert.equal(fieldsLimit(1200), FIELDS_MAX);
+  assert.equal(fieldsLimit(700), 380);
+  assert.equal(resizeFields(380, 50, 1200), 430);
+  assert.equal(resizeFields(380, -300, 1200), FIELDS_MIN);
+  assert.equal(resizeFields(380, 500, 700), 380);
 });

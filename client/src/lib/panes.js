@@ -21,13 +21,20 @@ export const PREVIEW_DEFAULT = 360;
 export const PREVIEW_MIN = 140;
 export const OCR_DEFAULT = 160;
 export const OCR_MIN = 72;
+export const QUEUE_DEFAULT = 220;
+export const QUEUE_MIN = 120;
+export const FIELDS_DEFAULT = 380;
+export const FIELDS_MIN = 260;
+export const FIELDS_MAX = 640;
 
 export const STORAGE = {
   theme: 'tm-scan-theme',
   columns: 'tm-scan-columns',
   panel: 'tm-scan-panel-width',
   preview: 'tm-scan-preview-height',
-  ocr: 'tm-scan-ocr-height'
+  ocr: 'tm-scan-ocr-height',
+  queue: 'tm-scan-queue-height',
+  fields: 'tm-scan-fields-width'
 };
 
 export function clamp(value, min, max) {
@@ -104,4 +111,23 @@ export function ocrLimit(asideHeight, previewHeight = PREVIEW_DEFAULT) {
   if (!Number.isFinite(height) || height < 480) return 4000;
   const used = Number.isFinite(preview) ? preview : PREVIEW_DEFAULT;
   return Math.max(OCR_MIN, Math.floor(height - used - PANE_RESERVE));
+}
+
+/** Tallest the queue table pane can be while leaving room for the verification workbench below. */
+export function queueLimit(workspaceHeight) {
+  const height = Number(workspaceHeight);
+  if (!Number.isFinite(height) || height < 360) return QUEUE_DEFAULT;
+  return Math.max(QUEUE_MIN, Math.floor(height - 260));
+}
+
+/** Widest the fields column can be while leaving room for the PDF preview beside it. */
+export function fieldsLimit(workspaceWidth) {
+  const width = Number(workspaceWidth);
+  if (!Number.isFinite(width) || width < 640) return FIELDS_DEFAULT;
+  return Math.min(FIELDS_MAX, Math.max(FIELDS_MIN, Math.floor(width - 320)));
+}
+
+/** Drag the splitter on the right edge of the fields pane. */
+export function resizeFields(start, delta, workspaceWidth) {
+  return clamp(start + delta, FIELDS_MIN, fieldsLimit(workspaceWidth));
 }
