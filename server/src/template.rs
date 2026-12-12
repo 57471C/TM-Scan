@@ -1200,6 +1200,56 @@ mod tests {
         assert_eq!(extract_label_order(text, after, &[]), "284326056");
     }
 
+    fn ocr_box(text: &str) -> crate::ocr::OcrBox {
+        crate::ocr::OcrBox {
+            text: text.into(),
+            x: 10,
+            y: 20,
+            w: 80,
+            h: 12,
+            page: 1,
+        }
+    }
+
+    #[test]
+    fn label_reads_the_barcode_from_an_ocr_box() {
+        let text = "AccountsAP\ninvoice only";
+        let after = text.find("AccountsAP").unwrap() + "AccountsAP".len();
+        let boxes = vec![ocr_box("not-a-label"), ocr_box("(COLES-284326056)")];
+        assert_eq!(extract_label_vendor(text, after, &boxes), "COLES");
+        assert_eq!(extract_label_order(text, after, &boxes), "284326056");
+
+        let earlier = "COLES-111 AccountsAP\ninvoice";
+        let after_earlier = earlier.find("AccountsAP").unwrap() + "AccountsAP".len();
+        assert_eq!(extract_label_vendor(earlier, after_earlier, &[]), "");
+        assert_eq!(extract_label_order(earlier, after_earlier, &[]), "");
+
+        let mixed = "AccountsAP\nBAYFORD-500560";
+        let after_mixed = mixed.find("AccountsAP").unwrap() + "AccountsAP".len();
+        assert_eq!(
+            extract_label_vendor(mixed, after_mixed, &[ocr_box("TREEHO-20261210")]),
+            "TREEHO"
+        );
+        assert_eq!(
+            extract_label_order(mixed, after_mixed, &[ocr_box("TREEHO-20261210")]),
+            "20261210"
+        );
+
+        let template = accounts_fields_template();
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            "invoice body",
+            String::new(),
+            "invoice.pdf",
+            "ocr",
+            vec![ocr_box("BAYFORD-500560")],
+        );
+        assert_eq!(sidecar.fields["vendor"].value.as_deref(), Some("BAYFORD"));
+        assert_eq!(sidecar.fields["order"].value.as_deref(), Some("500560"));
+        assert_eq!(sidecar.status, "matched");
+        assert!(routes_to_processed(&template, &sidecar));
+    }
+
     #[test]
     fn is_word_numbers_matches_label() {
         assert!(is_word_numbers("COLES-284326056"));
@@ -1375,6 +1425,30 @@ mod tests {
 
         assert!(classify(&templates, "SWP-PRO SAHINLER", &[]).is_none());
         assert!(classify(&[accounts_template()], "SWPD 20261207", &[]).is_none());
+    }
+
+    #[test]
+    fn more_keywords_win_and_a_tie_keeps_the_earlier_template() {
+        let ranked_templates = [
+            named_template("staff", &["staff form"], vec![], false),
+            named_template("induction", &["staff form", "induction"], vec![], false),
+        ];
+        let ranked = classify(&ranked_templates, "Staff   FORM induction pack", &[]).unwrap();
+        assert_eq!(ranked.template.id, "induction");
+        assert_eq!(ranked.keyword, "staff form induction");
+        assert_eq!(ranked.via, VIA_TEXT);
+
+        let only_staff = classify(&ranked_templates, "Staff FORM", &[]).unwrap();
+        assert_eq!(only_staff.template.id, "staff");
+
+        let tied_templates = [
+            named_template("first", &["invoice"], vec![], false),
+            named_template("second", &["invoice"], vec![], false),
+        ];
+        let tied = classify(&tied_templates, "INVOICE 12", &[]).unwrap();
+        assert_eq!(tied.template.id, "first");
+        assert_eq!(tied.keyword, "invoice");
+        assert_eq!(tied.via, VIA_TEXT);
     }
 
     fn label_field(name: &str, extract: &str) -> Field {
@@ -1599,6 +1673,47 @@ mod tests {
         assert!(!routes_to_processed(&template, &sidecar));
     }
 
+    fn route_sidecar(status: &str, confidence: f64) -> ReviewSidecar {
+        ReviewSidecar {
+            template_id: Some("AccountsAP".into()),
+            status: status.into(),
+            ocr_preview: String::new(),
+            fields: BTreeMap::new(),
+            overall_confidence: confidence,
+            source_file: "invoice.pdf".into(),
+            processed_at: String::new(),
+            extraction_method: "ocr".into(),
+            ocr_boxes: vec![],
+        }
+    }
+
+    #[test]
+    fn auto_route_needs_a_full_match_above_the_threshold() {
+        let template = accounts_template();
+        assert!(!template.require_review);
+        let threshold = template.confidence_threshold;
+        assert!(routes_to_processed(
+            &template,
+            &route_sidecar("matched", threshold + 0.1)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("matched", threshold)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("matched", threshold - 0.1)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("matched_incomplete", 1.0)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("unmatched", 1.0)
+        ));
+    }
+
     fn note_sidecar(pairs: &[(&str, &str)]) -> ReviewSidecar {
         let mut fields = BTreeMap::new();
         for (name, value) in pairs {
@@ -1638,6 +1753,18 @@ mod tests {
         assert_eq!(sticker_file_dates("20261200"), None);
         assert_eq!(sticker_file_dates("2026127"), None);
         assert_eq!(sticker_file_dates(""), None);
+        assert_eq!(
+            sticker_file_dates(" 20261207 "),
+            Some(("07122026".into(), "07/12/2026".into()))
+        );
+        assert_eq!(sticker_file_dates("18991231"), None);
+        assert_eq!(sticker_file_dates("21010101"), None);
+        assert_eq!(sticker_file_dates("20260431"), None);
+        assert_eq!(sticker_file_dates("19000229"), None);
+        assert_eq!(
+            sticker_file_dates("20000229"),
+            Some(("29022000".into(), "29/02/2000".into()))
+        );
     }
 
     #[test]
@@ -1717,6 +1844,35 @@ Document,{import},HR-WHS,WHS Training,{stem},{stem},4130,Alistar Tovio,Steel Pro
             expand_output_value(&file_date.value, &sidecar),
             today_ddmmyyyy()
         );
+    }
+
+    #[test]
+    fn custom_csv_quotes_a_comma_and_blanks_a_bad_sticker_date() {
+        let mut template = accounts_template();
+        template.output.csv_columns = vec![
+            CsvColumn {
+                header: "Document Description".into(),
+                value: "{DocName}".into(),
+            },
+            CsvColumn {
+                header: "FileDate".into(),
+                value: "{dd/mm/yyyy}".into(),
+            },
+            CsvColumn {
+                header: "Import".into(),
+                value: "keep {PDFfilename}".into(),
+            },
+        ];
+        let sidecar = note_sidecar(&[("swpd", "20260229"), ("DocName", "Bend, \"press\"")]);
+        assert_eq!(
+            build_custom_csv(&template, &sidecar),
+            "Document Description,FileDate,Import\n\"Bend, \"\"press\"\"\",,keep {PDFfilename}\n"
+        );
+        assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
+
+        let padded = note_sidecar(&[("swpd", " 20261207 ")]);
+        assert_eq!(expand_output_value("{dd/mm/yyyy}", &padded), "07/12/2026");
+        assert_eq!(expand_output_value("{ddmmyyyy}", &padded), "07122026");
     }
 
     #[test]

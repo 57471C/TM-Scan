@@ -86,6 +86,24 @@ test('a star grant sees unmatched and exception documents', () => {
   assert.equal(canSeeDocument(swp, { template_id: 'swp', status: 'unmatched' }), false);
 });
 
+test('a template grant stays visible outside the exceptions folder', () => {
+  const swpDoc = { template_id: 'swp', status: 'matched' };
+  const staffDoc = { template_id: 'staff-form', status: 'matched' };
+  const both = { username: 'both', templates: ['swp', 'staff-form'] };
+  const none = { username: 'none', templates: [] };
+
+  assert.equal(canSeeDocument(swp, swpDoc, 'review'), true);
+  assert.equal(canSeeDocument(swp, swpDoc, 'processed'), true);
+  assert.equal(canSeeDocument(swp, swpDoc, 'intake'), true);
+  assert.equal(canSeeDocument(both, swpDoc), true);
+  assert.equal(canSeeDocument(both, staffDoc), true);
+  assert.equal(canSeeDocument(both, { template_id: 'AccountsAP', status: 'matched' }), false);
+  assert.equal(canSeeDocument(none, swpDoc), false);
+  assert.equal(canSeeDocument(none, swpDoc, 'processed'), false);
+  assert.equal(isAdminOnly({ template_id: '  ', status: 'matched' }), true);
+  assert.equal(canSeeDocument(swp, { template_id: '  ', status: 'matched' }), false);
+});
+
 test('users.json is an array of hashed users', () => {
   const users = parseUsers([
     { username: 'admin', password_hash: HASH, templates: ['*'] },
