@@ -37,4 +37,4 @@ Override the config file location with `TM_SCAN_CONFIG` if needed.
 
 Templates are JSON files describing classification rules and field extractors (anchor text + extraction type such as "numerals").
 
-The review queue is the SvelteKit app in `client/`. It lists those folders, shows each PDF in a table, and previews the selected file. Column widths, the preview panel, and the OCR pane can be resized. The workspace is dark by default, with a light mode in the header. A password-gated cog can stop, build, and restart the Rust server and the Vite client through `scripts/`. See `client/README.md`.
+The review queue is the SvelteKit app in `client/`. It lists those folders, shows each PDF in a table, and previews the selected file. Column widths, the preview panel, and the OCR pane can be resized. The workspace is dark by default, with a light mode in the header. An admin Settings page can stop, build, and restart the Rust server and the Vite client through `scripts/`, and stores the SWP API token on the server. See `client/README.md`.

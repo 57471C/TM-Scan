@@ -7,6 +7,8 @@ node_modules/
 /client/build/
 scripts/logs/
 server/.session_secret
+server/swp-api.json
+server/swp-api.json.*.tmp
 
 .projectmem/events.jsonl
 .projectmem/watch.pid

@@ -2,8 +2,14 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
-  import AdminGate from '$lib/AdminGate.svelte';
+  import {
+    fieldLabel,
+    isSwpDisplayedNote,
+    swpSidecarNotes,
+    templateFlowHref,
+    visibleFolders,
+    workspaceHref
+  } from '$lib/access.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
@@ -45,7 +51,7 @@
     status: 'Status',
     staff_id: 'Staff ID',
     doc_id: 'Doc ID',
-    swpd: 'SWPD',
+    swpd: 'File Date',
     processed_at: 'Processed'
   };
 
@@ -595,6 +601,10 @@
       ? data.documents[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
+  $: swpNotes = swpSidecarNotes(data.selected?.template_id && String(data.selected.template_id).toLowerCase() === 'swp' ? data.selected.fields : []);
+  $: reviewFields = (data.selected?.fields || []).filter(
+    (field) => !isSwpDisplayedNote(data.selected?.template_id, field.name)
+  );
   $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
@@ -713,8 +723,14 @@
           >
             Users
           </a>
+          <a
+            href="/settings"
+            class="motion-btn rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+            data-settings-link
+          >
+            Settings
+          </a>
         {/if}
-        <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
         <div class="flex gap-0.5 rounded-md bg-zinc-100 p-0.5 ring-1 ring-inset ring-zinc-200 dark:bg-zinc-800/80 dark:ring-zinc-700/80" role="group" aria-label="Color theme">
           <button class="theme-choice" type="button" data-theme="light" aria-pressed={theme === 'light'} on:click={() => setTheme('light')}>
             Light
@@ -1232,7 +1248,7 @@
                   {#if data.selected.fields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
-                    {#each data.selected.fields as field}
+                    {#each reviewFields as field}
                       {@const currentValue = fieldValue(field)}
                       {@const isFocused = activeField === field.name}
                       {@const isHovered = hoveredField === field.name}
@@ -1251,7 +1267,7 @@
                           class="flex items-start gap-1.5 pt-1.5 text-xs font-medium leading-tight {isFocused || isHovered
                             ? 'text-sky-900 dark:text-sky-100'
                             : 'text-zinc-700 dark:text-zinc-300'}"
-                          title={field.name}
+                          title={fieldLabel(data.selected?.template_id, field.name)}
                         >
                           <span
                             class="mt-1 h-2 w-2 shrink-0 rounded-full"
@@ -1259,42 +1275,62 @@
                             aria-hidden="true"
                           ></span>
                           <span class="line-clamp-2 break-words">
-                            {field.name}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
+                            {fieldLabel(data.selected?.template_id, field.name)}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
                           </span>
                         </span>
-                        <div class="flex min-w-0 items-start gap-2">
-                          {#if data.folder === 'review'}
-                            <input
-                              dir="auto"
-                              maxlength="255"
-                              class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue)}"
-                              name="field__{field.name}"
-                              value={currentValue}
-                              autocomplete="off"
-                              spellcheck="false"
-                              on:focus={() => (activeField = field.name)}
-                              on:blur={() => {
-                                if (activeField === field.name) activeField = '';
-                              }}
-                            />
-                          {:else}
-                            <button
-                              type="button"
-                              dir="auto"
-                              data-readonly-field={field.name}
-                              class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
-                              on:click={() => (activeField = field.name)}
-                              on:focus={() => (activeField = field.name)}
-                              on:blur={() => {
-                                if (activeField === field.name) activeField = '';
-                              }}
-                            >
-                              {blank(field.value)}
-                            </button>
+                        <div class="min-w-0">
+                          <div class="flex min-w-0 items-start gap-2">
+                            {#if data.folder === 'review'}
+                              <input
+                                dir="auto"
+                                maxlength="255"
+                                class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue)}"
+                                name="field__{field.name}"
+                                value={currentValue}
+                                autocomplete="off"
+                                spellcheck="false"
+                                on:focus={() => (activeField = field.name)}
+                                on:blur={() => {
+                                  if (activeField === field.name) activeField = '';
+                                }}
+                              />
+                            {:else}
+                              <button
+                                type="button"
+                                dir="auto"
+                                data-readonly-field={field.name}
+                                class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
+                                on:click={() => (activeField = field.name)}
+                                on:focus={() => (activeField = field.name)}
+                                on:blur={() => {
+                                  if (activeField === field.name) activeField = '';
+                                }}
+                              >
+                                {blank(field.value)}
+                              </button>
+                            {/if}
+                            <span class="w-9 shrink-0 pt-1.5 text-right font-mono text-xs tabular-nums {confidenceClass(field.confidence)}">
+                              {confidence(field.confidence)}
+                            </span>
+                          </div>
+                          {#if field.name === 'doc_id' && swpNotes.docName}
+                            <p class="mt-1 text-xs leading-4" data-swp-name>
+                              <span class="text-zinc-500">SWP name</span>
+                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.docName}</span>
+                            </p>
                           {/if}
-                          <span class="w-9 shrink-0 pt-1.5 text-right font-mono text-xs tabular-nums {confidenceClass(field.confidence)}">
-                            {confidence(field.confidence)}
-                          </span>
+                          {#if field.name === 'staff_id' && swpNotes.employeeName}
+                            <p class="mt-1 text-xs leading-4" data-swp-employee>
+                              <span class="text-zinc-500">Employee name</span>
+                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.employeeName}</span>
+                            </p>
+                          {/if}
+                          {#if field.name === 'staff_id' && swpNotes.workArea}
+                            <p class="mt-1 text-xs leading-4" data-swp-work-area>
+                              <span class="text-zinc-500">Work area</span>
+                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.workArea}</span>
+                            </p>
+                          {/if}
                         </div>
                       </label>
                     {/each}

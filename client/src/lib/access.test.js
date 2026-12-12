@@ -9,7 +9,10 @@ import {
   isAdmin,
   isAdminOnly,
   normalizeTemplates,
+  fieldLabel,
+  isSwpDisplayedNote,
   orderFields,
+  swpSidecarNotes,
   parseTemplate,
   parseUsers,
   safePdfName,
@@ -24,6 +27,33 @@ const HASH = '$2b$10$lMynrUHKRpigybDTPBBWqOe1ZJATemZltfci5cP4teKu3mBRFRHPO';
 const admin = { username: 'admin', templates: ['*'] };
 const swp = { username: 'swp', templates: ['swp'] };
 const staff = { username: 'staff', templates: ['staff-form'] };
+
+test('an SWP sticker date is labeled File Date', () => {
+  assert.equal(fieldLabel('swp', 'swpd'), 'File Date');
+  assert.equal(fieldLabel('SWP', 'swpd'), 'File Date');
+  assert.equal(fieldLabel('swp', 'staff_id'), 'staff_id');
+  assert.equal(fieldLabel('AccountsAP', 'swpd'), 'swpd');
+});
+
+test('SWP review notes come from the sidecar and stay blank when missing', () => {
+  assert.deepEqual(
+    swpSidecarNotes([
+      { name: 'DocName', value: ' SWP-PRO - Shuz Tung Mandrel Benders ' },
+      { name: 'EmployeeName', value: 'Alistar Tovio' },
+      { name: 'WorkArea', value: '' },
+      { name: 'staff_id', value: '4130' }
+    ]),
+    {
+      docName: 'SWP-PRO - Shuz Tung Mandrel Benders',
+      employeeName: 'Alistar Tovio',
+      workArea: ''
+    }
+  );
+  assert.deepEqual(swpSidecarNotes(undefined), { docName: '', employeeName: '', workArea: '' });
+  assert.equal(isSwpDisplayedNote('swp', 'DocName'), true);
+  assert.equal(isSwpDisplayedNote('swp', 'staff_id'), false);
+  assert.equal(isSwpDisplayedNote('AccountsAP', 'DocName'), false);
+});
 
 test('pdf names stay inside one folder', () => {
   assert.equal(safePdfName('0626_001 Signed.pdf'), '0626_001 Signed.pdf');

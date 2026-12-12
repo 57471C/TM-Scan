@@ -28,22 +28,24 @@ Drag the left edge of the preview panel to change its width. The PDF redraws whe
 
 The header Light and Dark buttons switch the theme. The browser remembers the theme and the pane sizes.
 
-## Admin
+## Settings
 
-The cog at the top right asks for a password. The password is hard-coded as `admin` for now. After it is accepted, the Admin panel can stop, build, and restart the Rust scan server and this Vite client.
+Accounts with every template (`["*"]`) open Settings from the header. Other accounts do not see the link. Settings asks for the admin password, hard-coded as `admin`, before it shows the controls. After it is accepted, the page can stop, build, and restart the Rust scan server and this Vite client.
+
+The SWP API section stores the base URL, the doc endpoint (`GetSWPDocName`), the staff endpoint (`ListEmployeeDetail`), and a token. The token is write-only. Save keeps it in `server/swp-api.json` (mode 0600, not in git) or uses `TM_SCAN_SWP_API_TOKEN` when that variable is set. The token is not returned to the browser and is not written to logs. When an SWP is open in review, a Doc ID looks up `SWPName` and a staff ID looks up `EmployeeName` and `WorkArea`. Those values sit beside the fields. A failed lookup is a quiet note and does not block the review.
 
 The buttons call the scripts in `scripts/`:
 
 - `stop-server.sh`, `start-server.sh`, `build-server.sh`, `restart-server.sh`
 - `stop-client.sh`, `start-client.sh`, `build-client.sh`, `restart-client.sh`
 
-Restarting the client runs `npm run dev -- --host` so the `marker` hostname keeps working. Vite stays on port 5173 unless that port is already taken, and the scripts refuse port 8080. The panel shows the script output and a short log. Stopping or restarting the Vite client disconnects the page until it comes back.
+Restarting the client runs `npm run dev -- --host` so the `marker` hostname keeps working. Vite stays on port 5173 unless that port is already taken, and the scripts refuse port 8080. The page shows the script output and a short log. Stopping or restarting the Vite client disconnects the page until it comes back.
 
 ## Users
 
 Sign in on the review page. `POST /api/login` checks the password and sets the `tm_scan_session` cookie. Review, processed, and exceptions listings, file downloads, and moves require that session.
 
-Accounts live in `server/users.json`, next to `config.json`. Each entry has `username`, a bcrypt `password_hash`, and `templates`. `["*"]` grants every template, including unmatched and exception documents, and is the only grant that can open the Users page. Other accounts see only documents whose `template_id` is in their list.
+Accounts live in `server/users.json`, next to `config.json`. Each entry has `username`, a bcrypt `password_hash`, and `templates`. `["*"]` grants every template, including unmatched and exception documents, and is the only grant that can open the Users and Settings pages. Other accounts see only documents whose `template_id` is in their list.
 
 The file is seeded with username `admin`, password `admin`, and `templates: ["*"]`. The password is stored only as a hash. An admin can add, edit, and delete users from the Users page. The last admin cannot be deleted.
 

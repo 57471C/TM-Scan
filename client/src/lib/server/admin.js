@@ -7,6 +7,18 @@ import { fileURLToPath } from 'node:url';
 export const ADMIN_PASSWORD = 'admin';
 export const ADMIN_COOKIE = 'tm_scan_admin';
 export const ADMIN_COOKIE_VALUE = 'granted';
+
+export function adminCookieOptions() {
+  // The review app is served over plain HTTP, including the VPN hostname
+  // `marker`. A Secure cookie would be dropped on that host.
+  return {
+    path: '/',
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: false,
+    maxAge: 60 * 60 * 12
+  };
+}
 export const FORBIDDEN_PORT = 8080;
 export const PREFERRED_CLIENT_PORT = 5173;
 

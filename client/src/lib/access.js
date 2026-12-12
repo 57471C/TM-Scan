@@ -33,6 +33,46 @@ export function safeFieldName(name) {
   return typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
 }
 
+/**
+ * Visible label for a sidecar field. The stored name stays `swpd`.
+ * @param {unknown} templateId
+ * @param {unknown} name
+ */
+export function fieldLabel(templateId, name) {
+  if (String(templateId || '').trim().toLowerCase() === 'swp' && name === 'swpd') return 'File Date';
+  return typeof name === 'string' ? name : '';
+}
+
+const SWP_NOTE_FIELDS = new Set(['DocName', 'EmployeeName', 'WorkArea']);
+
+/**
+ * These sidecar notes are shown beside Doc ID and Staff ID, not as extra inputs.
+ * @param {unknown} templateId
+ * @param {unknown} name
+ */
+export function isSwpDisplayedNote(templateId, name) {
+  return String(templateId || '').trim().toLowerCase() === 'swp' && SWP_NOTE_FIELDS.has(name);
+}
+
+/**
+ * Names already stored on an SWP sidecar. Missing values are empty strings.
+ * @param {{ name?: string, value?: unknown }[] | null | undefined} fields
+ */
+export function swpSidecarNotes(fields) {
+  /** @type {Record<string, string>} */
+  const values = {};
+  for (const field of fields || []) {
+    if (!field || typeof field.name !== 'string' || !SWP_NOTE_FIELDS.has(field.name)) continue;
+    const text = field.value == null ? '' : String(field.value).trim();
+    if (text) values[field.name] = text;
+  }
+  return {
+    docName: values.DocName || '',
+    employeeName: values.EmployeeName || '',
+    workArea: values.WorkArea || ''
+  };
+}
+
 const BCRYPT_HASH = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
 
 /** @param {unknown} username */

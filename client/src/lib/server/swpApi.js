@@ -1,0 +1,138 @@
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  SWP_API_DEFAULTS,
+  SwpConfigError,
+  applyEnvToken,
+  echoSetting,
+  parseStoredSwpConfig,
+  publicSwpConfig,
+  normalizeSwpConfig
+} from '../swpApi.js';
+
+/** @type {Map<string, Promise<unknown>>} */
+const writeLocks = new Map();
+
+export function swpApiFilePath(env = process.env) {
+  if (env.TM_SCAN_SWP_API) return env.TM_SCAN_SWP_API;
+  if (env.TM_SCAN_CONFIG) return path.join(path.dirname(env.TM_SCAN_CONFIG), 'swp-api.json');
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../server/swp-api.json');
+}
+
+function emptyStored() {
+  return {
+    baseUrl: SWP_API_DEFAULTS.baseUrl,
+    docEndpoint: SWP_API_DEFAULTS.docEndpoint,
+    staffEndpoint: SWP_API_DEFAULTS.staffEndpoint,
+    token: ''
+  };
+}
+
+/**
+ * @param {string} file
+ * @param {() => Promise<any>} fn
+ */
+function withLock(file, fn) {
+  const previous = writeLocks.get(file) || Promise.resolve();
+  const run = previous.then(fn, fn);
+  writeLocks.set(
+    file,
+    run.then(
+      () => {},
+      () => {}
+    )
+  );
+  return run;
+}
+
+/** @param {string} file */
+async function readStored(file) {
+  let text;
+  try {
+    text = await readFile(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return emptyStored();
+    throw new SwpConfigError('SWP settings could not be read');
+  }
+  try {
+    return parseStoredSwpConfig(JSON.parse(text));
+  } catch (error) {
+    if (error instanceof SwpConfigError || error?.name === 'SwpConfigError') throw error;
+    throw new SwpConfigError('SWP settings could not be read');
+  }
+}
+
+/** @param {string} file @param {{ baseUrl: string, docEndpoint: string, staffEndpoint: string, token: string }} config */
+async function writeStored(file, config) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const body = {
+    baseUrl: config.baseUrl,
+    docEndpoint: config.docEndpoint,
+    staffEndpoint: config.staffEndpoint,
+    token: config.token
+  };
+  await writeFile(tmp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, file);
+  await chmod(file, 0o600);
+}
+
+/**
+ * @param {string} [file]
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export async function loadSwpSettings(file = swpApiFilePath(), env = process.env) {
+  try {
+    const stored = await readStored(file);
+    return { config: publicSwpConfig(applyEnvToken(stored, env)), error: '' };
+  } catch {
+    return {
+      config: publicSwpConfig(applyEnvToken(emptyStored(), env)),
+      error: 'Saved SWP settings could not be read. Saving replaces them.'
+    };
+  }
+}
+
+/**
+ * @param {{ baseUrl?: unknown, docEndpoint?: unknown, staffEndpoint?: unknown, token?: unknown }} input
+ * @param {string} [file]
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+/**
+ * @param {unknown} value
+ * @param {unknown} typedSecret
+ * @param {string} fallback
+ * @param {string} [file]
+ */
+export async function echoSwpField(value, typedSecret, fallback, file = swpApiFilePath()) {
+  /** @type {unknown[]} */
+  const secrets = [typedSecret];
+  try {
+    secrets.push((await readStored(file)).token);
+  } catch {
+    // A missing or unreadable file has no token to hide.
+  }
+  return echoSetting(value, secrets, fallback);
+}
+
+export function saveSwpConfig(input, file = swpApiFilePath(), env = process.env) {
+  return withLock(file, async () => {
+    let current = emptyStored();
+    let unreadable = false;
+    try {
+      current = await readStored(file);
+    } catch {
+      unreadable = true;
+    }
+    const typed = typeof input?.token === 'string' ? input.token : '';
+    const envSet = typeof env?.TM_SCAN_SWP_API_TOKEN === 'string' && Boolean(env.TM_SCAN_SWP_API_TOKEN.trim());
+    if (unreadable && !typed && !envSet) {
+      throw new SwpConfigError('Enter the token again. The saved settings could not be read.');
+    }
+    const next = normalizeSwpConfig(input, current);
+    await writeStored(file, next);
+    return publicSwpConfig(applyEnvToken(next, env));
+  });
+}
