@@ -8,7 +8,6 @@ import test from 'node:test';
 import {
   ADMIN_OPS,
   chooseClientPort,
-  passwordMatches,
   repoRoot,
   runAdminOp,
   scriptPath
@@ -48,13 +47,6 @@ async function clientPids() {
   }
   return found.sort();
 }
-
-test('admin password is the hard-coded value and nothing nearby', () => {
-  assert.equal(passwordMatches('admin'), true);
-  assert.equal(passwordMatches('Admin'), false);
-  assert.equal(passwordMatches('admin '), false);
-  assert.equal(passwordMatches(''), false);
-});
 
 test('admin actions only map onto the known scripts', () => {
   assert.equal(path.basename(scriptPath('restart-client')), 'restart-client.sh');

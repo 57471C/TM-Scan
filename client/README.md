@@ -30,7 +30,7 @@ The header Light and Dark buttons switch the theme. The browser remembers the th
 
 ## Settings
 
-Accounts with every template (`["*"]`) open Settings from the header. Other accounts do not see the link. Settings asks for the admin password, hard-coded as `admin`, before it shows the controls. After it is accepted, the page can stop, build, and restart the Rust scan server and this Vite client.
+Accounts with every template (`["*"]`) open Settings from the header. Other accounts do not see the link. That session is the only admin gate. The page can stop, build, and restart the Rust scan server and this Vite client.
 
 The SWP API section stores the base URL, the doc endpoint (`GetSWPDocName`), the staff endpoint (`ListEmployeeDetail`), and a token. The token is write-only. Save keeps it in `server/swp-api.json` (mode 0600, not in git) or uses `TM_SCAN_SWP_API_TOKEN` when that variable is set. The token is not returned to the browser and is not written to logs. When an SWP is open in review, a Doc ID looks up `SWPName` and a staff ID looks up `EmployeeName` and `WorkArea`. Those values sit beside the fields. A failed lookup is a quiet note and does not block the review.
 

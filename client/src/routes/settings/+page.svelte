@@ -31,7 +31,6 @@
   let saving = false;
   let savingShare = false;
 
-  $: unlockError = form?.action === 'unlockAdmin' ? form.error : '';
   $: actionResult = form?.action === 'adminControl' ? form : null;
   $: swpMessage = form?.action === 'saveSwp' ? (form.ok ? 'Saved SWP API settings.' : form.error || 'Could not save') : '';
   $: swpMessageBad = form?.action === 'saveSwp' && !form.ok;
@@ -102,34 +101,6 @@
       <p class="type-prose mt-8 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300" data-settings-forbidden>
         Settings are only available to accounts with all templates.
       </p>
-    {:else if !data.unlocked}
-      <form
-        class="max-w-md space-y-4 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
-        method="POST"
-        action="?/unlockAdmin"
-        data-settings-unlock
-        use:enhance
-      >
-        <h2 class="type-section-title">Admin password</h2>
-        <p class="text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-          Unlock settings to manage the server, the FileHold share, and the SWP API.
-        </p>
-        <label class="block text-xs font-medium text-zinc-700 dark:text-zinc-300" for="admin-password">Password</label>
-        <input
-          id="admin-password"
-          class="motion-surface w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-sm text-zinc-900 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-          name="password"
-          type="password"
-          autocomplete="current-password"
-          required
-        />
-        {#if unlockError}
-          <p class="motion-banner text-sm text-rose-700 dark:text-rose-300" role="alert">{unlockError}</p>
-        {/if}
-        <button class="motion-btn btn-tactile rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500" type="submit">
-          Unlock
-        </button>
-      </form>
     {:else}
       <section class="space-y-4" data-admin-panel>
         <div>
@@ -330,12 +301,6 @@
           disabled={saving}
         >
           {saving ? 'Saving…' : 'Save'}
-        </button>
-      </form>
-
-      <form method="POST" action="?/lockAdmin" use:enhance>
-        <button class="motion-btn text-xs font-medium text-zinc-600 underline hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200" type="submit">
-          Lock settings
         </button>
       </form>
     {/if}

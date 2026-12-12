@@ -67,15 +67,35 @@ fn sidecar_for(
     }
 }
 
+async fn read_intake_dir(dir: &Path) -> Option<tokio::fs::ReadDir> {
+    match tokio::fs::read_dir(dir).await {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            tracing::error!("Could not read intake {}: {}", dir.display(), err);
+            None
+        }
+    }
+}
+
 fn page_count(path: &Path) -> usize {
-    let output = Command::new("pdfinfo").arg(path).output();
-    let Ok(out) = output else {
-        return 1;
+    let output = match Command::new("pdfinfo").arg(path).output() {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::error!("pdfinfo failed for {:?}: {}", path, err);
+            return 1;
+        }
     };
-    if !out.status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::error!(
+            "pdfinfo failed for {:?} (status {}): {}",
+            path,
+            output.status,
+            stderr.trim()
+        );
         return 1;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pages:") {
             if let Ok(n) = rest.trim().parse::<usize>() {
@@ -83,6 +103,7 @@ fn page_count(path: &Path) -> usize {
             }
         }
     }
+    tracing::error!("pdfinfo returned no page count for {:?}", path);
     1
 }
 
@@ -188,10 +209,19 @@ async fn maybe_rename(
             tracing::info!("Renamed {:?} -> {:?}", dest, new_path);
             let old_json = dest.with_extension("json");
             let new_json = new_path.with_extension("json");
-            let _ = tokio::fs::rename(&old_json, &new_json).await;
+            if let Err(err) = tokio::fs::rename(&old_json, &new_json).await {
+                tracing::error!(
+                    "JSON rename failed {:?} -> {:?}: {}",
+                    old_json,
+                    new_json,
+                    err
+                );
+            }
             let old_csv = dest.with_extension("csv");
             let new_csv = new_path.with_extension("csv");
-            let _ = tokio::fs::rename(&old_csv, &new_csv).await;
+            if let Err(err) = tokio::fs::rename(&old_csv, &new_csv).await {
+                tracing::error!("CSV rename failed {:?} -> {:?}: {}", old_csv, new_csv, err);
+            }
             new_path
         }
         Err(e) => {
@@ -410,7 +440,7 @@ async fn main() -> Result<()> {
     tracing::info!("Ready");
 
     tracing::info!("Checking for existing PDFs in intake...");
-    if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
+    if let Some(mut entries) = read_intake_dir(&cfg.intake).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if is_pdf(&path) {
@@ -433,7 +463,7 @@ async fn main() -> Result<()> {
         sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
 
         let mut current = HashSet::new();
-        if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
+        if let Some(mut entries) = read_intake_dir(&cfg.intake).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
                 if is_pdf(&path) && !seen.contains(&path) {

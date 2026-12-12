@@ -401,6 +401,7 @@
   }
 
   async function refreshServer() {
+    if (!data.user?.admin) return;
     try {
       const response = await fetch('/server-status', { headers: { accept: 'application/json' } });
       if (!response.ok) throw new Error('status failed');
@@ -672,15 +673,18 @@
       schedulePreviewRedraw();
     };
     window.addEventListener('resize', onResize);
-    const serverTimer = setInterval(refreshServer, 15000);
     const onFocus = () => {
       refreshServer();
     };
-    window.addEventListener('focus', onFocus);
+    let serverTimer = 0;
+    if (data.user?.admin) {
+      serverTimer = setInterval(refreshServer, 15000);
+      window.addEventListener('focus', onFocus);
+    }
     return () => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('focus', onFocus);
-      clearInterval(serverTimer);
+      if (serverTimer) clearInterval(serverTimer);
       if (redrawTimer) clearTimeout(redrawTimer);
       if (noticeTimer) clearTimeout(noticeTimer);
       finishDrag();
@@ -721,8 +725,8 @@
             : 'bg-rose-500/10 text-rose-700 ring-rose-500/25 hover:bg-rose-500/15 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/25 dark:hover:bg-rose-500/20'}"
           type="button"
           data-server-indicator={serverRunning ? 'running' : 'stopped'}
-          title="{serverDetail}. Click to check again."
-          aria-label="{serverDetail}. Click to check again."
+          title={data.user?.admin ? `${serverDetail}. Click to check again.` : serverDetail}
+          aria-label={data.user?.admin ? `${serverDetail}. Click to check again.` : serverDetail}
           on:click={refreshServer}
         >
           <span
