@@ -43,12 +43,12 @@ export function fieldLabel(templateId, name) {
   return typeof name === 'string' ? name : '';
 }
 
-/** Sidecar values filled by the scanner. The review form edits them; it does not look them up. */
+/** Sidecar values from the Vision API. The review form shows them read-only. */
 export const SWP_API_FIELDS = ['DocName', 'EmployeeName', 'WorkArea'];
 
 /**
- * SWP review fields, with DocName, EmployeeName, and WorkArea as inputs.
- * Values already on the sidecar are kept. A missing one is an empty input.
+ * SWP review fields, with DocName after doc_id and EmployeeName and WorkArea after staff_id.
+ * Values already on the sidecar are kept. A missing one is an empty read-only input.
  * Other templates are unchanged.
  * @param {unknown} templateId
  * @param {{ name?: string, value?: unknown, confidence?: number | null, required?: boolean, anchor?: string }[] | null | undefined} fields

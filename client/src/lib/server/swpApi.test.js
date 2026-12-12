@@ -10,6 +10,8 @@ import {
   docRequest,
   echoSetting,
   isSwpReview,
+  applyLookupNames,
+  lookupPlan,
   normalizeSwpConfig,
   parseDocPayload,
   parseStaffPayload,
@@ -17,7 +19,7 @@ import {
   redactSecret,
   staffRequest
 } from '../swpApi.js';
-import { echoSwpField, loadSwpSettings, saveSwpConfig } from './swpApi.js';
+import { echoSwpField, loadSwpSettings, lookupSwpValue, saveSwpConfig } from './swpApi.js';
 
 const TOKEN = 'swp-token-9f3a';
 
@@ -45,15 +47,52 @@ test('SWP lookups are only for the swp template in review', () => {
   assert.equal(isSwpReview('review', 'staff-form'), false);
 });
 
-test('requests keep the token in the Authorization header', () => {
+test('lookups run only after doc id or staff id changes', () => {
+  assert.deepEqual(lookupPlan('doc_id', '469', '469'), { call: false, invalid: false, value: '' });
+  assert.deepEqual(lookupPlan('doc_id', '469', ' 470 '), { call: true, invalid: false, value: '470' });
+  assert.equal(lookupPlan('staff_id', '4144', '4145').call, true);
+  assert.equal(lookupPlan('DocName', '', 'Ada').call, false);
+  assert.equal(lookupPlan('doc_id', '469', '').call, false);
+  assert.equal(lookupPlan('doc_id', '469', '../secret').invalid, true);
+});
+
+test('a lookup keeps the previous name when the response is blank or failed', () => {
+  const draft = { DocName: 'Old', EmployeeName: 'Ada', WorkArea: 'Yard' };
+  assert.deepEqual(applyLookupNames(draft, 'doc_id', { ok: true, DocName: 'Hot work' }), {
+    DocName: 'Hot work',
+    EmployeeName: 'Ada',
+    WorkArea: 'Yard'
+  });
+  assert.deepEqual(applyLookupNames(draft, 'doc_id', { ok: false, error: 'Lookup failed' }), draft);
+  assert.deepEqual(applyLookupNames(draft, 'staff_id', { ok: true, EmployeeName: 'Bea', WorkArea: null }), {
+    DocName: 'Old',
+    EmployeeName: 'Bea',
+    WorkArea: 'Yard'
+  });
+  assert.deepEqual(applyLookupNames(draft, 'staff_id', { ok: true, EmployeeName: '', WorkArea: 'Shop' }), {
+    DocName: 'Old',
+    EmployeeName: 'Ada',
+    WorkArea: 'Shop'
+  });
+  assert.equal(draft.DocName, 'Old');
+});
+
+test('requests post JSON with the token only in the API key header', () => {
   const doc = docRequest(stored(), '469');
   const staff = staffRequest(stored(), '4144');
-  assert.equal(doc.url, `${SWP_API_DEFAULTS.baseUrl}/GetSWPDocName?DocID=469`);
-  assert.equal(staff.url, `${SWP_API_DEFAULTS.baseUrl}/ListEmployeeDetail?EmployeeNumber=4144`);
+  assert.equal(doc.method, 'POST');
+  assert.equal(staff.method, 'POST');
+  assert.equal(doc.url, `${SWP_API_DEFAULTS.baseUrl}/GetSWPDocName`);
+  assert.equal(staff.url, `${SWP_API_DEFAULTS.baseUrl}/ListEmployeeDetail`);
   assert.equal(doc.url.includes(TOKEN), false);
   assert.equal(staff.url.includes(TOKEN), false);
-  assert.equal(doc.headers.authorization, `Bearer ${TOKEN}`);
-  assert.equal(staff.headers.authorization, `Bearer ${TOKEN}`);
+  assert.equal(doc.body.includes(TOKEN), false);
+  assert.equal(staff.body.includes(TOKEN), false);
+  assert.equal(doc.headers['x-api-key'], TOKEN);
+  assert.equal(staff.headers['x-api-key'], TOKEN);
+  assert.equal(doc.headers.authorization, undefined);
+  assert.deepEqual(JSON.parse(doc.body), { DocID: '469' });
+  assert.deepEqual(JSON.parse(staff.body), { EmployeeNumber: '4144' });
 });
 
 test('base URL and endpoint names reject secrets and odd paths', () => {
@@ -128,6 +167,45 @@ test('saved settings hide the token and keep a blank save', async () => {
     assert.equal(second.tokenSet, true);
     assert.equal(JSON.parse(await readFile(file, 'utf8')).token, TOKEN);
     assert.equal(publicSwpConfig(second).token, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a review lookup posts to Vision and returns names without the token', async () => {
+  const { dir, file } = await tempFile();
+  try {
+    await saveSwpConfig({ ...SWP_API_DEFAULTS, token: TOKEN }, file, {});
+    /** @type {{ url: string, init: RequestInit }[]} */
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url: String(url), init });
+      const body = JSON.parse(String(init.body));
+      if (body.DocID) {
+        return { status: 200, json: async () => ({ status: 'ok', data: { SWPName: 'Hot work' } }) };
+      }
+      return {
+        status: 200,
+        json: async () => ({ status: 'ok', data: { EmployeeName: 'Ada', WorkArea: '' } })
+      };
+    };
+    const doc = await lookupSwpValue('doc_id', '469', { file, env: {}, fetchImpl });
+    const staff = await lookupSwpValue('staff_id', '4144', { file, env: {}, fetchImpl });
+    assert.deepEqual(doc, { ok: true, DocName: 'Hot work' });
+    assert.deepEqual(staff, { ok: true, EmployeeName: 'Ada', WorkArea: null });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].init.method, 'POST');
+    assert.equal(calls[0].init.redirect, 'manual');
+    assert.equal(calls[0].init.headers['x-api-key'], TOKEN);
+    assert.equal(JSON.stringify(doc).includes(TOKEN), false);
+    assert.equal(JSON.stringify(staff).includes(TOKEN), false);
+    const refused = await lookupSwpValue('doc_id', '470', {
+      file,
+      env: {},
+      fetchImpl: async () => ({ status: 404, json: async () => ({ status: 'missing' }) })
+    });
+    assert.deepEqual(refused, { ok: false, error: 'Lookup failed' });
+    assert.equal(JSON.stringify(refused).includes(TOKEN), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

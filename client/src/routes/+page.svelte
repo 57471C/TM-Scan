@@ -2,7 +2,8 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { SWP_API_FIELDS, fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { applyLookupNames, isSwpReview, lookupPlan } from '$lib/swpApi.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
@@ -108,6 +109,21 @@
   let activeField = '';
   let hoveredField = '';
   let lastSelectedDoc = '';
+  /** Edited values for the open document. Reset when the selection changes. Never filled by a page-load lookup. */
+  /** @type {Record<string, string>} */
+  let fieldDraft = {};
+  /** Value in the input when it received focus, so an unchanged blur does not call the API. */
+  /** @type {Record<string, string>} */
+  let focusSnapshot = {};
+  /** @type {Record<string, string>} */
+  let lookupError = {};
+  /** @type {Record<string, boolean>} */
+  let lookupBusy = {};
+  /** @type {Record<string, number>} */
+  let lookupSeq = {};
+  let selectionEpoch = 0;
+  /** Epoch captured when a field is focused, so a blur caused by opening another document does not look up. */
+  let focusEpoch = 0;
   let pageIndex = 0;
   let lastListKey = '';
   let visibleNotice = '';
@@ -200,6 +216,7 @@
   }
 
   function fieldValue(field) {
+    if (Object.hasOwn(fieldDraft, field.name)) return fieldDraft[field.name];
     if (
       form?.action === 'approve' &&
       form.filename === data.selected?.filename &&
@@ -209,6 +226,79 @@
       return form.values[field.name];
     }
     return field.value ?? '';
+  }
+
+  /** @param {string} name */
+  function swpReadOnly(name) {
+    return isSwpReview(data.folder, data.selected?.template_id) && SWP_API_FIELDS.includes(name);
+  }
+
+  /** @param {string} name @param {string} value */
+  function rememberDraft(name, value) {
+    fieldDraft = { ...fieldDraft, [name]: value };
+    if (!lookupError[name]) return;
+    const next = { ...lookupError };
+    delete next[name];
+    lookupError = next;
+  }
+
+  /**
+   * Look up a changed doc id or staff id. The page does not call this on load.
+   * @param {string} name
+   * @param {string} value
+   */
+  async function lookupEditedField(name, value) {
+    if (!isSwpReview(data.folder, data.selected?.template_id)) return;
+    const before = Object.hasOwn(focusSnapshot, name) ? focusSnapshot[name] : '';
+    const plan = lookupPlan(name, before, value);
+    const changed = String(before).trim() !== String(value ?? '').trim();
+    if (!plan.call) {
+      if (plan.invalid) lookupError = { ...lookupError, [name]: 'Lookup failed' };
+      else if (changed && lookupError[name]) {
+        const next = { ...lookupError };
+        delete next[name];
+        lookupError = next;
+      }
+      return;
+    }
+    const epoch = selectionEpoch;
+    const seq = (lookupSeq[name] || 0) + 1;
+    lookupSeq = { ...lookupSeq, [name]: seq };
+    const pendingError = { ...lookupError };
+    delete pendingError[name];
+    lookupError = pendingError;
+    lookupBusy = { ...lookupBusy, [name]: true };
+    const stillCurrent = () => epoch === selectionEpoch && lookupSeq[name] === seq;
+    try {
+      const response = await fetch('/api/swp-lookup', {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ field: name, value: plan.value })
+      });
+      if (!stillCurrent()) return;
+      /** @type {unknown} */
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!stillCurrent()) return;
+      if (!response.ok || !payload || typeof payload !== 'object' || payload.ok !== true) {
+        lookupError = { ...lookupError, [name]: 'Lookup failed' };
+        return;
+      }
+      fieldDraft = applyLookupNames(fieldDraft, name, payload);
+    } catch {
+      if (stillCurrent()) lookupError = { ...lookupError, [name]: 'Lookup failed' };
+    } finally {
+      if (stillCurrent()) {
+        const busy = { ...lookupBusy };
+        delete busy[name];
+        lookupBusy = busy;
+      }
+    }
   }
 
   function openRow(href, event) {
@@ -622,6 +712,12 @@
     lastSelectedDoc = currentSelectedKey;
     activeField = '';
     hoveredField = '';
+    fieldDraft = {};
+    focusSnapshot = {};
+    lookupError = {};
+    lookupBusy = {};
+    lookupSeq = {};
+    selectionEpoch += 1;
     if (selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
     if (layoutReady && data.selected?.filename && typeof CSS !== 'undefined') {
       const targetName = data.selected.filename;
@@ -1261,8 +1357,9 @@
                   {#if reviewFields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
-                    {#each reviewFields as field}
-                      {@const currentValue = fieldValue(field)}
+                    {#each reviewFields as field (field.name)}
+                      {@const currentValue = Object.hasOwn(fieldDraft, field.name) ? fieldDraft[field.name] : fieldValue(field)}
+                      {@const readOnlyApi = swpReadOnly(field.name)}
                       {@const isFocused = activeField === field.name}
                       {@const isHovered = hoveredField === field.name}
                       <label
@@ -1293,7 +1390,24 @@
                         </span>
                         <div class="min-w-0">
                           <div class="flex min-w-0 items-start gap-2">
-                            {#if data.folder === 'review'}
+                            {#if data.folder === 'review' && readOnlyApi}
+                              <input
+                                readonly
+                                tabindex="-1"
+                                dir="auto"
+                                maxlength="255"
+                                aria-readonly="true"
+                                class="motion-surface min-w-0 flex-1 cursor-default rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 font-mono text-sm leading-6 tabular-nums text-zinc-700 outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                                name="field__{field.name}"
+                                value={currentValue}
+                                autocomplete="off"
+                                spellcheck="false"
+                                on:focus={() => (activeField = field.name)}
+                                on:blur={() => {
+                                  if (activeField === field.name) activeField = '';
+                                }}
+                              />
+                            {:else if data.folder === 'review'}
                               <input
                                 dir="auto"
                                 maxlength="255"
@@ -1302,9 +1416,20 @@
                                 value={currentValue}
                                 autocomplete="off"
                                 spellcheck="false"
-                                on:focus={() => (activeField = field.name)}
-                                on:blur={() => {
+                                on:focus={(event) => {
+                                  activeField = field.name;
+                                  focusEpoch = selectionEpoch;
+                                  focusSnapshot[field.name] = event.currentTarget.value;
+                                }}
+                                on:input={(event) => rememberDraft(field.name, event.currentTarget.value)}
+                                on:blur={(event) => {
+                                  if (selectionEpoch !== focusEpoch) return;
+                                  const value = event.currentTarget.value;
+                                  rememberDraft(field.name, value);
                                   if (activeField === field.name) activeField = '';
+                                  if (field.name === 'doc_id' || field.name === 'staff_id') {
+                                    void lookupEditedField(field.name, value);
+                                  }
                                 }}
                               />
                             {:else}
@@ -1326,6 +1451,17 @@
                               {confidence(field.confidence)}
                             </span>
                           </div>
+                          {#if lookupBusy[field.name]}
+                            <span class="mt-1 flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400" aria-live="polite">
+                              <span
+                                class="inline-block h-3 w-3 animate-spin rounded-full border border-zinc-300 border-t-zinc-500 dark:border-zinc-600 dark:border-t-zinc-300"
+                                aria-hidden="true"
+                              ></span>
+                              looking up…
+                            </span>
+                          {:else if lookupError[field.name]}
+                            <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status">{lookupError[field.name]}</span>
+                          {/if}
                         </div>
                       </label>
                     {/each}

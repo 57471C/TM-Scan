@@ -216,7 +216,7 @@
         <div>
           <h2 class="type-section-title">SWP API</h2>
           <p class="mt-1 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-            When an SWP is open in review, Doc ID and staff ID are looked up and shown beside those fields. A failed lookup does not block approval.
+            When doc id or staff id changes in review, the server looks up the SWP name and the employee. A failed lookup leaves the previous value and does not block approval.
           </p>
         </div>
         {#if data.swpError}
@@ -275,7 +275,7 @@
               value={docEndpoint}
             />
             <span class="mt-1 block font-normal leading-5 text-zinc-500">
-              GET this name with DocID. Expects status ok and data.SWPName.
+              POST this name with DocID. Expects status ok and data.SWPName.
             </span>
           </label>
           <label class="block text-xs font-medium text-zinc-700 dark:text-zinc-300" for="swp-staff-endpoint">
@@ -290,7 +290,7 @@
               value={staffEndpoint}
             />
             <span class="mt-1 block font-normal leading-5 text-zinc-500">
-              GET this name with EmployeeNumber. Expects status ok and data.EmployeeName and data.WorkArea.
+              POST this name with EmployeeNumber. Expects status ok and data.EmployeeName and data.WorkArea.
             </span>
           </label>
         </div>
