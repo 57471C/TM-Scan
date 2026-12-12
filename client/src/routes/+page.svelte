@@ -1,11 +1,16 @@
 <script>
-  import { browser } from '$app/environment';
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
-  import { onDestroy, onMount, tick } from 'svelte';
-  import { fieldLabel, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { onMount, tick } from 'svelte';
+  import {
+    fieldLabel,
+    isSwpDisplayedNote,
+    swpSidecarNotes,
+    templateFlowHref,
+    visibleFolders,
+    workspaceHref
+  } from '$lib/access.js';
   import FlowChart from '$lib/FlowChart.svelte';
-  import { isSwpReview } from '$lib/swpApi.js';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
@@ -211,63 +216,6 @@
     }
     return field.value ?? '';
   }
-
-  /** @type {Record<string, string>} */
-  let swpFieldDraft = {};
-  let swpLookup = null;
-  let swpLookupKey = '';
-  /** @type {AbortController | null} */
-  let swpLookupAbort = null;
-
-  function noteFieldDraft(name, value) {
-    if (name !== 'doc_id' && name !== 'staff_id') return;
-    swpFieldDraft = { ...swpFieldDraft, [name]: value };
-  }
-
-  function swpNoteVisible(name, sidecarValue) {
-    if (!sidecarValue) return false;
-    if (!Object.hasOwn(swpFieldDraft, name)) return true;
-    return String(swpFieldDraft[name]).trim() === sidecarValue;
-  }
-
-  /**
-   * @param {string} folder
-   * @param {string} filename
-   * @param {string} key
-   * @param {string} docId
-   * @param {string} staffId
-   */
-  async function refreshSwpLookup(folder, filename, key, docId, staffId) {
-    swpLookupAbort?.abort();
-    const controller = new AbortController();
-    swpLookupAbort = controller;
-    const quiet = {
-      doc: docId ? { ok: false, error: 'SWP lookup failed' } : null,
-      staff: staffId ? { ok: false, error: 'SWP lookup failed' } : null
-    };
-    try {
-      const params = new URLSearchParams({ folder, name: filename });
-      const response = await fetch(`/api/swp-lookup?${params}`, {
-        headers: { accept: 'application/json' },
-        signal: controller.signal
-      });
-      const payload = await response.json().catch(() => null);
-      if (controller.signal.aborted || swpLookupKey !== key) return;
-      if (!response.ok || !payload || typeof payload !== 'object') {
-        swpLookup = quiet;
-        return;
-      }
-      swpLookup = {
-        doc: payload.doc ?? null,
-        staff: payload.staff ?? null
-      };
-    } catch (error) {
-      if (error?.name === 'AbortError' || controller.signal.aborted || swpLookupKey !== key) return;
-      swpLookup = quiet;
-    }
-  }
-
-  onDestroy(() => swpLookupAbort?.abort());
 
   function openRow(href, event) {
     const target = event.target;
@@ -653,32 +601,10 @@
       ? data.documents[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
-  $: swpPending = swpLookupKey !== '' && swpLookup === null;
-  $: {
-    const selected = data.authenticated ? data.selected : null;
-    const active =
-      browser &&
-      selected &&
-      isSwpReview(data.folder, selected.template_id) &&
-      (selected.doc_id || selected.staff_id);
-    if (!active) {
-      if (swpLookupKey || swpLookup) {
-        swpLookupAbort?.abort();
-        swpLookupAbort = null;
-        swpLookup = null;
-        swpLookupKey = '';
-        swpFieldDraft = {};
-      }
-    } else {
-      const key = `${data.folder}:${selected.filename}:${selected.doc_id}:${selected.staff_id}`;
-      if (key !== swpLookupKey) {
-        swpLookupKey = key;
-        swpLookup = null;
-        swpFieldDraft = {};
-        refreshSwpLookup(data.folder, selected.filename, key, selected.doc_id, selected.staff_id);
-      }
-    }
-  }
+  $: swpNotes = swpSidecarNotes(data.selected?.template_id && String(data.selected.template_id).toLowerCase() === 'swp' ? data.selected.fields : []);
+  $: reviewFields = (data.selected?.fields || []).filter(
+    (field) => !isSwpDisplayedNote(data.selected?.template_id, field.name)
+  );
   $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
@@ -1322,7 +1248,7 @@
                   {#if data.selected.fields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
-                    {#each data.selected.fields as field}
+                    {#each reviewFields as field}
                       {@const currentValue = fieldValue(field)}
                       {@const isFocused = activeField === field.name}
                       {@const isHovered = hoveredField === field.name}
@@ -1367,7 +1293,6 @@
                                 on:blur={() => {
                                   if (activeField === field.name) activeField = '';
                                 }}
-                                on:input={(event) => noteFieldDraft(field.name, event.currentTarget.value)}
                               />
                             {:else}
                               <button
@@ -1388,41 +1313,23 @@
                               {confidence(field.confidence)}
                             </span>
                           </div>
-                          {#if field.name === 'doc_id' && swpNoteVisible('doc_id', data.selected.doc_id)}
-                            {#if swpPending}
-                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-name-pending>Looking up SWP name…</p>
-                            {:else if swpLookup?.doc?.ok}
-                              <p class="mt-1 text-xs leading-4" data-swp-name>
-                                <span class="text-zinc-500">SWP name</span>
-                                <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpLookup.doc.swpName}</span>
-                              </p>
-                            {:else if swpLookup?.doc}
-                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-name-error>{swpLookup.doc.error}</p>
-                            {/if}
+                          {#if field.name === 'doc_id' && swpNotes.docName}
+                            <p class="mt-1 text-xs leading-4" data-swp-name>
+                              <span class="text-zinc-500">SWP name</span>
+                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.docName}</span>
+                            </p>
                           {/if}
-                          {#if field.name === 'staff_id' && swpNoteVisible('staff_id', data.selected.staff_id)}
-                            {#if swpPending}
-                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-pending>Looking up staff…</p>
-                            {:else if swpLookup?.staff?.ok}
-                              {#if swpLookup.staff.employeeName}
-                                <p class="mt-1 text-xs leading-4" data-swp-employee>
-                                  <span class="text-zinc-500">Employee name</span>
-                                  <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpLookup.staff.employeeName}</span>
-                                </p>
-                              {:else}
-                                <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-error>Employee name was not returned</p>
-                              {/if}
-                              {#if swpLookup.staff.workArea}
-                                <p class="mt-1 text-xs leading-4" data-swp-work-area>
-                                  <span class="text-zinc-500">Work area</span>
-                                  <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpLookup.staff.workArea}</span>
-                                </p>
-                              {:else}
-                                <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-error>Work area was not returned</p>
-                              {/if}
-                            {:else if swpLookup?.staff}
-                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-error>{swpLookup.staff.error}</p>
-                            {/if}
+                          {#if field.name === 'staff_id' && swpNotes.employeeName}
+                            <p class="mt-1 text-xs leading-4" data-swp-employee>
+                              <span class="text-zinc-500">Employee name</span>
+                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.employeeName}</span>
+                            </p>
+                          {/if}
+                          {#if field.name === 'staff_id' && swpNotes.workArea}
+                            <p class="mt-1 text-xs leading-4" data-swp-work-area>
+                              <span class="text-zinc-500">Work area</span>
+                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.workArea}</span>
+                            </p>
                           {/if}
                         </div>
                       </label>

@@ -17,7 +17,7 @@ import {
   redactSecret,
   staffRequest
 } from '../swpApi.js';
-import { echoSwpField, loadSwpSettings, lookupSwpFields, saveSwpConfig } from './swpApi.js';
+import { echoSwpField, loadSwpSettings, saveSwpConfig } from './swpApi.js';
 
 const TOKEN = 'swp-token-9f3a';
 
@@ -133,9 +133,8 @@ test('saved settings hide the token and keep a blank save', async () => {
   }
 });
 
-test('an environment token is used for calls and is not written over the file', async () => {
+test('an environment token is not written over the file', async () => {
   const { dir, file } = await tempFile();
-  const calls = [];
   try {
     await saveSwpConfig({ ...SWP_API_DEFAULTS, token: TOKEN }, file, {});
     const envToken = 'env-token-44c1';
@@ -144,136 +143,7 @@ test('an environment token is used for calls and is not written over the file', 
     assert.equal(loaded.config.tokenSet, true);
     assert.equal(JSON.stringify(loaded).includes(envToken), false);
     assert.equal(JSON.stringify(loaded).includes(TOKEN), false);
-
-    await lookupSwpFields(
-      { docId: '469', staffId: '' },
-      {
-        file,
-        env: { TM_SCAN_SWP_API_TOKEN: envToken },
-        log: () => {},
-        fetchImpl: async (url, init) => {
-          calls.push({ url, authorization: init.headers.authorization });
-          return {
-            ok: true,
-            status: 200,
-            async text() {
-              return JSON.stringify({ status: 'ok', data: { SWPName: 'Hot work' } });
-            }
-          };
-        }
-      }
-    );
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].authorization, `Bearer ${envToken}`);
-    assert.equal(String(calls[0].url).includes(envToken), false);
-    assert.equal(String(calls[0].url).includes(TOKEN), false);
     assert.equal(JSON.parse(await readFile(file, 'utf8')).token, TOKEN);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('lookups show names and quiet failures without throwing or logging the token', async () => {
-  const { dir, file } = await tempFile();
-  const logs = [];
-  try {
-    await saveSwpConfig({ ...SWP_API_DEFAULTS, token: TOKEN }, file, {});
-    const ok = await lookupSwpFields(
-      { docId: '469', staffId: '4144' },
-      {
-        file,
-        env: {},
-        log: (line) => logs.push(line),
-        fetchImpl: async (url) => ({
-          ok: true,
-          status: 200,
-          async text() {
-            if (String(url).includes('GetSWPDocName')) {
-              return JSON.stringify({ status: 'ok', data: { SWPName: 'Hot work' } });
-            }
-            return JSON.stringify({ status: 'ok', data: { EmployeeName: 'Ada Lovelace', WorkArea: 'Yard' } });
-          }
-        })
-      }
-    );
-    assert.equal(ok.doc.swpName, 'Hot work');
-    assert.equal(ok.staff.employeeName, 'Ada Lovelace');
-    assert.equal(ok.staff.workArea, 'Yard');
-    assert.equal(JSON.stringify(ok).includes(TOKEN), false);
-
-    const calls = [];
-    const skipped = await lookupSwpFields(
-      { docId: '', staffId: '4144 not an id' },
-      {
-        file,
-        env: {},
-        log: (line) => logs.push(line),
-        fetchImpl: async (url) => {
-          calls.push(url);
-          throw new Error(`nope ${TOKEN}`);
-        }
-      }
-    );
-    assert.equal(skipped.doc, null);
-    assert.equal(skipped.staff.ok, false);
-    assert.equal(calls.length, 0);
-
-    const failed = await lookupSwpFields(
-      { docId: '469', staffId: '4144' },
-      {
-        file,
-        env: {},
-        log: (line) => logs.push(line),
-        fetchImpl: async () => {
-          throw new Error(`connect ${TOKEN}`);
-        }
-      }
-    );
-    assert.equal(failed.doc.error, 'SWP lookup failed');
-    assert.equal(failed.staff.error, 'SWP lookup failed');
-    assert.equal(logs.some((line) => line.includes(TOKEN)), false);
-    assert.equal(logs.some((line) => line.includes('[redacted]')), true);
-
-    const redirected = [];
-    const redirect = await lookupSwpFields(
-      { docId: '12', staffId: '' },
-      {
-        file,
-        env: {},
-        log: () => {},
-        fetchImpl: async (url) => {
-          redirected.push(url);
-          return { ok: false, status: 302, body: { async cancel() {} }, async text() { return TOKEN; } };
-        }
-      }
-    );
-    assert.equal(redirected.length, 1);
-    assert.equal(redirect.doc.error, 'SWP lookup failed');
-    assert.equal(redirect.doc.error.includes(TOKEN), false);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('a missing token does not call the API', async () => {
-  const { dir, file } = await tempFile();
-  let called = false;
-  try {
-    const result = await lookupSwpFields(
-      { docId: '469', staffId: '4144' },
-      {
-        file,
-        env: {},
-        log: () => {},
-        fetchImpl: async () => {
-          called = true;
-          return { ok: true, status: 200, async text() { return '{}'; } };
-        }
-      }
-    );
-    assert.equal(called, false);
-    assert.equal(result.doc.error, 'SWP lookup is not configured');
-    assert.equal(result.staff.error, 'SWP lookup is not configured');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
