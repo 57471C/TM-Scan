@@ -2,6 +2,7 @@ import { appendFile, copyFile, lstat, mkdir, readFile, readdir, realpath, rename
 import path from 'node:path';
 import {
   FOLDERS,
+  SWP_API_FIELDS,
   applyFieldEdits,
   canSeeDocument,
   csvDocument,
@@ -148,6 +149,9 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     ...summary.fieldList.map((field) => field.name),
     ...(template?.fields || []).map((field) => field.name)
   ]);
+  if (String(summary.template_id || '').toLowerCase() === 'swp') {
+    for (const name of SWP_API_FIELDS) allowed.add(name);
+  }
   /** @type {Record<string, string>} */
   const cleanEdits = {};
   for (const [key, value] of Object.entries(edits || {})) {

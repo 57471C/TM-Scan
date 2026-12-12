@@ -2,14 +2,7 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import {
-    fieldLabel,
-    isSwpDisplayedNote,
-    swpSidecarNotes,
-    templateFlowHref,
-    visibleFolders,
-    workspaceHref
-  } from '$lib/access.js';
+  import { fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
@@ -618,10 +611,7 @@
       ? data.documents[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
-  $: swpNotes = swpSidecarNotes(data.selected?.template_id && String(data.selected.template_id).toLowerCase() === 'swp' ? data.selected.fields : []);
-  $: reviewFields = (data.selected?.fields || []).filter(
-    (field) => !isSwpDisplayedNote(data.selected?.template_id, field.name)
-  );
+  $: reviewFields = reviewFormFields(data.selected?.template_id, data.selected?.fields);
   $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
@@ -1268,7 +1258,7 @@
               >
                 <div class="min-h-0 flex-1 space-y-1 overflow-auto px-4 py-3">
                   <input type="hidden" name="filename" value={data.selected.filename} />
-                  {#if data.selected.fields.length === 0}
+                  {#if reviewFields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
                     {#each reviewFields as field}
@@ -1336,24 +1326,6 @@
                               {confidence(field.confidence)}
                             </span>
                           </div>
-                          {#if field.name === 'doc_id' && swpNotes.docName}
-                            <p class="mt-1 text-xs leading-4" data-swp-name>
-                              <span class="text-zinc-500">SWP name</span>
-                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.docName}</span>
-                            </p>
-                          {/if}
-                          {#if field.name === 'staff_id' && swpNotes.employeeName}
-                            <p class="mt-1 text-xs leading-4" data-swp-employee>
-                              <span class="text-zinc-500">Employee name</span>
-                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.employeeName}</span>
-                            </p>
-                          {/if}
-                          {#if field.name === 'staff_id' && swpNotes.workArea}
-                            <p class="mt-1 text-xs leading-4" data-swp-work-area>
-                              <span class="text-zinc-500">Work area</span>
-                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.workArea}</span>
-                            </p>
-                          {/if}
                         </div>
                       </label>
                     {/each}

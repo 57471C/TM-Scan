@@ -43,34 +43,54 @@ export function fieldLabel(templateId, name) {
   return typeof name === 'string' ? name : '';
 }
 
-const SWP_NOTE_FIELDS = new Set(['DocName', 'EmployeeName', 'WorkArea']);
+/** Sidecar values filled by the scanner. The review form edits them; it does not look them up. */
+export const SWP_API_FIELDS = ['DocName', 'EmployeeName', 'WorkArea'];
 
 /**
- * These sidecar notes are shown beside Doc ID and Staff ID, not as extra inputs.
+ * SWP review fields, with DocName, EmployeeName, and WorkArea as inputs.
+ * Values already on the sidecar are kept. A missing one is an empty input.
+ * Other templates are unchanged.
  * @param {unknown} templateId
- * @param {unknown} name
+ * @param {{ name?: string, value?: unknown, confidence?: number | null, required?: boolean, anchor?: string }[] | null | undefined} fields
  */
-export function isSwpDisplayedNote(templateId, name) {
-  return String(templateId || '').trim().toLowerCase() === 'swp' && SWP_NOTE_FIELDS.has(name);
-}
-
-/**
- * Names already stored on an SWP sidecar. Missing values are empty strings.
- * @param {{ name?: string, value?: unknown }[] | null | undefined} fields
- */
-export function swpSidecarNotes(fields) {
-  /** @type {Record<string, string>} */
-  const values = {};
-  for (const field of fields || []) {
-    if (!field || typeof field.name !== 'string' || !SWP_NOTE_FIELDS.has(field.name)) continue;
-    const text = field.value == null ? '' : String(field.value).trim();
-    if (text) values[field.name] = text;
+export function reviewFormFields(templateId, fields) {
+  const list = Array.isArray(fields) ? fields.filter((field) => field && typeof field.name === 'string') : [];
+  if (String(templateId || '').trim().toLowerCase() !== 'swp') return list;
+  /** @type {Map<string, (typeof list)[number]>} */
+  const api = new Map();
+  /** @type {typeof list} */
+  const base = [];
+  for (const field of list) {
+    if (SWP_API_FIELDS.includes(field.name)) api.set(field.name, field);
+    else base.push(field);
   }
-  return {
-    docName: values.DocName || '',
-    employeeName: values.EmployeeName || '',
-    workArea: values.WorkArea || ''
-  };
+  for (const name of SWP_API_FIELDS) {
+    if (!api.has(name)) {
+      api.set(name, { name, value: null, confidence: null, required: false, anchor: '' });
+    }
+  }
+  /** @type {typeof list} */
+  const ordered = [];
+  let placedDoc = false;
+  let placedStaff = false;
+  for (const field of base) {
+    ordered.push(field);
+    if (field.name === 'doc_id') {
+      ordered.push(api.get('DocName'));
+      placedDoc = true;
+    }
+    if (field.name === 'staff_id') {
+      ordered.push(api.get('EmployeeName'));
+      ordered.push(api.get('WorkArea'));
+      placedStaff = true;
+    }
+  }
+  if (!placedDoc) ordered.push(api.get('DocName'));
+  if (!placedStaff) {
+    ordered.push(api.get('EmployeeName'));
+    ordered.push(api.get('WorkArea'));
+  }
+  return ordered;
 }
 
 const BCRYPT_HASH = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
@@ -355,6 +375,7 @@ export function applyFieldEdits(sidecar, edits, processedAt) {
   for (const [name, value] of Object.entries(edits || {})) {
     if (!safeFieldName(name)) continue;
     const text = String(value ?? '').trim();
+    if (text === '' && !Object.prototype.hasOwnProperty.call(fields, name)) continue;
     fields[name] = {
       value: text === '' ? null : text,
       confidence: text === '' ? 0 : 1

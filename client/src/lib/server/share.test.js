@@ -430,6 +430,43 @@ test('move selected relocates each chosen trio and leaves the rest', async () =>
   }
 });
 
+test('approve stores edited SWP API fields and skips a blank new one', async () => {
+  const root = await makeShare();
+  try {
+    const base = sidecar();
+    await putReview(
+      root,
+      'scan.pdf',
+      sidecar({
+        fields: {
+          ...base.fields,
+          DocName: { value: 'Old name', confidence: 1 }
+        }
+      })
+    );
+    await approveDocument({
+      root,
+      filename: 'scan.pdf',
+      user: admin,
+      edits: {
+        doc_id: '32',
+        swpd: '20261012',
+        staff_id: '1426',
+        DocName: 'New name',
+        EmployeeName: 'Ada',
+        WorkArea: ''
+      }
+    });
+    const saved = JSON.parse(await readFile(path.join(root, 'processed', 'scan.json'), 'utf8'));
+    assert.equal(saved.fields.DocName.value, 'New name');
+    assert.equal(saved.fields.EmployeeName.value, 'Ada');
+    assert.equal(saved.fields.WorkArea, undefined);
+    assert.equal(saved.fields.staff_id.value, '1426');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('visible documents keep swp ids and hide other templates', async () => {
   const root = await makeShare();
   try {
