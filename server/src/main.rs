@@ -1,5 +1,6 @@
 mod config;
 mod ocr;
+mod swp_api;
 mod template;
 
 use anyhow::Result;
@@ -119,16 +120,36 @@ async fn split_for_template(path: &Path, template: &template::Template) -> Resul
     Ok(true)
 }
 
-fn expand_rename(pattern: &str, sidecar: &template::ReviewSidecar) -> String {
-    let mut out = pattern.to_string();
-    for (name, field) in &sidecar.fields {
-        let placeholder = format!("{{{name}}}");
-        if out.contains(&placeholder) {
-            let val = field.value.as_deref().unwrap_or("");
-            out = out.replace(&placeholder, val);
-        }
+fn planned_rename(
+    template: &template::Template,
+    sidecar: &template::ReviewSidecar,
+) -> Option<String> {
+    let pattern = template.output.rename.as_deref()?;
+    if pattern.trim().is_empty() {
+        return None;
     }
-    out
+    if template.id == "swp" && !template::swp_output_name_ready(sidecar) {
+        return None;
+    }
+    let new_name = template::expand_output_value(pattern, sidecar);
+    if new_name.is_empty() || new_name == pattern {
+        return None;
+    }
+    if template.id == "swp" && !usable_swp_pdf_name(&new_name) {
+        return None;
+    }
+    Some(new_name)
+}
+
+fn usable_swp_pdf_name(name: &str) -> bool {
+    name.len() <= 240
+        && name.ends_with(".pdf")
+        && name.trim() == name
+        && !name.contains('{')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(|ch| ch.is_control())
 }
 
 async fn maybe_rename(
@@ -139,17 +160,20 @@ async fn maybe_rename(
     let Some(template) = template else {
         return dest.to_path_buf();
     };
-    let Some(pattern) = &template.output.rename else {
+    let Some(new_name) = planned_rename(template, sidecar) else {
+        if template.id == "swp"
+            && template
+                .output
+                .rename
+                .as_deref()
+                .is_some_and(|pattern| !pattern.trim().is_empty())
+        {
+            tracing::info!(
+                "SWP rename skipped; staff id, document name, or sticker date is missing"
+            );
+        }
         return dest.to_path_buf();
     };
-    if pattern.trim().is_empty() {
-        return dest.to_path_buf();
-    }
-
-    let new_name = expand_rename(pattern, sidecar);
-    if new_name.is_empty() || new_name == *pattern {
-        return dest.to_path_buf();
-    }
 
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let new_path = parent.join(&new_name);
@@ -266,6 +290,9 @@ async fn process_pdf(
                 }
                 Err(e) => tracing::error!("Sticker OCR failed for {:?}: {:#}", path, e),
             }
+        }
+        if template.id == "swp" {
+            swp_api::enrich_swp_sidecar(&mut sidecar).await;
         }
     }
 
@@ -428,6 +455,72 @@ mod tests {
         assert_eq!(super::output_place(false, false), "exceptions");
         assert_eq!(super::output_place(true, false), "review");
         assert_eq!(super::output_place(true, true), "processed");
+    }
+
+    #[test]
+    fn swp_rename_needs_the_api_name_and_the_sticker_date() {
+        use std::collections::BTreeMap;
+
+        let swp: super::template::Template = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/swp.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let accounts: super::template::Template = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../templates/AccountsAP.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        fn sidecar(pairs: &[(&str, &str)]) -> super::template::ReviewSidecar {
+            let mut fields = BTreeMap::new();
+            for (name, value) in pairs {
+                fields.insert(
+                    (*name).to_string(),
+                    super::template::ExtractedField {
+                        value: Some((*value).to_string()),
+                        confidence: 1.0,
+                    },
+                );
+            }
+            super::template::ReviewSidecar {
+                template_id: Some("swp".into()),
+                status: "matched".into(),
+                ocr_preview: String::new(),
+                fields,
+                overall_confidence: 1.0,
+                source_file: "page.pdf".into(),
+                processed_at: String::new(),
+                extraction_method: "text-layer".into(),
+                ocr_boxes: vec![],
+            }
+        }
+
+        let waiting = sidecar(&[("swpd", "20261207"), ("staff_id", "4130")]);
+        assert!(super::planned_rename(&swp, &waiting).is_none());
+        let ready = sidecar(&[
+            ("swpd", "20261207"),
+            ("staff_id", "4130"),
+            ("DocName", "SWP-PRO - Shuz Tung Mandrel Benders"),
+        ]);
+        assert_eq!(
+            super::planned_rename(&swp, &ready).as_deref(),
+            Some("4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026.pdf")
+        );
+        let invoice = sidecar(&[
+            ("vendor", "BAYFORD"),
+            ("order", "500560"),
+            ("swpd", "20261207"),
+        ]);
+        assert_eq!(
+            super::planned_rename(&accounts, &invoice).as_deref(),
+            Some("BAYFORD-500560.PDF")
+        );
     }
 
     #[test]

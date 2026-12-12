@@ -443,10 +443,17 @@ fn build_custom_csv(template: &Template, sidecar: &ReviewSidecar) -> String {
 }
 
 fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
+    expand_output_value(value, sidecar)
+}
+
+/// `{today}` stays the UTC date used by AccountsAP.
+/// `{ddmmyyyy}` and `{dd/mm/yyyy}` come from the SWP sticker (`swpd`, yyyymmdd).
+pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
     let mut out = value.to_string();
     if out.contains("{today}") {
         out = out.replace("{today}", &today_ddmmyyyy());
     }
+    replace_swp_output_tokens(&mut out, sidecar);
     for (name, field) in &sidecar.fields {
         let placeholder = format!("{{{name}}}");
         if out.contains(&placeholder) {
@@ -455,6 +462,193 @@ fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
         }
     }
     out
+}
+
+fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
+    let dates = field_text(sidecar, "swpd").and_then(sticker_file_dates);
+    if out.contains("{ddmmyyyy}") {
+        let compact = dates.as_ref().map(|pair| pair.0.as_str()).unwrap_or("");
+        *out = out.replace("{ddmmyyyy}", compact);
+    }
+    if out.contains("{dd/mm/yyyy}") {
+        let slashed = dates.as_ref().map(|pair| pair.1.as_str()).unwrap_or("");
+        *out = out.replace("{dd/mm/yyyy}", slashed);
+    }
+    let stem = swp_filename_stem(sidecar);
+    if out.contains("{PDFfilename}") {
+        let pdf = stem
+            .as_ref()
+            .map(|name| format!("{name}.pdf"))
+            .unwrap_or_default();
+        *out = out.replace("{PDFfilename}", &pdf);
+    }
+    if out.contains("{filename}") {
+        *out = out.replace("{filename}", stem.as_deref().unwrap_or(""));
+    }
+    if out.contains("{StaffID}") {
+        let staff = field_text(sidecar, "StaffID")
+            .or_else(|| field_text(sidecar, "staff_id"))
+            .unwrap_or("");
+        *out = out.replace("{StaffID}", staff);
+    }
+    for name in ["DocName", "EmployeeName", "WorkArea"] {
+        let placeholder = format!("{{{name}}}");
+        if out.contains(&placeholder) {
+            let val = field_text(sidecar, name).unwrap_or("");
+            *out = out.replace(&placeholder, val);
+        }
+    }
+}
+
+fn field_text<'a>(sidecar: &'a ReviewSidecar, name: &str) -> Option<&'a str> {
+    sidecar
+        .fields
+        .get(name)
+        .and_then(|field| field.value.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// `swpd` is yyyymmdd from the sticker. The pair is `(ddmmyyyy, dd/mm/yyyy)`.
+pub(crate) fn sticker_file_dates(swpd: &str) -> Option<(String, String)> {
+    let text = swpd.trim();
+    if text.len() != 8 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = text[0..4].parse().ok()?;
+    let month: u32 = text[4..6].parse().ok()?;
+    let day: u32 = text[6..8].parse().ok()?;
+    if !is_calendar_date(year, month, day) {
+        return None;
+    }
+    Some((
+        format!("{day:02}{month:02}{year:04}"),
+        format!("{day:02}/{month:02}/{year:04}"),
+    ))
+}
+
+fn is_calendar_date(year: i32, month: u32, day: u32) -> bool {
+    if !(1900..=2100).contains(&year) || day == 0 {
+        return false;
+    }
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+pub(crate) fn is_swp_lookup_key(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// The review client rejects a PDF name that contains `..`.
+pub(crate) fn sanitize_swp_doc_name(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_dot = false;
+    for ch in value.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '{' | '}'
+            )
+        {
+            prev_dot = false;
+            continue;
+        }
+        if ch == '.' {
+            if prev_dot {
+                continue;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+        out.push(ch);
+    }
+    let out: String = out.chars().take(150).collect();
+    let out = out.trim().trim_matches('.').trim().to_string();
+    if out.is_empty() || out == "." || out == ".." {
+        return None;
+    }
+    Some(out)
+}
+
+pub(crate) fn clean_swp_label(value: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_control() || ch == '{' || ch == '}' {
+            continue;
+        }
+        out.push(ch);
+    }
+    let out: String = out.chars().take(200).collect();
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub(crate) fn swp_filename_stem(sidecar: &ReviewSidecar) -> Option<String> {
+    let staff = field_text(sidecar, "StaffID").or_else(|| field_text(sidecar, "staff_id"))?;
+    if !is_swp_lookup_key(staff) {
+        return None;
+    }
+    let doc = sanitize_swp_doc_name(field_text(sidecar, "DocName")?)?;
+    let (compact, _) = sticker_file_dates(field_text(sidecar, "swpd")?)?;
+    let stem = format!("{staff}-{doc}-{compact}");
+    if stem.len() > 236 || stem.contains("..") || stem.contains('/') || stem.contains('\\') {
+        return None;
+    }
+    Some(stem)
+}
+
+pub(crate) fn swp_output_name_ready(sidecar: &ReviewSidecar) -> bool {
+    swp_filename_stem(sidecar).is_some()
+}
+
+/// API values are notes. They must not change match status or confidence.
+pub(crate) fn apply_swp_lookup(
+    sidecar: &mut ReviewSidecar,
+    doc_name: Option<&str>,
+    employee_name: Option<&str>,
+    work_area: Option<&str>,
+) {
+    let status = sidecar.status.clone();
+    let confidence = sidecar.overall_confidence;
+    if let Some(name) = doc_name.and_then(sanitize_swp_doc_name) {
+        put_note_field(sidecar, "DocName", name);
+    }
+    if let Some(name) = employee_name.and_then(clean_swp_label) {
+        put_note_field(sidecar, "EmployeeName", name);
+    }
+    if let Some(area) = work_area.and_then(clean_swp_label) {
+        put_note_field(sidecar, "WorkArea", area);
+    }
+    sidecar.status = status;
+    sidecar.overall_confidence = confidence;
+}
+
+fn put_note_field(sidecar: &mut ReviewSidecar, name: &str, value: String) {
+    sidecar.fields.insert(
+        name.to_string(),
+        ExtractedField {
+            value: Some(value),
+            confidence: 1.0,
+        },
+    );
 }
 
 fn build_simple_csv(sidecar: &ReviewSidecar) -> String {
@@ -1187,5 +1381,163 @@ mod tests {
             ocr_boxes: vec![],
         };
         assert!(!routes_to_processed(&template, &sidecar));
+    }
+
+    fn note_sidecar(pairs: &[(&str, &str)]) -> ReviewSidecar {
+        let mut fields = BTreeMap::new();
+        for (name, value) in pairs {
+            fields.insert(
+                (*name).to_string(),
+                ExtractedField {
+                    value: Some((*value).to_string()),
+                    confidence: 1.0,
+                },
+            );
+        }
+        ReviewSidecar {
+            template_id: Some("swp".into()),
+            status: "matched".into(),
+            ocr_preview: String::new(),
+            fields,
+            overall_confidence: 0.75,
+            source_file: "page.pdf".into(),
+            processed_at: String::new(),
+            extraction_method: "text-layer".into(),
+            ocr_boxes: vec![],
+        }
+    }
+
+    #[test]
+    fn sticker_date_formats_the_swp_file_date_and_name() {
+        assert_eq!(
+            sticker_file_dates("20261207"),
+            Some(("07122026".into(), "07/12/2026".into()))
+        );
+        assert_eq!(
+            sticker_file_dates("20240229"),
+            Some(("29022024".into(), "29/02/2024".into()))
+        );
+        assert_eq!(sticker_file_dates("20260229"), None);
+        assert_eq!(sticker_file_dates("20261301"), None);
+        assert_eq!(sticker_file_dates("20261200"), None);
+        assert_eq!(sticker_file_dates("2026127"), None);
+        assert_eq!(sticker_file_dates(""), None);
+    }
+
+    #[test]
+    fn swp_output_uses_the_sticker_date_not_today() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/swp.json");
+        let template: Template =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(template.require_review);
+        assert_eq!(
+            template.output.rename.as_deref(),
+            Some("{StaffID}-{DocName}-{ddmmyyyy}.pdf")
+        );
+        let sidecar = note_sidecar(&[
+            ("swpd", "20261207"),
+            ("staff_id", "4130"),
+            ("doc_id", "469"),
+            ("DocName", "SWP-PRO - Shuz Tung Mandrel Benders"),
+            ("EmployeeName", "Alistar Tovio"),
+            ("WorkArea", "Steel Proc (PRO)"),
+        ]);
+        assert!(!routes_to_processed(&template, &sidecar));
+        assert!(swp_output_name_ready(&sidecar));
+        assert_eq!(
+            expand_output_value(template.output.rename.as_deref().unwrap(), &sidecar),
+            "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026.pdf"
+        );
+        let stem = "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026";
+        let pdf = format!("{stem}.pdf");
+        let import = format!(r#"\\abbyy\abbyyexport\GeneralScans\{pdf}"#);
+        let csv = build_custom_csv(&template, &sidecar);
+        let expected = format!(
+            "ImportType,ImportFileName,DocumentSchema,Document Group,Key Word Search,Document Description,Employee Number,Employee Name,Work Area,FileDate,Auto-filing Destination\n\
+Document,{import},HR-WHS,WHS Training,{stem},{stem},4130,Alistar Tovio,Steel Proc (PRO),07/12/2026,Human Resources/Scanned Personnel Records//4130\n"
+        );
+        assert_eq!(csv, expected);
+        assert!(!csv.contains('{'));
+
+        let dated = note_sidecar(&[("swpd", "19990131"), ("staff_id", "4130")]);
+        assert_eq!(expand_output_value("{dd/mm/yyyy}", &dated), "31/01/1999");
+        assert_eq!(expand_output_value("{ddmmyyyy}", &dated), "31011999");
+        assert_eq!(expand_output_value("{today}", &dated), today_ddmmyyyy());
+        assert_eq!(expand_output_value("{filename}", &dated), "");
+        assert!(!swp_output_name_ready(&dated));
+    }
+
+    #[test]
+    fn accounts_ap_placeholders_ignore_the_swp_sticker() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/AccountsAP.json");
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("\"rename\": \"{vendor}-{order}.PDF\""));
+        assert!(text.contains("{today}"));
+        assert!(!text.contains("HR-WHS"));
+        assert!(!text.contains("ddmmyyyy"));
+        let template: Template = serde_json::from_str(&text).unwrap();
+        let sidecar = note_sidecar(&[
+            ("vendor", "BAYFORD"),
+            ("order", "500560"),
+            ("swpd", "20261207"),
+            ("DocName", "SWP-PRO - Shuz Tung Mandrel Benders"),
+        ]);
+        assert_eq!(
+            expand_output_value("{vendor}-{order}.PDF", &sidecar),
+            "BAYFORD-500560.PDF"
+        );
+        let import = &template.output.csv_columns[1].value;
+        assert_eq!(expand_output_value(import, &sidecar), *import);
+        let file_date = template
+            .output
+            .csv_columns
+            .iter()
+            .find(|column| column.header == "FileDate")
+            .unwrap();
+        assert_eq!(file_date.value, "{today}");
+        assert_eq!(
+            expand_output_value(&file_date.value, &sidecar),
+            today_ddmmyyyy()
+        );
+    }
+
+    #[test]
+    fn swp_lookup_notes_do_not_change_the_match() {
+        let template = swp_template();
+        let mut sidecar = ReviewSidecar::from_template(
+            &template,
+            "SWPD: 20261207\n4130 DoclD 469\n",
+            String::new(),
+            "page.pdf",
+            "text-layer",
+            vec![],
+        );
+        let status = sidecar.status.clone();
+        let confidence = sidecar.overall_confidence;
+        apply_swp_lookup(
+            &mut sidecar,
+            Some("SWP/PRO .. Shuz"),
+            Some("{Alistar Tovio}"),
+            Some("Steel Proc (PRO)"),
+        );
+        assert_eq!(sidecar.status, status);
+        assert_eq!(sidecar.overall_confidence, confidence);
+        assert_eq!(
+            sidecar.fields["DocName"].value.as_deref(),
+            Some("SWPPRO . Shuz")
+        );
+        assert_eq!(
+            sidecar.fields["EmployeeName"].value.as_deref(),
+            Some("Alistar Tovio")
+        );
+        assert_eq!(
+            sidecar.fields["WorkArea"].value.as_deref(),
+            Some("Steel Proc (PRO)")
+        );
+        assert!(!routes_to_processed(&template, &sidecar));
+        assert_eq!(sanitize_swp_doc_name("a..b").as_deref(), Some("a.b"));
+        assert_eq!(sanitize_swp_doc_name("..."), None);
+        assert_eq!(sanitize_swp_doc_name("A:B*C").as_deref(), Some("ABC"));
     }
 }

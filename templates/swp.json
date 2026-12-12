@@ -37,7 +37,21 @@
   ],
   "output": {
     "type": "csv",
-    "path": "../processed/swp.csv"
+    "path": "../processed/swp.csv",
+    "rename": "{StaffID}-{DocName}-{ddmmyyyy}.pdf",
+    "csv_columns": [
+      {"header": "ImportType", "value": "Document"},
+      {"header": "ImportFileName", "value": "\\\\abbyy\\abbyyexport\\GeneralScans\\{PDFfilename}"},
+      {"header": "DocumentSchema", "value": "HR-WHS"},
+      {"header": "Document Group", "value": "WHS Training"},
+      {"header": "Key Word Search", "value": "{filename}"},
+      {"header": "Document Description", "value": "{filename}"},
+      {"header": "Employee Number", "value": "{StaffID}"},
+      {"header": "Employee Name", "value": "{EmployeeName}"},
+      {"header": "Work Area", "value": "{WorkArea}"},
+      {"header": "FileDate", "value": "{dd/mm/yyyy}"},
+      {"header": "Auto-filing Destination", "value": "Human Resources/Scanned Personnel Records//{StaffID}"}
+    ]
   },
   "confidence_threshold": 0.5
 }
