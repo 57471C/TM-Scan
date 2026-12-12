@@ -32,7 +32,7 @@ Purpose-built internal operational tool coupled directly to Triple M's SMB share
 - OCR fallback is disabled; only the PDF text layer is used.
 - Routing: full matches go to `processed/` + CSV; low-confidence, incomplete, or `require_review: true` (SWP always requires human review) go to `review/`; unmatched go to `exceptions/`.
 - Local auth (`POST /api/login`, `tm_scan_session` cookie, bcrypt hashes in `server/users.json`) with per-template access; `["*"]` required for `/users` and unmatched/exceptions; last admin cannot be deleted.
-- Admin cog (password-gated `admin`) runs `scripts/` to stop/build/restart the Rust server and Vite client; live server status indicator in header; template flowcharts in `templates` view and `/templates`.
+- Admin Settings page (accounts with `["*"]`, then the password `admin`) runs `scripts/` to stop/build/restart the Rust server and Vite client, and stores the SWP API token server-side; live server status indicator in header; template flowcharts in `templates` view and `/templates`.
 - Preserve existing Triple M / TM-Scan terminology (`intake`, `review`, `exceptions`, `processed`, `templates`, `sidecar`, `SWPD`, `AccountsAP`).
 
 ## Brand Commitments

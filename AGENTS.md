@@ -14,11 +14,12 @@
 - OCR fallback is currently disabled. Only the PDF text layer is used.
 - Low-confidence or incomplete matches go to `review/`. Unmatched go to `exceptions/`. Full matches go to `processed/` + CSV.
 
-## Admin actions (future)
+## Settings
 
-The review client will have a password-gated (`admin`) settings area that can:
+Admin accounts (`templates: ["*"]`) open `/settings` from the header. The page asks for the hard-coded password `admin` before it shows controls. It can:
 
 - Stop / build / restart the Rust server
 - Stop / build / restart the Vite client (with hostname support)
+- Save the SWP API base URL, endpoint names, and write-only token
 
-Do not hard-code port 8080 anywhere.
+The token lives in `server/swp-api.json` (mode 0600, gitignored) or `TM_SCAN_SWP_API_TOKEN`. It is not returned to the browser and is not logged. Do not hard-code port 8080 anywhere.

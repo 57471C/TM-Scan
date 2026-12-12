@@ -10,28 +10,9 @@ import {
 } from '$lib/access.js';
 import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace, shareRoot } from '$lib/server/share.js';
 import { readTemplateFlows } from '$lib/server/templateCatalog.js';
-import {
-  ADMIN_COOKIE,
-  ADMIN_COOKIE_VALUE,
-  adminStatus,
-  passwordMatches,
-  readAdminLog,
-  runAdminOp
-} from '$lib/server/admin.js';
+import { adminStatus } from '$lib/server/admin.js';
 import { rustServerState } from '$lib/serverStatus.js';
 import { userFromCookies } from '$lib/server/users.js';
-
-function adminCookieOptions() {
-  // The review app is served over plain HTTP, including the VPN hostname
-  // `marker`. A Secure cookie would be dropped on that host.
-  return {
-    path: '/',
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: false,
-    maxAge: 60 * 60 * 12
-  };
-}
 
 function signedOut() {
   return {
@@ -44,9 +25,6 @@ function signedOut() {
     documents: [],
     selected: null,
     notice: null,
-    adminUnlocked: false,
-    adminLog: '',
-    adminStatus: '',
     serverState: { running: false, detail: '' }
   };
 }
@@ -95,18 +73,14 @@ export async function load({ url, cookies }) {
   const requested = url.searchParams.get('folder') || 'review';
   if (requested === 'templates' && !isAdmin(user)) throw redirect(303, '/?folder=review');
   const folder = FOLDERS.includes(requested) ? requested : 'review';
-  const adminUnlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
   const statusPromise = adminStatus().then(
     (text) => ({ text, error: '' }),
     (cause) => ({ text: '', error: cause?.message || 'Could not read service status' })
   );
-  const logPromise = adminUnlocked ? readAdminLog().catch(() => '') : Promise.resolve('');
-  const workspace = await loadWorkspace(shareRoot(), folder, user);
-  const [{ text: statusText, error: statusError }, adminLog] = await Promise.all([statusPromise, logPromise]);
-  const serverState = statusText
-    ? rustServerState(statusText)
-    : { running: false, detail: statusError || 'Rust server status unknown' };
-  const serviceStatus = adminUnlocked ? statusText || statusError : '';
+  const [workspace, status] = await Promise.all([loadWorkspace(shareRoot(), folder, user), statusPromise]);
+  const serverState = status.text
+    ? rustServerState(status.text)
+    : { running: false, detail: status.error || 'Rust server status unknown' };
   const requestedDoc = safePdfName(url.searchParams.get('doc') || '');
   const selected = requestedDoc
     ? workspace.documents.find((doc) => doc.filename === requestedDoc) || null
@@ -132,9 +106,6 @@ export async function load({ url, cookies }) {
     flows,
     selectedFlow,
     notice: noticeFor(url, folder),
-    adminUnlocked,
-    adminLog,
-    adminStatus: serviceStatus,
     serverState
   };
 
@@ -212,49 +183,6 @@ export const actions = {
         action: 'deleteDocument',
         error: shareError ? cause.message : 'Could not delete this document',
         filename: safePdfName(filenames[0] || '') || ''
-      });
-    }
-  },
-
-  unlockAdmin: async ({ request, cookies }) => {
-    const data = await request.formData();
-    const password = String(data.get('password') || '');
-    if (!passwordMatches(password)) return fail(401, { action: 'unlockAdmin', error: 'Wrong password' });
-    cookies.set(ADMIN_COOKIE, ADMIN_COOKIE_VALUE, adminCookieOptions());
-    return { action: 'unlockAdmin', unlocked: true };
-  },
-
-  lockAdmin: async ({ cookies }) => {
-    cookies.delete(ADMIN_COOKIE, { path: '/', secure: false });
-    return { action: 'lockAdmin', unlocked: false };
-  },
-
-  adminControl: async ({ request, cookies }) => {
-    if (cookies.get(ADMIN_COOKIE) !== ADMIN_COOKIE_VALUE) {
-      return fail(401, { action: 'adminControl', error: 'Admin locked' });
-    }
-    const data = await request.formData();
-    const op = String(data.get('op') || '');
-    try {
-      const result = await runAdminOp(op);
-      if (!result.ok) {
-        return fail(500, {
-          action: 'adminControl',
-          op,
-          error: 'The script failed',
-          output: result.output
-        });
-      }
-      return { action: 'adminControl', op, ok: true, output: result.output };
-    } catch (cause) {
-      if (cause?.message === 'Unknown admin action') {
-        return fail(400, { action: 'adminControl', op, error: 'Unknown admin action' });
-      }
-      return fail(500, {
-        action: 'adminControl',
-        op,
-        error: cause?.message || 'Admin action failed',
-        output: cause?.output || ''
       });
     }
   }

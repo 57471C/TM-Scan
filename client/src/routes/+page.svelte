@@ -1,10 +1,11 @@
 <script>
+  import { browser } from '$app/environment';
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
-  import AdminGate from '$lib/AdminGate.svelte';
   import FlowChart from '$lib/FlowChart.svelte';
+  import { isSwpReview } from '$lib/swpApi.js';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
@@ -210,6 +211,63 @@
     }
     return field.value ?? '';
   }
+
+  /** @type {Record<string, string>} */
+  let swpFieldDraft = {};
+  let swpLookup = null;
+  let swpLookupKey = '';
+  /** @type {AbortController | null} */
+  let swpLookupAbort = null;
+
+  function noteFieldDraft(name, value) {
+    if (name !== 'doc_id' && name !== 'staff_id') return;
+    swpFieldDraft = { ...swpFieldDraft, [name]: value };
+  }
+
+  function swpNoteVisible(name, sidecarValue) {
+    if (!sidecarValue) return false;
+    if (!Object.hasOwn(swpFieldDraft, name)) return true;
+    return String(swpFieldDraft[name]).trim() === sidecarValue;
+  }
+
+  /**
+   * @param {string} folder
+   * @param {string} filename
+   * @param {string} key
+   * @param {string} docId
+   * @param {string} staffId
+   */
+  async function refreshSwpLookup(folder, filename, key, docId, staffId) {
+    swpLookupAbort?.abort();
+    const controller = new AbortController();
+    swpLookupAbort = controller;
+    const quiet = {
+      doc: docId ? { ok: false, error: 'SWP lookup failed' } : null,
+      staff: staffId ? { ok: false, error: 'SWP lookup failed' } : null
+    };
+    try {
+      const params = new URLSearchParams({ folder, name: filename });
+      const response = await fetch(`/api/swp-lookup?${params}`, {
+        headers: { accept: 'application/json' },
+        signal: controller.signal
+      });
+      const payload = await response.json().catch(() => null);
+      if (controller.signal.aborted || swpLookupKey !== key) return;
+      if (!response.ok || !payload || typeof payload !== 'object') {
+        swpLookup = quiet;
+        return;
+      }
+      swpLookup = {
+        doc: payload.doc ?? null,
+        staff: payload.staff ?? null
+      };
+    } catch (error) {
+      if (error?.name === 'AbortError' || controller.signal.aborted || swpLookupKey !== key) return;
+      swpLookup = quiet;
+    }
+  }
+
+  onDestroy(() => swpLookupAbort?.abort());
 
   function openRow(href, event) {
     const target = event.target;
@@ -595,6 +653,32 @@
       ? data.documents[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
+  $: swpPending = swpLookupKey !== '' && swpLookup === null;
+  $: {
+    const selected = data.authenticated ? data.selected : null;
+    const active =
+      browser &&
+      selected &&
+      isSwpReview(data.folder, selected.template_id) &&
+      (selected.doc_id || selected.staff_id);
+    if (!active) {
+      if (swpLookupKey || swpLookup) {
+        swpLookupAbort?.abort();
+        swpLookupAbort = null;
+        swpLookup = null;
+        swpLookupKey = '';
+        swpFieldDraft = {};
+      }
+    } else {
+      const key = `${data.folder}:${selected.filename}:${selected.doc_id}:${selected.staff_id}`;
+      if (key !== swpLookupKey) {
+        swpLookupKey = key;
+        swpLookup = null;
+        swpFieldDraft = {};
+        refreshSwpLookup(data.folder, selected.filename, key, selected.doc_id, selected.staff_id);
+      }
+    }
+  }
   $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
@@ -713,8 +797,14 @@
           >
             Users
           </a>
+          <a
+            href="/settings"
+            class="motion-btn rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+            data-settings-link
+          >
+            Settings
+          </a>
         {/if}
-        <AdminGate unlocked={data.adminUnlocked} log={data.adminLog} status={data.adminStatus} {form} />
         <div class="flex gap-0.5 rounded-md bg-zinc-100 p-0.5 ring-1 ring-inset ring-zinc-200 dark:bg-zinc-800/80 dark:ring-zinc-700/80" role="group" aria-label="Color theme">
           <button class="theme-choice" type="button" data-theme="light" aria-pressed={theme === 'light'} on:click={() => setTheme('light')}>
             Light
@@ -1262,39 +1352,78 @@
                             {field.name}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
                           </span>
                         </span>
-                        <div class="flex min-w-0 items-start gap-2">
-                          {#if data.folder === 'review'}
-                            <input
-                              dir="auto"
-                              maxlength="255"
-                              class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue)}"
-                              name="field__{field.name}"
-                              value={currentValue}
-                              autocomplete="off"
-                              spellcheck="false"
-                              on:focus={() => (activeField = field.name)}
-                              on:blur={() => {
-                                if (activeField === field.name) activeField = '';
-                              }}
-                            />
-                          {:else}
-                            <button
-                              type="button"
-                              dir="auto"
-                              data-readonly-field={field.name}
-                              class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
-                              on:click={() => (activeField = field.name)}
-                              on:focus={() => (activeField = field.name)}
-                              on:blur={() => {
-                                if (activeField === field.name) activeField = '';
-                              }}
-                            >
-                              {blank(field.value)}
-                            </button>
+                        <div class="min-w-0">
+                          <div class="flex min-w-0 items-start gap-2">
+                            {#if data.folder === 'review'}
+                              <input
+                                dir="auto"
+                                maxlength="255"
+                                class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue)}"
+                                name="field__{field.name}"
+                                value={currentValue}
+                                autocomplete="off"
+                                spellcheck="false"
+                                on:focus={() => (activeField = field.name)}
+                                on:blur={() => {
+                                  if (activeField === field.name) activeField = '';
+                                }}
+                                on:input={(event) => noteFieldDraft(field.name, event.currentTarget.value)}
+                              />
+                            {:else}
+                              <button
+                                type="button"
+                                dir="auto"
+                                data-readonly-field={field.name}
+                                class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
+                                on:click={() => (activeField = field.name)}
+                                on:focus={() => (activeField = field.name)}
+                                on:blur={() => {
+                                  if (activeField === field.name) activeField = '';
+                                }}
+                              >
+                                {blank(field.value)}
+                              </button>
+                            {/if}
+                            <span class="w-9 shrink-0 pt-1.5 text-right font-mono text-xs tabular-nums {confidenceClass(field.confidence)}">
+                              {confidence(field.confidence)}
+                            </span>
+                          </div>
+                          {#if field.name === 'doc_id' && swpNoteVisible('doc_id', data.selected.doc_id)}
+                            {#if swpPending}
+                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-name-pending>Looking up SWP name…</p>
+                            {:else if swpLookup?.doc?.ok}
+                              <p class="mt-1 text-xs leading-4" data-swp-name>
+                                <span class="text-zinc-500">SWP name</span>
+                                <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpLookup.doc.swpName}</span>
+                              </p>
+                            {:else if swpLookup?.doc}
+                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-name-error>{swpLookup.doc.error}</p>
+                            {/if}
                           {/if}
-                          <span class="w-9 shrink-0 pt-1.5 text-right font-mono text-xs tabular-nums {confidenceClass(field.confidence)}">
-                            {confidence(field.confidence)}
-                          </span>
+                          {#if field.name === 'staff_id' && swpNoteVisible('staff_id', data.selected.staff_id)}
+                            {#if swpPending}
+                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-pending>Looking up staff…</p>
+                            {:else if swpLookup?.staff?.ok}
+                              {#if swpLookup.staff.employeeName}
+                                <p class="mt-1 text-xs leading-4" data-swp-employee>
+                                  <span class="text-zinc-500">Employee name</span>
+                                  <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpLookup.staff.employeeName}</span>
+                                </p>
+                              {:else}
+                                <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-error>Employee name was not returned</p>
+                              {/if}
+                              {#if swpLookup.staff.workArea}
+                                <p class="mt-1 text-xs leading-4" data-swp-work-area>
+                                  <span class="text-zinc-500">Work area</span>
+                                  <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpLookup.staff.workArea}</span>
+                                </p>
+                              {:else}
+                                <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-error>Work area was not returned</p>
+                              {/if}
+                            {:else if swpLookup?.staff}
+                              <p class="mt-1 text-xs leading-4 text-zinc-500" data-swp-staff-error>{swpLookup.staff.error}</p>
+                            {/if}
+                          {/if}
                         </div>
                       </label>
                     {/each}

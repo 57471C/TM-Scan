@@ -1,0 +1,246 @@
+export const SWP_API_DEFAULTS = {
+  baseUrl: 'https://apps.tmhpl.com.au/triplem.web/VisionAppApi',
+  docEndpoint: 'GetSWPDocName',
+  staffEndpoint: 'ListEmployeeDetail'
+};
+
+const ENDPOINT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+const LOOKUP_KEY = /^[A-Za-z0-9_-]{1,32}$/;
+
+export class SwpConfigError extends Error {
+  /**
+   * @param {string} message
+   * @param {number} [status]
+   */
+  constructor(message, status = 400) {
+    super(message);
+    this.name = 'SwpConfigError';
+    this.status = status;
+  }
+}
+
+/** Lookups run only for an SWP open in the review folder. */
+export function isSwpReview(folder, templateId) {
+  return folder === 'review' && String(templateId || '').trim().toLowerCase() === 'swp';
+}
+
+/**
+ * A sidecar id that is safe to send as a query value.
+ * Empty means there is nothing to look up. Invalid means show a quiet error and do not call.
+ * @param {unknown} value
+ */
+export function lookupKey(value) {
+  if (value == null) return { call: false, invalid: false, value: '' };
+  const text = String(value).trim();
+  if (!text) return { call: false, invalid: false, value: '' };
+  if (!LOOKUP_KEY.test(text)) return { call: false, invalid: true, value: text };
+  return { call: true, invalid: false, value: text };
+}
+
+/** @param {unknown} value */
+export function checkBaseUrl(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text || text.length > 300) throw new SwpConfigError('Base URL must be an http(s) URL');
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new SwpConfigError('Base URL must be an http(s) URL');
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new SwpConfigError('Base URL must be an http(s) URL');
+  }
+  if (url.username || url.password) throw new SwpConfigError('Base URL cannot include a password');
+  if (url.search || url.hash) throw new SwpConfigError('Base URL cannot include a query');
+  url.search = '';
+  url.hash = '';
+  return url.toString().replace(/\/$/, '');
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} label
+ */
+export function checkEndpoint(value, label) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!ENDPOINT_NAME.test(text)) throw new SwpConfigError(`${label} must be an endpoint name`);
+  return text;
+}
+
+/**
+ * Blank token keeps the previous token. The token is never returned to the browser.
+ * @param {{ baseUrl?: unknown, docEndpoint?: unknown, staffEndpoint?: unknown, token?: unknown }} input
+ * @param {{ token?: string }} [previous]
+ */
+export function normalizeSwpConfig(input, previous = { token: '' }) {
+  const baseUrl = checkBaseUrl(input?.baseUrl);
+  const docEndpoint = checkEndpoint(input?.docEndpoint, 'Doc endpoint');
+  const staffEndpoint = checkEndpoint(input?.staffEndpoint, 'Staff endpoint');
+  let token = typeof previous?.token === 'string' ? previous.token : '';
+  if (typeof input?.token === 'string' && input.token.length > 0) {
+    if (input.token.length > 500 || /[\u0000-\u001f]/.test(input.token)) {
+      throw new SwpConfigError('Token is invalid');
+    }
+    token = input.token;
+  }
+  if (token && (baseUrl.includes(token) || docEndpoint.includes(token) || staffEndpoint.includes(token))) {
+    throw new SwpConfigError('Keep the token in the token field');
+  }
+  return { baseUrl, docEndpoint, staffEndpoint, token };
+}
+
+/** @param {unknown} parsed */
+export function parseStoredSwpConfig(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SwpConfigError('SWP settings could not be read');
+  }
+  const record = /** @type {Record<string, unknown>} */ (parsed);
+  return normalizeSwpConfig(
+    {
+      baseUrl: typeof record.baseUrl === 'string' && record.baseUrl.trim() ? record.baseUrl : SWP_API_DEFAULTS.baseUrl,
+      docEndpoint:
+        typeof record.docEndpoint === 'string' && record.docEndpoint.trim()
+          ? record.docEndpoint
+          : SWP_API_DEFAULTS.docEndpoint,
+      staffEndpoint:
+        typeof record.staffEndpoint === 'string' && record.staffEndpoint.trim()
+          ? record.staffEndpoint
+          : SWP_API_DEFAULTS.staffEndpoint,
+      token: typeof record.token === 'string' ? record.token : ''
+    },
+    { token: '' }
+  );
+}
+
+/**
+ * An environment token overrides the file. The file copy is left as it was.
+ * @param {{ baseUrl: string, docEndpoint: string, staffEndpoint: string, token: string }} config
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function applyEnvToken(config, env = process.env) {
+  const fromEnv = env?.TM_SCAN_SWP_API_TOKEN;
+  if (typeof fromEnv === 'string' && fromEnv.trim()) {
+    return { ...config, token: fromEnv, tokenSource: 'env' };
+  }
+  return { ...config, tokenSource: config.token ? 'file' : 'none' };
+}
+
+/** Fields the browser is allowed to see. The token is not one of them. */
+export function publicSwpConfig(config) {
+  return {
+    baseUrl: config.baseUrl,
+    docEndpoint: config.docEndpoint,
+    staffEndpoint: config.staffEndpoint,
+    tokenSet: Boolean(config.token),
+    tokenSource: config.tokenSource || (config.token ? 'file' : 'none')
+  };
+}
+
+/** @param {string} baseUrl @param {string} endpoint */
+export function endpointUrl(baseUrl, endpoint) {
+  const url = new URL(baseUrl);
+  const path = url.pathname.replace(/\/+$/, '');
+  url.pathname = `${path}/${String(endpoint).replace(/^\/+/, '')}`;
+  url.search = '';
+  url.hash = '';
+  return url;
+}
+
+/**
+ * GET {base}/{GetSWPDocName}?DocID= with Authorization: Bearer.
+ * The token stays in the header so it is not written into a URL.
+ * @param {{ baseUrl: string, docEndpoint: string, token: string }} config
+ * @param {string} docId
+ */
+export function docRequest(config, docId) {
+  const url = endpointUrl(config.baseUrl, config.docEndpoint);
+  url.searchParams.set('DocID', docId);
+  return { url: url.toString(), headers: bearerHeaders(config.token) };
+}
+
+/**
+ * GET {base}/{ListEmployeeDetail}?EmployeeNumber= with Authorization: Bearer.
+ * @param {{ baseUrl: string, staffEndpoint: string, token: string }} config
+ * @param {string} employeeNumber
+ */
+export function staffRequest(config, employeeNumber) {
+  const url = endpointUrl(config.baseUrl, config.staffEndpoint);
+  url.searchParams.set('EmployeeNumber', employeeNumber);
+  return { url: url.toString(), headers: bearerHeaders(config.token) };
+}
+
+/** @param {string} token */
+function bearerHeaders(token) {
+  return {
+    accept: 'application/json',
+    authorization: `Bearer ${token}`
+  };
+}
+
+/** @param {unknown} value */
+function cleanLabel(value) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text || text.length > 200) return null;
+  if (/[\u0000-\u001f]/.test(text)) return null;
+  return text;
+}
+
+/** @param {unknown} payload */
+function okData(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const record = /** @type {Record<string, unknown>} */ (payload);
+  if (record.status !== 'ok' || !record.data || typeof record.data !== 'object' || Array.isArray(record.data)) {
+    return null;
+  }
+  return /** @type {Record<string, unknown>} */ (record.data);
+}
+
+/** @param {unknown} payload */
+export function parseDocPayload(payload) {
+  const data = okData(payload);
+  if (!data) return { ok: false, error: 'SWP lookup was refused' };
+  const swpName = cleanLabel(data.SWPName);
+  if (!swpName) return { ok: false, error: 'SWP lookup returned no name' };
+  return { ok: true, swpName };
+}
+
+/** @param {unknown} payload */
+export function parseStaffPayload(payload) {
+  const data = okData(payload);
+  if (!data) return { ok: false, error: 'SWP lookup was refused' };
+  const employeeName = cleanLabel(data.EmployeeName);
+  const workArea = cleanLabel(data.WorkArea);
+  if (!employeeName && !workArea) return { ok: false, error: 'SWP lookup returned no staff details' };
+  return { ok: true, employeeName, workArea };
+}
+
+/**
+ * @param {unknown} text
+ * @param {string} secret
+ */
+export function redactSecret(text, secret) {
+  let value = String(text ?? '');
+  if (!secret) return value;
+  value = value.split(secret).join('[redacted]');
+  const encoded = encodeURIComponent(secret);
+  if (encoded && encoded !== secret) value = value.split(encoded).join('[redacted]');
+  return value;
+}
+
+/**
+ * A value that can be sent back to the settings form.
+ * Anything that contained a token is replaced with the fallback.
+ * @param {unknown} value
+ * @param {unknown[]} secrets
+ * @param {string} fallback
+ */
+export function echoSetting(value, secrets, fallback) {
+  const original = typeof value === 'string' ? value : '';
+  let text = original;
+  for (const secret of secrets || []) {
+    if (typeof secret === 'string' && secret) text = redactSecret(text, secret);
+  }
+  if (text !== original || /token=/i.test(original)) return fallback;
+  return text;
+}

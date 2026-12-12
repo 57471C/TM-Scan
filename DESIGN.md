@@ -194,7 +194,7 @@ Dark mode applies subtle positive tracking compensation (`0.005em`) on body copy
 
 Desktop viewports at `1024px` (`lg`) and above lock to the full viewport height (`100vh`) with a fixed `224px` folder sidebar on the left and a fluid main workbench. On document folders (`intake`, `review`, `exceptions`, `processed`), when a document is selected, the main workbench splits vertically into a resizable full-bleed top queue table (`max(100%, tableWidth)`, `220px` default height with a compact `36px` utility toolbar and `100`-row pagination) and a bottom verification station separated by an `8px` horizontal hairline splitter. The verification station places a slim header bar (`Prev` / `Next` navigation with queue progress counter, middle-truncated filename, template, status pill, confidence, `?` shortcuts trigger, `Open PDF`) above a two-column split: a resizable left **Fields** column (`380px` default) displaying compact ABBYY-style inline rows (color-linked dot + label / input / confidence) above a pinned tactile `Approve` button (`Ctrl+Enter`) and a collapsed-by-default **OCR / Raw text** drawer, paired beside a full-height zoomable PDF preview on the right. When no document is selected, the queue expands to fill the main pane (displaying a calm `"Review queue clear"` completion state when `review` is empty); on `templates`, the right-hand resizable inspector displays `FlowChart` instead. Below `1024px`, folders collapse into a horizontal scrollable strip and panes stack vertically.
 
-The top header groups pipeline telemetry (share path and tinted server status pill) separately from utility controls (Users link, Admin cog, and recessed theme toggle) using a `16px` hairline divider. All column widths and pane dimensions (`queue`, `fields`, template `panel`) persist in `localStorage` and support keyboard arrow nudging plus double-click reset. Spacing follows a compact `4px` base rhythm (`4px`, `8px`, `12px`, `16px`, `20px`) scaled via `--p-density` (`1` default) in `app.css`.
+The top header groups pipeline telemetry (share path and tinted server status pill) separately from utility controls (Users and Settings links, and recessed theme toggle) using a `16px` hairline divider. All column widths and pane dimensions (`queue`, `fields`, template `panel`) persist in `localStorage` and support keyboard arrow nudging plus double-click reset. Spacing follows a compact `4px` base rhythm (`4px`, `8px`, `12px`, `16px`, `20px`) scaled via `--p-density` (`1` default) in `app.css`.
 
 ## Elevation & Depth
 
@@ -203,7 +203,7 @@ TM-Scan uses a flat, border-layered depth model rather than stacked drop shadows
 ### Shadow Vocabulary
 - **Paper Canvas** (`0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1)`): Lifts rendered white PDF pages inside the dark preview well to feel like physical paper on a bench.
 - **Card Subtle** (`0 1px 2px 0 rgb(0 0 0 / 0.05)`): Minimal grounding on the centered login form and template flowchart step nodes.
-- **Modal Scrim** (`rgb(0 0 0 / 0.5)` with `2px` backdrop blur): Native `<dialog>::backdrop` dimming and subtle blur behind admin password, admin control, and delete confirmation modals.
+- **Modal Scrim** (`rgb(0 0 0 / 0.5)` with `2px` backdrop blur): Native `<dialog>::backdrop` dimming and subtle blur behind delete confirmation modals. Settings is a full page.
 
 ### Named Rules
 **The Hairline-First Rule.** Separate workspace panes, table cells, and controls with 1px borders and tonal Zinc steps; never add drop shadows to toolbar buttons, table rows, or split panels.

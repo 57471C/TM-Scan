@@ -184,6 +184,25 @@ export async function openPdf(root, folder, filename, user) {
 }
 
 /**
+ * Sidecar summary for a PDF the user is allowed to see. Hidden documents are missing.
+ * @param {string} root
+ * @param {string} folder
+ * @param {string} filename
+ * @param {{ username: string, templates?: string[] }} user
+ */
+export async function visibleDocument(root, folder, filename, user) {
+  if (!FOLDERS.includes(folder)) return null;
+  const full = containedJoin(root, folder, filename);
+  if (!full) return null;
+  const info = await realFileInside(full);
+  if (!info) return null;
+  const read = await readSidecar(sidecarPath(full));
+  const summary = summarizeDocument(path.basename(full), read.sidecar, read.state);
+  if (!canSeeDocument(user, summary, folder)) return null;
+  return summary;
+}
+
+/**
  * Remove one PDF and the .json and .csv with the same stem from the current folder.
  * A missing companion is ignored. Files outside that folder are left alone.
  * @param {{ root: string, folder: string, filename: string, user: { username: string, templates?: string[] } }} input

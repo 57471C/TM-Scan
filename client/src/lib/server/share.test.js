@@ -12,7 +12,8 @@ import {
   loadWorkspace,
   moveDocument,
   moveDocuments,
-  openPdf
+  openPdf,
+  visibleDocument
 } from './share.js';
 
 const swpTemplate = {
@@ -424,6 +425,30 @@ test('move selected relocates each chosen trio and leaves the rest', async () =>
     assert.deepEqual(listed.documents.map((doc) => doc.filename), ['alpha.pdf', 'gamma.pdf']);
     const processed = await loadWorkspace(root, 'processed', admin);
     assert.equal(processed.documents.some((doc) => doc.filename === 'beta.pdf'), true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('visible documents keep swp ids and hide other templates', async () => {
+  const root = await makeShare();
+  try {
+    await putReview(root, 'scan.pdf', sidecar());
+    await putReview(
+      root,
+      'invoice.pdf',
+      sidecar({
+        template_id: 'AccountsAP',
+        source_file: 'invoice.pdf',
+        fields: { vendor: { value: 'Coles', confidence: 1 } }
+      })
+    );
+    const swp = await visibleDocument(root, 'review', 'scan.pdf', swpUser);
+    assert.equal(swp.template_id, 'swp');
+    assert.equal(swp.doc_id, '');
+    assert.equal(swp.staff_id, '1426');
+    assert.equal(await visibleDocument(root, 'review', 'invoice.pdf', swpUser), null);
+    assert.equal((await visibleDocument(root, 'review', 'invoice.pdf', admin)).template_id, 'AccountsAP');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
