@@ -449,7 +449,8 @@ fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
 /// `{today}` stays the UTC date used by AccountsAP.
 /// `{ddmmyyyy}` and `{dd/mm/yyyy}` come from the SWP sticker (`swpd`, yyyymmdd).
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
-    let mut out = value.to_string();
+    let saved_pdf = "\u{1}PDFfilename\u{1}";
+    let mut out = value.replace("{PDFfilename}", saved_pdf);
     if out.contains("{today}") {
         out = out.replace("{today}", &today_ddmmyyyy());
     }
@@ -461,7 +462,7 @@ pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> Strin
             out = out.replace(&placeholder, val);
         }
     }
-    out
+    out.replace(saved_pdf, "{PDFfilename}")
 }
 
 fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
@@ -475,13 +476,6 @@ fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
         *out = out.replace("{dd/mm/yyyy}", slashed);
     }
     let stem = swp_filename_stem(sidecar);
-    if out.contains("{PDFfilename}") {
-        let pdf = stem
-            .as_ref()
-            .map(|name| format!("{name}.pdf"))
-            .unwrap_or_default();
-        *out = out.replace("{PDFfilename}", &pdf);
-    }
     if out.contains("{filename}") {
         *out = out.replace("{filename}", stem.as_deref().unwrap_or(""));
     }
@@ -1449,15 +1443,16 @@ mod tests {
             "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026.pdf"
         );
         let stem = "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026";
-        let pdf = format!("{stem}.pdf");
-        let import = format!(r#"\\abbyy\abbyyexport\GeneralScans\{pdf}"#);
+        let import = r#"\\abbyy\abbyyexport\GeneralScans\{PDFfilename}"#;
         let csv = build_custom_csv(&template, &sidecar);
         let expected = format!(
             "ImportType,ImportFileName,DocumentSchema,Document Group,Key Word Search,Document Description,Employee Number,Employee Name,Work Area,FileDate,Auto-filing Destination\n\
 Document,{import},HR-WHS,WHS Training,{stem},{stem},4130,Alistar Tovio,Steel Proc (PRO),07/12/2026,Human Resources/Scanned Personnel Records//4130\n"
         );
         assert_eq!(csv, expected);
-        assert!(!csv.contains('{'));
+        assert!(csv.contains(r#"\\abbyy\abbyyexport\GeneralScans\{PDFfilename}"#));
+        assert!(!csv.contains(&format!("{stem}.pdf")));
+        assert!(!csv.contains("2026-12-07"));
 
         let dated = note_sidecar(&[("swpd", "19990131"), ("staff_id", "4130")]);
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &dated), "31/01/1999");

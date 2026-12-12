@@ -33,6 +33,16 @@ export function safeFieldName(name) {
   return typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
 }
 
+/**
+ * Visible label for a sidecar field. The stored name stays `swpd`.
+ * @param {unknown} templateId
+ * @param {unknown} name
+ */
+export function fieldLabel(templateId, name) {
+  if (String(templateId || '').trim().toLowerCase() === 'swp' && name === 'swpd') return 'File Date';
+  return typeof name === 'string' ? name : '';
+}
+
 const BCRYPT_HASH = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
 
 /** @param {unknown} username */

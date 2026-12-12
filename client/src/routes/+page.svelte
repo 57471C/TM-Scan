@@ -3,7 +3,7 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onDestroy, onMount, tick } from 'svelte';
-  import { templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { fieldLabel, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { isSwpReview } from '$lib/swpApi.js';
   import { fieldStyle } from '$lib/highlight.js';
@@ -46,7 +46,7 @@
     status: 'Status',
     staff_id: 'Staff ID',
     doc_id: 'Doc ID',
-    swpd: 'SWPD',
+    swpd: 'File Date',
     processed_at: 'Processed'
   };
 
@@ -1341,7 +1341,7 @@
                           class="flex items-start gap-1.5 pt-1.5 text-xs font-medium leading-tight {isFocused || isHovered
                             ? 'text-sky-900 dark:text-sky-100'
                             : 'text-zinc-700 dark:text-zinc-300'}"
-                          title={field.name}
+                          title={fieldLabel(data.selected?.template_id, field.name)}
                         >
                           <span
                             class="mt-1 h-2 w-2 shrink-0 rounded-full"
@@ -1349,7 +1349,7 @@
                             aria-hidden="true"
                           ></span>
                           <span class="line-clamp-2 break-words">
-                            {field.name}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
+                            {fieldLabel(data.selected?.template_id, field.name)}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
                           </span>
                         </span>
                         <div class="min-w-0">

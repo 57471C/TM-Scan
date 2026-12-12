@@ -9,6 +9,7 @@ import {
   isAdmin,
   isAdminOnly,
   normalizeTemplates,
+  fieldLabel,
   orderFields,
   parseTemplate,
   parseUsers,
@@ -24,6 +25,13 @@ const HASH = '$2b$10$lMynrUHKRpigybDTPBBWqOe1ZJATemZltfci5cP4teKu3mBRFRHPO';
 const admin = { username: 'admin', templates: ['*'] };
 const swp = { username: 'swp', templates: ['swp'] };
 const staff = { username: 'staff', templates: ['staff-form'] };
+
+test('an SWP sticker date is labeled File Date', () => {
+  assert.equal(fieldLabel('swp', 'swpd'), 'File Date');
+  assert.equal(fieldLabel('SWP', 'swpd'), 'File Date');
+  assert.equal(fieldLabel('swp', 'staff_id'), 'staff_id');
+  assert.equal(fieldLabel('AccountsAP', 'swpd'), 'swpd');
+});
 
 test('pdf names stay inside one folder', () => {
   assert.equal(safePdfName('0626_001 Signed.pdf'), '0626_001 Signed.pdf');
