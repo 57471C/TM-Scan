@@ -603,15 +603,6 @@ impl Drop for RemoveDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn scratch_dir() -> PathBuf {
-        let seq = WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("tm-scan-ocr-test-{}-{}", std::process::id(), seq));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[tokio::test]
     async fn missing_pdf_is_an_error() {
