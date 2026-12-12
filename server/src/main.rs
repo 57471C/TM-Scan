@@ -45,7 +45,7 @@ fn log_match_path(path: &Path, match_path: &str, hit: Option<&template::Classifi
 
 fn sidecar_for(
     template: Option<&template::Template>,
-    extracted: &ocr::ExtractedText,
+    extracted: ocr::ExtractedText,
     source_file: &str,
 ) -> template::ReviewSidecar {
     let preview = ocr_preview(&extracted.text);
@@ -56,13 +56,13 @@ fn sidecar_for(
             preview,
             source_file,
             extracted.method,
-            extracted.boxes.clone(),
+            extracted.boxes,
         ),
         None => template::ReviewSidecar::unmatched(
             preview,
             source_file,
             extracted.method,
-            extracted.boxes.clone(),
+            extracted.boxes,
         ),
     }
 }
@@ -294,7 +294,7 @@ async fn process_pdf(
     }
 
     let matched = hit.as_ref().map(|hit| hit.template);
-    let mut sidecar = sidecar_for(matched, &extracted, &source_file);
+    let mut sidecar = sidecar_for(matched, extracted, &source_file);
 
     if let Some(template) = matched {
         match split_for_template(path, template).await {
@@ -436,8 +436,6 @@ async fn main() -> Result<()> {
         if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-                current.insert(path.clone());
-
                 if is_pdf(&path) && !seen.contains(&path) {
                     process_pdf(
                         &path,
@@ -449,6 +447,7 @@ async fn main() -> Result<()> {
                     )
                     .await;
                 }
+                current.insert(path);
             }
         }
 

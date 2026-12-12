@@ -111,6 +111,7 @@
   let queueHeight = QUEUE_DEFAULT;
   let fieldsWidth = FIELDS_DEFAULT;
   let previewRender = 0;
+  let previewWidth = 0;
   let activeField = '';
   let hoveredField = '';
   let lastSelectedDoc = '';
@@ -377,10 +378,25 @@
     if (nextFields !== fieldsWidth) fieldsWidth = nextFields;
   }
 
+  function previewPaneWidth() {
+    return document.querySelector('[data-preview-pane]')?.clientWidth || 0;
+  }
+
+  function redrawPreview() {
+    previewRender += 1;
+    tick().then(() => {
+      const next = previewPaneWidth();
+      if (next) previewWidth = next;
+    });
+  }
+
   function schedulePreviewRedraw() {
     if (redrawTimer) clearTimeout(redrawTimer);
     redrawTimer = setTimeout(() => {
-      previewRender += 1;
+      const next = previewPaneWidth();
+      if (!next || next === previewWidth) return;
+      previewWidth = next;
+      redrawPreview();
     }, 180);
   }
 
@@ -460,7 +476,7 @@
     if (kind === 'panel') {
       preferredPanel = panelWidth;
       writeStored(STORAGE.panel, panelWidth);
-      previewRender += 1;
+      redrawPreview();
     }
     if (kind === 'queue') {
       preferredQueue = queueHeight;
@@ -469,7 +485,7 @@
     if (kind === 'fields') {
       preferredFields = fieldsWidth;
       writeStored(STORAGE.fields, fieldsWidth);
-      previewRender += 1;
+      redrawPreview();
     }
     dragging = false;
   }
@@ -504,7 +520,7 @@
       panelWidth = resizePanel(panelWidth, delta, viewportWidth);
       preferredPanel = panelWidth;
       writeStored(STORAGE.panel, panelWidth);
-      previewRender += 1;
+      redrawPreview();
     } else if (kind === 'queue') {
       queueHeight = resizeFromBottom(queueHeight, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
       preferredQueue = queueHeight;
@@ -513,7 +529,7 @@
       fieldsWidth = resizeFields(fieldsWidth, delta, workspaceEl?.clientWidth || viewportWidth);
       preferredFields = fieldsWidth;
       writeStored(STORAGE.fields, fieldsWidth);
-      previewRender += 1;
+      redrawPreview();
     }
   }
 
@@ -541,7 +557,7 @@
       preferredPanel = PANEL_DEFAULT;
       writeStored(STORAGE.panel, preferredPanel);
       applyFit();
-      previewRender += 1;
+      redrawPreview();
     } else if (kind === 'queue') {
       preferredQueue = QUEUE_DEFAULT;
       writeStored(STORAGE.queue, preferredQueue);
@@ -550,7 +566,7 @@
       preferredFields = FIELDS_DEFAULT;
       writeStored(STORAGE.fields, preferredFields);
       applyFit();
-      previewRender += 1;
+      redrawPreview();
     }
   }
 
@@ -646,6 +662,9 @@
     preferredFields = readSize(readStored(STORAGE.fields), FIELDS_DEFAULT, FIELDS_MIN, 4000);
     layoutReady = true;
     applyFit();
+    tick().then(() => {
+      previewWidth = previewPaneWidth();
+    });
     if (visibleNotice) startNoticeTimer();
 
     const onResize = () => {
@@ -1037,7 +1056,7 @@
                 </td>
               </tr>
             {:else}
-              {#each pagedDocuments as doc}
+              {#each pagedDocuments as doc (doc.filename)}
                 {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
                 <tr
