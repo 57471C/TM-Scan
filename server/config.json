@@ -4,5 +4,6 @@
   "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
   "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
   "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
+  "base_directory": "",
   "poll_interval_secs": 30
 }

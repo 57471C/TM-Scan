@@ -10,6 +10,7 @@ import {
   runAdminOp
 } from '$lib/server/admin.js';
 import { SWP_API_DEFAULTS, SwpConfigError } from '$lib/swpApi.js';
+import { ShareConfigError, loadShareSettings, saveBaseDirectory } from '$lib/server/shareConfig.js';
 import { echoSwpField, loadSwpSettings, saveSwpConfig } from '$lib/server/swpApi.js';
 import { userFromCookies } from '$lib/server/users.js';
 
@@ -22,11 +23,15 @@ async function adminUser(cookies) {
 
 export async function load({ cookies }) {
   const user = await adminUser(cookies);
-  if (!user) return { forbidden: true, unlocked: false, status: '', log: '', swp: null, swpError: '' };
+  if (!user) {
+    return { forbidden: true, unlocked: false, status: '', log: '', swp: null, swpError: '', share: null };
+  }
   const unlocked = cookies.get(ADMIN_COOKIE) === ADMIN_COOKIE_VALUE;
-  if (!unlocked) return { forbidden: false, unlocked: false, status: '', log: '', swp: null, swpError: '' };
+  if (!unlocked) {
+    return { forbidden: false, unlocked: false, status: '', log: '', swp: null, swpError: '', share: null };
+  }
 
-  const swp = await loadSwpSettings();
+  const [swp, share] = await Promise.all([loadSwpSettings(), loadShareSettings()]);
   const [statusText, log] = await Promise.all([
     adminStatus().then(
       (text) => text,
@@ -40,7 +45,8 @@ export async function load({ cookies }) {
     status: statusText,
     log,
     swp: swp.config,
-    swpError: swp.error
+    swpError: swp.error,
+    share
   };
 }
 
@@ -88,6 +94,29 @@ export const actions = {
         op,
         error: cause?.message || 'Admin action failed',
         output: cause?.output || ''
+      });
+    }
+  },
+
+  saveShare: async ({ request, cookies }) => {
+    const user = await adminUser(cookies);
+    if (!user) return fail(403, { action: 'saveShare', error: 'Admin only' });
+    if (cookies.get(ADMIN_COOKIE) !== ADMIN_COOKIE_VALUE) {
+      return fail(401, { action: 'saveShare', error: 'Admin locked' });
+    }
+    const data = await request.formData();
+    const baseDirectory = String(data.get('baseDirectory') || '');
+    try {
+      const saved = await saveBaseDirectory(baseDirectory);
+      const share = await loadShareSettings();
+      return { action: 'saveShare', ok: true, baseDirectory: saved.baseDirectory, share };
+    } catch (cause) {
+      const known = cause instanceof ShareConfigError || cause?.name === 'ShareConfigError';
+      if (!known) console.error('Could not save the base directory');
+      return fail(known ? cause.status || 400 : 500, {
+        action: 'saveShare',
+        error: known ? cause.message : 'Could not save the base directory',
+        baseDirectory
       });
     }
   },

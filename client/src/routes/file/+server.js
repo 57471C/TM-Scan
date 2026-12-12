@@ -1,7 +1,8 @@
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { error } from '@sveltejs/kit';
-import { openPdf, shareRoot } from '$lib/server/share.js';
+import { activeShare } from '$lib/server/shareConfig.js';
+import { openPdf } from '$lib/server/share.js';
 import { userFromCookies } from '$lib/server/users.js';
 
 export async function GET({ url, cookies }) {
@@ -14,7 +15,7 @@ export async function GET({ url, cookies }) {
   if (!user) throw error(401, 'Login required');
 
   const opened = await openPdf(
-    shareRoot(),
+    await activeShare(),
     url.searchParams.get('folder') || '',
     url.searchParams.get('name') || '',
     user

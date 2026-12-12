@@ -18,6 +18,12 @@ pub struct Config {
     pub exceptions: PathBuf,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
+    /// Optional FileHold share. When this is an absolute path and `input`,
+    /// `review`, `exceptions`, and `output` exist under it, those replace
+    /// intake, review, exceptions, and processed. Templates stay as configured
+    /// unless `{base}/templates` is also a directory. Empty keeps the JSON paths.
+    #[serde(default)]
+    pub base_directory: String,
 }
 
 impl Config {
@@ -41,9 +47,40 @@ impl Config {
 
     /// Fill paths that the JSON left out. An empty `exceptions` value uses the
     /// same parent directory as intake, so the default stays on that share.
+    /// A set FileHold base replaces those folders only when its subfolders exist.
     fn apply_defaults(&mut self) {
         if self.exceptions.as_os_str().is_empty() {
             self.exceptions = default_exceptions_dir(&self.intake);
+        }
+        self.apply_base_directory();
+    }
+
+    fn apply_base_directory(&mut self) {
+        let Some(base) = filehold_base(&self.base_directory) else {
+            return;
+        };
+        let intake = base.join("input");
+        let review = base.join("review");
+        let exceptions = base.join("exceptions");
+        let processed = base.join("output");
+        if !is_directory(&intake)
+            || !is_directory(&review)
+            || !is_directory(&exceptions)
+            || !is_directory(&processed)
+        {
+            tracing::warn!(
+                "FileHold base directory {} is set but input, review, exceptions, or output is missing; keeping configured paths",
+                base.display()
+            );
+            return;
+        }
+        self.intake = intake;
+        self.review = review;
+        self.exceptions = exceptions;
+        self.processed = processed;
+        let templates = base.join("templates");
+        if is_directory(&templates) {
+            self.templates = templates;
         }
     }
 
@@ -59,6 +96,30 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A relative base is ignored so the client and the server do not resolve it
+/// against different working directories.
+fn filehold_base(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        tracing::warn!(
+            "FileHold base directory {} is not absolute; keeping configured paths",
+            trimmed
+        );
+        return None;
+    }
+    Some(path)
+}
+
+fn is_directory(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
 }
 
 fn default_exceptions_dir(intake: &Path) -> PathBuf {
@@ -271,5 +332,135 @@ mod tests {
             // Root and some capability sets ignore directory mode bits.
             Ok(()) => {}
         }
+    }
+
+    fn config_with_base(base: &Path) -> Config {
+        serde_json::from_value(serde_json::json!({
+            "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+            "review": "/mnt/k_drive/Temp/TM-Scan/review",
+            "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+            "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
+            "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
+            "base_directory": base.display().to_string()
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn omitted_base_directory_keeps_configured_paths() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{
+                "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+                "review": "/mnt/k_drive/Temp/TM-Scan/review",
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+                "templates": "/mnt/k_drive/Temp/TM-Scan/templates"
+            }"#,
+        )
+        .unwrap();
+        assert!(cfg.base_directory.is_empty());
+        cfg.apply_defaults();
+        assert_eq!(
+            cfg.intake,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/intake")
+        );
+        assert_eq!(
+            cfg.processed,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/processed")
+        );
+        assert_eq!(
+            cfg.templates,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
+        );
+    }
+
+    #[test]
+    fn blank_or_relative_base_directory_keeps_configured_paths() {
+        for base in ["  ", "filehold"] {
+            let mut cfg: Config = serde_json::from_value(serde_json::json!({
+                "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+                "review": "/mnt/k_drive/Temp/TM-Scan/review",
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+                "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
+                "base_directory": base
+            }))
+            .unwrap();
+            cfg.apply_defaults();
+            assert_eq!(
+                cfg.intake,
+                PathBuf::from("/mnt/k_drive/Temp/TM-Scan/intake")
+            );
+            assert_eq!(
+                cfg.exceptions,
+                PathBuf::from("/mnt/k_drive/Temp/TM-Scan/exceptions")
+            );
+            assert_eq!(
+                cfg.processed,
+                PathBuf::from("/mnt/k_drive/Temp/TM-Scan/processed")
+            );
+        }
+    }
+
+    #[test]
+    fn base_directory_is_ignored_when_a_subfolder_is_not_a_directory() {
+        let base = scratch_dir();
+        for name in ["input", "review", "exceptions"] {
+            fs::create_dir(base.join(name)).unwrap();
+        }
+        fs::write(base.join("output"), b"not a directory").unwrap();
+        let mut cfg = config_with_base(&base);
+        cfg.apply_defaults();
+        assert_eq!(
+            cfg.intake,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/intake")
+        );
+        assert_eq!(
+            cfg.review,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/review")
+        );
+        assert_eq!(
+            cfg.processed,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/processed")
+        );
+        assert_eq!(
+            cfg.exceptions,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/exceptions")
+        );
+        assert_eq!(
+            cfg.templates,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn base_directory_maps_input_and_output_and_keeps_local_templates() {
+        let base = scratch_dir();
+        for name in ["input", "review", "exceptions", "output"] {
+            fs::create_dir(base.join(name)).unwrap();
+        }
+        let mut cfg = config_with_base(&base);
+        cfg.apply_defaults();
+        assert_eq!(cfg.intake, base.join("input"));
+        assert_eq!(cfg.review, base.join("review"));
+        assert_eq!(cfg.exceptions, base.join("exceptions"));
+        assert_eq!(cfg.processed, base.join("output"));
+        assert_eq!(
+            cfg.templates,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn base_directory_uses_templates_when_that_folder_is_present() {
+        let base = scratch_dir();
+        for name in ["input", "review", "exceptions", "output", "templates"] {
+            fs::create_dir(base.join(name)).unwrap();
+        }
+        let mut cfg = config_with_base(&base);
+        cfg.apply_defaults();
+        assert_eq!(cfg.templates, base.join("templates"));
+        assert_eq!(cfg.processed, base.join("output"));
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -388,13 +388,16 @@ async fn main() -> Result<()> {
     let cfg = config::Config::load()?;
     let templates = template::load_templates(&cfg.templates)?;
 
+    let base = cfg.base_directory.trim();
+    let base_label = if base.is_empty() { "(unset)" } else { base };
     tracing::info!(
-        "Config paths: intake={} review={} processed={} exceptions={} templates={}",
+        "Config paths: intake={} review={} processed={} exceptions={} templates={} base={}",
         cfg.intake.display(),
         cfg.review.display(),
         cfg.processed.display(),
         cfg.exceptions.display(),
-        cfg.templates.display()
+        cfg.templates.display(),
+        base_label
     );
     tracing::info!(
         "{} templates loaded; poll interval {}s",

@@ -453,3 +453,50 @@ test('visible documents keep swp ids and hide other templates', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('a FileHold share map reads input as intake and output as processed', async () => {
+  const base = await mkdtemp(path.join(tmpdir(), 'tm-scan-filehold-'));
+  const localTemplates = path.join(base, 'local-templates');
+  const share = {
+    root: base,
+    intake: path.join(base, 'input'),
+    review: path.join(base, 'review'),
+    exceptions: path.join(base, 'exceptions'),
+    processed: path.join(base, 'output'),
+    templates: localTemplates
+  };
+  try {
+    for (const dir of [share.intake, share.review, share.exceptions, share.processed, localTemplates]) {
+      await mkdir(dir);
+    }
+    await writeFile(path.join(localTemplates, 'swp.json'), `${JSON.stringify(swpTemplate, null, 2)}\n`);
+    await writeFile(path.join(share.intake, 'waiting.pdf'), '%PDF-1.4 intake\n');
+    await writeFile(path.join(share.review, 'scan.pdf'), '%PDF-1.4\n');
+    await writeFile(
+      path.join(share.review, 'scan.json'),
+      `${JSON.stringify(sidecar({ source_file: 'scan.pdf' }), null, 2)}\n`
+    );
+
+    const listed = await loadWorkspace(share, 'intake', admin);
+    assert.equal(listed.root, base);
+    assert.deepEqual(listed.documents.map((doc) => doc.filename), ['waiting.pdf']);
+    assert.equal(listed.folders.find((folder) => folder.id === 'review').count, 1);
+
+    const opened = await openPdf(share, 'intake', 'waiting.pdf', admin);
+    assert.equal(opened.filename, 'waiting.pdf');
+
+    const approved = await approveDocument({
+      root: share,
+      filename: 'scan.pdf',
+      edits: { swpd: '20261012', doc_id: '469', staff_id: '1426' },
+      user: admin
+    });
+    assert.equal(approved.filename, 'scan.pdf');
+    assert.equal(await readFile(path.join(share.processed, 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+    await assert.rejects(readFile(path.join(share.review, 'scan.pdf')));
+    const csv = await readFile(path.join(localTemplates, '..', 'processed', 'swp.csv'), 'utf8');
+    assert.match(csv, /1426/);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});

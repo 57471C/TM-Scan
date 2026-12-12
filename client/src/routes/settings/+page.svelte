@@ -29,6 +29,7 @@
 
   let pending = '';
   let saving = false;
+  let savingShare = false;
 
   $: unlockError = form?.action === 'unlockAdmin' ? form.error : '';
   $: actionResult = form?.action === 'adminControl' ? form : null;
@@ -43,6 +44,31 @@
     form?.action === 'saveSwp' && form.ok !== true && typeof form.staffEndpoint === 'string'
       ? form.staffEndpoint
       : data.swp?.staffEndpoint || '';
+  $: shareMessage =
+    form?.action === 'saveShare' ? (form.ok ? 'Saved the base directory.' : form.error || 'Could not save') : '';
+  $: shareMessageBad = form?.action === 'saveShare' && !form.ok;
+  $: savedShare = form?.action === 'saveShare' && form.ok === true && form.share ? form.share : data.share;
+  $: baseDirectory =
+    form?.action === 'saveShare' && form.ok !== true && typeof form.baseDirectory === 'string'
+      ? form.baseDirectory
+      : savedShare?.baseDirectory || '';
+  $: shareState = describeShare(savedShare);
+
+  function describeShare(share) {
+    if (!share) return '';
+    if (share.error) return share.error;
+    if (!share.baseDirectory) return 'Blank, so the paths in config.json stay in use.';
+    if (share.baseAbsolute === false) {
+      return 'Base directory must be an absolute path, so the config.json paths stay in use.';
+    }
+    if (share.usingBase && share.templatesFromBase) {
+      return 'input, review, exceptions, output, and templates are present, so those folders are used.';
+    }
+    if (share.usingBase) {
+      return 'input, review, exceptions, and output are present. Templates stay on the configured path.';
+    }
+    return 'Saved, but input, review, exceptions, or output is missing, so the config.json paths stay in use.';
+  }
 
   function track(op) {
     pending = op;
@@ -86,7 +112,7 @@
       >
         <h2 class="type-section-title">Admin password</h2>
         <p class="text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-          Unlock settings to manage the server and the SWP API.
+          Unlock settings to manage the server, the FileHold share, and the SWP API.
         </p>
         <label class="block text-xs font-medium text-zinc-700 dark:text-zinc-300" for="admin-password">Password</label>
         <input
@@ -151,6 +177,57 @@
           </div>
         </div>
       </section>
+
+      <form
+        class="space-y-4 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
+        method="POST"
+        action="?/saveShare"
+        data-share-base
+        use:enhance={() => {
+          savingShare = true;
+          return async ({ update }) => {
+            await update();
+            savingShare = false;
+          };
+        }}
+      >
+        <div>
+          <h2 class="type-section-title">FileHold</h2>
+          <p class="mt-1 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
+            Base directory for the FileHold share. Leave this blank to keep the intake, review, exceptions, processed, and templates paths in config.json.
+          </p>
+        </div>
+        {#if shareMessage}
+          <p class="motion-banner text-sm {shareMessageBad ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-800 dark:text-emerald-300'}" role="status" data-share-save>
+            {shareMessage}
+          </p>
+        {/if}
+        <label class="block text-xs font-medium text-zinc-700 dark:text-zinc-300" for="share-base-directory">
+          Base directory
+          <input
+            id="share-base-directory"
+            class="motion-surface mt-1 block w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 font-mono text-sm font-normal text-zinc-900 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            name="baseDirectory"
+            autocomplete="off"
+            spellcheck="false"
+            value={baseDirectory}
+            placeholder="Leave blank to keep config.json paths"
+            data-share-base-directory
+          />
+        </label>
+        <p class="text-xs leading-5 text-zinc-500">
+          When this directory is set and input, review, exceptions, and output exist inside it, intake uses input and processed uses output. Templates stay on the configured path unless this directory also contains templates. The review app picks this up on refresh. The scanner uses it after the next release build and restart.
+        </p>
+        <p class="text-xs leading-5 text-zinc-500" data-share-base-state>{shareState}</p>
+        <button
+          class="motion-btn btn-tactile rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-60"
+          type="submit"
+          data-share-save-button
+          disabled={savingShare}
+        >
+          {savingShare ? 'Saving…' : 'Save'}
+        </button>
+      </form>
 
       <form
         class="space-y-4 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
