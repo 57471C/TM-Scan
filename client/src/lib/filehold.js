@@ -235,15 +235,26 @@ function usableSchema(value) {
  * @param {Date} now
  */
 function metadataJson(template, sidecar, now) {
-  const raw = template?.filehold?.metadataFields;
-  if (!Array.isArray(raw) || raw.length === 0) return null;
   /** @type {Record<string, string>} */
   const pairs = {};
-  for (const field of raw) {
-    const name = text(field?.name);
-    if (!name || name.length > 80 || /[\u0000-\u001f]/.test(name)) continue;
-    const value = typeof field?.value === 'string' ? field.value : '';
-    pairs[name] = expandOutputValue(value, sidecar, now);
+  const extracted = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
+  for (const name of Object.keys(extracted).sort()) {
+    const key = text(name);
+    if (!key || /[\u0000-\u001f]/.test(key) || Object.prototype.hasOwnProperty.call(pairs, key)) continue;
+    const value = extracted[name]?.value;
+    if (value == null) continue;
+    const stored = String(value).trim();
+    if (!stored) continue;
+    pairs[key] = stored;
+  }
+  const raw = template?.filehold?.metadataFields;
+  if (Array.isArray(raw)) {
+    for (const field of raw) {
+      const name = text(field?.name);
+      if (!name || /[\u0000-\u001f]/.test(name) || Object.prototype.hasOwnProperty.call(pairs, name)) continue;
+      const value = typeof field?.value === 'string' ? field.value : '';
+      pairs[name] = expandOutputValue(value, sidecar, now);
+    }
   }
   if (Object.keys(pairs).length === 0) return null;
   return JSON.stringify(pairs);

@@ -12,7 +12,7 @@
 - Client Vite config must keep `server.host: true` and `allowedHosts: ['marker', 'localhost']` so it works over VPN.
 - Templates are JSON files on the share. Classification is by sticker tag (e.g. `SWPD:`).
 - OCR fallback is currently disabled. Only the PDF text layer is used.
-- Low-confidence or incomplete matches go to `review/`. Unmatched go to `exceptions/`. Full matches, and approved SWP documents, go to `processed/`. The poll posts a configured FileHold template from there. Success moves the PDF and sidecar to `archive/`. A non-2xx response or a timeout stays in `processed/` and is retried. SWP always requires review. Approve moves it to `processed/` and does not call FileHold itself.
+- Low-confidence or incomplete matches go to `review/`. Unmatched go to `exceptions/`. Full matches, and approved SWP documents, go to `processed/`. The poll posts a configured FileHold template from there, with the extracted fields in the metadata form field. Success moves the PDF and sidecar JSON to `{base}/archive` (or the configured `archive/` when no base is set). A non-2xx response or a timeout stays in `processed/` and is retried. Each poll deletes archive files older than 10 days. SWP always requires review. Approve moves it to `processed/` and does not call FileHold itself.
 
 ## Settings
 

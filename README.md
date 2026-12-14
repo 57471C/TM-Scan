@@ -20,7 +20,7 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
   review/          ← low-confidence items land here
   exceptions/      ← unmatched PDFs land here
   processed/       ← accepted documents waiting to be sent
-  archive/         ← documents FileHold has accepted
+  archive/         ← documents FileHold has accepted (kept 10 days; `{base}/archive` when a base is set)
   templates/       ← JSON template definitions
 ```
 

@@ -12,7 +12,8 @@ pub struct Config {
     pub intake: PathBuf,
     pub review: PathBuf,
     pub processed: PathBuf,
-    /// Sent FileHold documents land here. Omitted or empty means `<processed parent>/archive`.
+    /// Sent FileHold documents land here. A FileHold base uses `{base}/archive`.
+    /// Omitted or empty, with no base, means `<processed parent>/archive`.
     #[serde(default)]
     pub archive: PathBuf,
     pub templates: PathBuf,
@@ -55,9 +56,8 @@ impl Config {
         if self.exceptions.as_os_str().is_empty() {
             self.exceptions = default_exceptions_dir(&self.intake);
         }
-        let archive_set = !self.archive.as_os_str().is_empty();
         self.apply_base_directory();
-        if !archive_set {
+        if self.archive.as_os_str().is_empty() {
             self.archive = default_archive_dir(&self.processed);
         }
     }
@@ -85,6 +85,16 @@ impl Config {
         self.review = review;
         self.exceptions = exceptions;
         self.processed = processed;
+        // Sent documents always land in {base}/archive, even when config.json
+        // names a different archive directory.
+        self.archive = base.join("archive");
+        if let Err(err) = std::fs::create_dir_all(&self.archive) {
+            tracing::error!(
+                "Could not create FileHold archive {}: {}",
+                self.archive.display(),
+                err
+            );
+        }
         let templates = base.join("templates");
         if is_directory(&templates) {
             self.templates = templates;
@@ -464,10 +474,34 @@ mod tests {
         assert_eq!(cfg.exceptions, base.join("exceptions"));
         assert_eq!(cfg.processed, base.join("output"));
         assert_eq!(cfg.archive, base.join("archive"));
+        assert!(cfg.archive.is_dir());
         assert_eq!(
             cfg.templates,
             PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn base_directory_archive_replaces_an_explicit_archive_path() {
+        let base = scratch_dir();
+        for name in ["input", "review", "exceptions", "output"] {
+            fs::create_dir(base.join(name)).unwrap();
+        }
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+            "review": "/mnt/k_drive/Temp/TM-Scan/review",
+            "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+            "archive": "/custom/archive",
+            "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
+            "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
+            "base_directory": base.display().to_string()
+        }))
+        .unwrap();
+        cfg.apply_defaults();
+        assert_eq!(cfg.processed, base.join("output"));
+        assert_eq!(cfg.archive, base.join("archive"));
+        assert!(cfg.archive.is_dir());
         let _ = fs::remove_dir_all(&base);
     }
 

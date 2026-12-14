@@ -547,8 +547,75 @@ async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
         if err.kind() != std::io::ErrorKind::NotFound {
             tracing::error!("CSV move failed {:?} -> {:?}: {}", src_csv, dest_csv, err);
         }
+    } else {
+        stamp_archived(&dest_csv);
     }
+    stamp_archived(&dest_pdf);
+    stamp_archived(&dest_json);
+    tracing::info!(
+        "Moved PDF {:?} and sidecar {:?} to {}",
+        dest_pdf,
+        dest_json,
+        archive_dir.display()
+    );
     Ok(())
+}
+
+fn stamp_archived(path: &Path) {
+    let file = match std::fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!("Could not stamp {:?}: {}", path, err);
+            return;
+        }
+    };
+    if let Err(err) = file.set_modified(std::time::SystemTime::now()) {
+        tracing::warn!("Could not stamp {:?}: {}", path, err);
+    }
+}
+
+const ARCHIVE_KEEP: Duration = Duration::from_secs(10 * 24 * 60 * 60);
+
+/// Delete files in archive whose modified time is older than 10 days.
+/// The clock starts when the send moves them here.
+async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
+    let Some(cutoff) = now.checked_sub(ARCHIVE_KEEP) else {
+        return;
+    };
+    let mut entries = match tokio::fs::read_dir(archive).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::error!("Could not read archive {}: {}", archive.display(), err);
+            return;
+        }
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let meta = match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::error!("Could not read {:?}: {}", path, err);
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        let modified = match meta.modified() {
+            Ok(modified) => modified,
+            Err(err) => {
+                tracing::error!("Could not read the age of {:?}: {}", path, err);
+                continue;
+            }
+        };
+        if modified >= cutoff {
+            continue;
+        }
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => tracing::info!("Deleted archived file older than 10 days: {:?}", path),
+            Err(err) => tracing::error!("Could not delete {:?}: {}", path, err),
+        }
+    }
 }
 
 #[tokio::main]
@@ -597,6 +664,7 @@ async fn main() -> Result<()> {
         }
     }
     send_processed(&cfg.processed, &cfg.archive, &templates).await;
+    purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
@@ -623,6 +691,7 @@ async fn main() -> Result<()> {
 
         seen = current;
         send_processed(&cfg.processed, &cfg.archive, &templates).await;
+        purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
     }
 }
 
@@ -822,7 +891,9 @@ mod tests {
         super::send_processed_with(&processed, &archive, &[load_template("AccountsAP.json")], &upload).await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         assert!(!processed.join("BAYFORD-500560.PDF").exists());
+        assert!(!processed.join("BAYFORD-500560.json").exists());
         assert!(archive.join("BAYFORD-500560.PDF").exists());
+        assert!(archive.join("BAYFORD-500560.json").exists());
         let saved: super::template::ReviewSidecar =
             serde_json::from_slice(&std::fs::read(archive.join("BAYFORD-500560.json")).unwrap()).unwrap();
         assert!(saved.filehold_sent);
@@ -869,7 +940,9 @@ mod tests {
         super::send_processed_with(&processed, &archive, &[load_template("AccountsAP.json")], &upload).await;
         assert_eq!(*upload.calls.lock().unwrap(), 0);
         assert!(archive.join("BAYFORD-500560.PDF").exists());
+        assert!(archive.join("BAYFORD-500560.json").exists());
         assert!(!processed.join("BAYFORD-500560.PDF").exists());
+        assert!(!processed.join("BAYFORD-500560.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -889,6 +962,29 @@ mod tests {
         assert_eq!(*upload.calls.lock().unwrap(), 0);
         assert!(processed.join("form.pdf").exists());
         assert!(!archive.join("form.pdf").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn archive_files_older_than_ten_days_are_deleted() {
+        let root = scratch("purge");
+        let archive = root.join("archive");
+        let old_pdf = archive.join("old.pdf");
+        let old_json = archive.join("old.json");
+        let fresh = archive.join("fresh.pdf");
+        std::fs::write(&old_pdf, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&old_json, b"{}\n").unwrap();
+        std::fs::write(&fresh, b"%PDF-1.4\n").unwrap();
+        std::fs::create_dir(archive.join("keep-dir")).unwrap();
+        let now = std::time::SystemTime::now();
+        let old = now - std::time::Duration::from_secs(10 * 24 * 60 * 60 + 60);
+        std::fs::File::open(&old_pdf).unwrap().set_modified(old).unwrap();
+        std::fs::File::open(&old_json).unwrap().set_modified(old).unwrap();
+        super::purge_archive(&archive, now).await;
+        assert!(!old_pdf.exists());
+        assert!(!old_json.exists());
+        assert!(fresh.exists());
+        assert!(archive.join("keep-dir").is_dir());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

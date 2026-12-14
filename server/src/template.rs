@@ -586,7 +586,8 @@ pub(crate) struct FileHoldParts {
     pub metadata: Option<String>,
 }
 
-/// Expanded FileHold form values. `metadata` is omitted when the template lists none.
+/// Expanded FileHold form values. `metadata` is the extracted fields plus the
+/// template's FileHold fields, and is omitted when both are empty.
 pub(crate) fn prepare_filehold(
     template: &Template,
     sidecar: &ReviewSidecar,
@@ -675,27 +676,52 @@ fn usable_schema(value: &str) -> bool {
 }
 
 fn metadata_json(template: &Template, sidecar: &ReviewSidecar) -> Option<String> {
-    let mut body = String::from("{");
-    let mut count = 0usize;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut seen: BTreeMap<String, ()> = BTreeMap::new();
+    let mut extracted: Vec<(String, String)> = Vec::new();
+    for (name, field) in &sidecar.fields {
+        let name = name.trim();
+        if !usable_meta_name(name) {
+            continue;
+        }
+        let Some(value) = field.value.as_deref().map(str::trim) else {
+            continue;
+        };
+        if value.is_empty() || seen.contains_key(name) {
+            continue;
+        }
+        seen.insert(name.to_string(), ());
+        extracted.push((name.to_string(), value.to_string()));
+    }
+    extracted.sort_by(|left, right| left.0.cmp(&right.0));
+    pairs.append(&mut extracted);
     for field in &template.filehold.metadata_fields {
         let name = field.name.trim();
-        if name.is_empty() || name.chars().any(|ch| ch.is_control()) {
+        if !usable_meta_name(name) || seen.contains_key(name) {
             continue;
         }
         let value = expand_output_value(&field.value, sidecar);
-        if count > 0 {
+        seen.insert(name.to_string(), ());
+        pairs.push((name.to_string(), value));
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut body = String::from("{");
+    for (index, (name, value)) in pairs.iter().enumerate() {
+        if index > 0 {
             body.push(',');
         }
         body.push_str(&serde_json::to_string(name).ok()?);
         body.push(':');
-        body.push_str(&serde_json::to_string(&value).ok()?);
-        count += 1;
-    }
-    if count == 0 {
-        return None;
+        body.push_str(&serde_json::to_string(value).ok()?);
     }
     body.push('}');
     Some(body)
+}
+
+fn usable_meta_name(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|ch| ch.is_control())
 }
 
 /// API values are notes. They must not change match status or confidence.
@@ -1780,7 +1806,7 @@ mod tests {
             "Human Resources/Scanned Personnel Records/4130"
         );
         let metadata = format!(
-            "{{\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"Document Description\":\"{stem}\",\"Employee Number\":\"4130\",\"Employee Name\":\"Alistar Tovio\",\"Work Area\":\"Steel Proc (PRO)\",\"FileDate\":\"07/12/2026\"}}"
+            "{{\"DocName\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"EmployeeName\":\"Alistar Tovio\",\"WorkArea\":\"Steel Proc (PRO)\",\"doc_id\":\"469\",\"staff_id\":\"4130\",\"swpd\":\"20261207\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"Document Description\":\"{stem}\",\"Employee Number\":\"4130\",\"Employee Name\":\"Alistar Tovio\",\"Work Area\":\"Steel Proc (PRO)\",\"FileDate\":\"07/12/2026\"}}"
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("2026-12-07"));
@@ -1819,7 +1845,7 @@ mod tests {
         assert_eq!(parts.schema_name, "ScanAccounts");
         assert_eq!(parts.folder_path, "A Triple M/Scanned Files/Accounts");
         let metadata = format!(
-            "{{\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
+            "{{\"DocName\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"order\":\"500560\",\"swpd\":\"20261207\",\"vendor\":\"BAYFORD\",\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
             today_ddmmyyyy()
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
@@ -1854,7 +1880,7 @@ mod tests {
         let parts = prepare_filehold(&template, &sidecar).unwrap();
         assert_eq!(
             parts.metadata.as_deref(),
-            Some("{\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
+            Some("{\"DocName\":\"Bend, \\\"press\\\"\",\"order\":\"500560\",\"swpd\":\"20260229\",\"vendor\":\"BAYFORD\",\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
         );
         assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
 

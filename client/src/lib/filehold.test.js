@@ -48,7 +48,7 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   assert.equal(request.folderPath, 'Human Resources/Scanned Personnel Records/4130');
   assert.equal(
     request.metadata,
-    `{"Document Group":"WHS Training","Key Word Search":"${stem}","Document Description":"${stem}","Employee Number":"4130","Employee Name":"Alistar Tovio","Work Area":"Steel Proc (PRO)","FileDate":"07/12/2026"}`
+    `{"DocName":"SWP-PRO - Shuz Tung Mandrel Benders","EmployeeName":"Alistar Tovio","WorkArea":"Steel Proc (PRO)","doc_id":"469","staff_id":"4130","swpd":"20261207","Document Group":"WHS Training","Key Word Search":"${stem}","Document Description":"${stem}","Employee Number":"4130","Employee Name":"Alistar Tovio","Work Area":"Steel Proc (PRO)","FileDate":"07/12/2026"}`
   );
   assert.equal(fileholdRequest(swp, sidecar({ swpd: '20261207', staff_id: '4130' })).ok, false);
   assert.equal(stickerFileDates('20260229'), null);
@@ -76,7 +76,10 @@ test('AccountsAP metadata omits nothing that is listed and skips an empty list',
   );
   assert.equal(request.documentName, 'BAYFORD-500560');
   assert.equal(request.archiveName, 'BAYFORD-500560.PDF');
-  assert.equal(request.metadata, '{"Key Word Search":"BAYFORD","FileDate":"14/12/2026"}');
+  assert.equal(
+    request.metadata,
+    '{"order":"500560","swpd":"20261207","vendor":"BAYFORD","Key Word Search":"BAYFORD","FileDate":"14/12/2026"}'
+  );
   const bare = fileholdRequest(
     {
       id: 'staff-form',
@@ -108,7 +111,7 @@ test('metadata JSON escapes quotes and a bad sticker date is blank', () => {
   );
   assert.equal(
     request.metadata,
-    '{"Document Description":"Bend, \\"press\\"","FileDate":"","Import":"keep {PDFfilename}"}'
+    '{"DocName":"Bend, \\"press\\"","order":"500560","swpd":"20260229","vendor":"BAYFORD","Document Description":"Bend, \\"press\\"","FileDate":"","Import":"keep {PDFfilename}"}'
   );
 });
 

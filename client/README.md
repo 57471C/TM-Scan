@@ -51,7 +51,7 @@ The file is seeded with username `admin`, password `admin`, and `templates: ["*"
 
 ## Approve
 
-Approving a document in `review` writes the edited field values into the sidecar and moves the PDF and sidecar to `processed`. It does not call FileHold. The scan server posts processed PDFs on its poll and moves accepted ones to `archive/`. A failed upload stays in `processed` and is retried. Required template fields must be filled in. A FileHold template also needs a usable document name before approve will move it. Approve is not offered for the other folders.
+Approving a document in `review` writes the edited field values into the sidecar and moves the PDF and sidecar to `processed`. It does not call FileHold. The scan server posts processed PDFs on its poll, including the extracted fields as metadata, and moves the accepted PDF and sidecar JSON to `{base}/archive` (or the configured `archive/` folder). A failed upload stays in `processed` and is retried. Archive files older than 10 days are deleted on each poll. Required template fields must be filled in. A FileHold template also needs a usable document name before approve will move it. Approve is not offered for the other folders.
 
 ## Tests
 
