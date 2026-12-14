@@ -24,7 +24,15 @@ const swpTemplate = {
     { name: 'doc_id', required: true },
     { name: 'staff_id', required: true }
   ],
-  output: { type: 'csv', path: '../processed/swp.csv' }
+  output: { rename: '{StaffID}-{DocName}-{ddmmyyyy}.pdf' },
+  filehold: {
+    folderPath: 'Human Resources/Scanned Personnel Records/{StaffID}',
+    schemaName: 'HR-WHS',
+    metadataFields: [
+      { name: 'Employee Number', value: '{StaffID}' },
+      { name: 'FileDate', value: '{dd/mm/yyyy}' }
+    ]
+  }
 };
 
 const admin = { username: 'admin', templates: ['*'], admin: true };
@@ -39,7 +47,8 @@ function sidecar(overrides = {}) {
     fields: {
       swpd: { value: '20261012', confidence: 1 },
       doc_id: { value: null, confidence: 0 },
-      staff_id: { value: '1426', confidence: 1 }
+      staff_id: { value: '1426', confidence: 1 },
+      DocName: { value: 'Procedure', confidence: 1 }
     },
     overall_confidence: 0.66,
     source_file: 'scan.pdf',
@@ -106,42 +115,53 @@ test('workspace lists visible pdfs and hides other templates', async () => {
   }
 });
 
-test('approve moves the pdf and sidecar and appends one csv row', async () => {
+test('approve posts the pdf to FileHold and then archives it', async () => {
   const root = await makeShare();
   try {
     await putReview(root, 'scan.pdf', sidecar());
     const now = new Date('2026-12-08T12:30:00.000Z');
+    const calls = [];
+    const upload = async (request) => {
+      calls.push(request);
+      assert.equal(await readFile(request.pdfPath, 'utf8'), '%PDF-1.4\n');
+      return { ok: true };
+    };
     const result = await approveDocument({
       root,
       filename: 'scan.pdf',
       user: swpUser,
       edits: { doc_id: '32', swpd: '20261012', staff_id: '1426' },
-      now
+      now,
+      upload
     });
-    assert.equal(result.csvWritten, true);
+    assert.equal(result.filed, true);
+    assert.equal(result.filename, '1426-Procedure-12102026.pdf');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].folderPath, 'Human Resources/Scanned Personnel Records/1426');
+    assert.equal(calls[0].schemaName, 'HR-WHS');
+    assert.equal(calls[0].documentName, '1426-Procedure-12102026');
+    assert.equal(calls[0].archiveName, '1426-Procedure-12102026.pdf');
+    assert.equal(calls[0].metadata, '{"Employee Number":"1426","FileDate":"12/10/2026"}');
     await assert.rejects(readFile(path.join(root, 'review', 'scan.pdf')));
-    const saved = JSON.parse(await readFile(path.join(root, 'processed', 'scan.json'), 'utf8'));
+    const saved = JSON.parse(await readFile(path.join(root, 'processed', '1426-Procedure-12102026.json'), 'utf8'));
     assert.equal(saved.status, 'approved');
     assert.equal(saved.fields.doc_id.value, '32');
     assert.equal(saved.processed_at, '2026-12-08T12:30:00.000Z');
-    assert.equal(await readFile(path.join(root, 'processed', 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
-    assert.equal(
-      await readFile(path.join(root, 'processed', 'swp.csv'), 'utf8'),
-      'swpd,doc_id,staff_id\n20261012,32,1426\n'
-    );
+    assert.equal(saved.filehold_error, undefined);
+    assert.equal(await readFile(path.join(root, 'processed', '1426-Procedure-12102026.pdf'), 'utf8'), '%PDF-1.4\n');
+    await assert.rejects(readFile(path.join(root, 'processed', 'swp.csv')));
 
     await putReview(root, 'second.pdf', sidecar({ source_file: 'second.pdf' }));
-    await approveDocument({
+    const second = await approveDocument({
       root,
       filename: 'second.pdf',
       user: admin,
       edits: { doc_id: '7', swpd: '20261013', staff_id: '99' },
-      now
+      now,
+      upload: async () => ({ ok: true })
     });
-    assert.equal(
-      await readFile(path.join(root, 'processed', 'swp.csv'), 'utf8'),
-      'swpd,doc_id,staff_id\n20261012,32,1426\n20261013,7,99\n'
-    );
+    assert.equal(second.filename, '99-Procedure-13102026.pdf');
+    await assert.rejects(readFile(path.join(root, 'processed', 'swp.csv')));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -178,26 +198,28 @@ test('approve rejects an empty required field and a user who cannot see the docu
   }
 });
 
-test('a failed csv append puts the review files back', async () => {
+test('a failed FileHold upload leaves the document in review and stores the error', async () => {
   const root = await makeShare();
   try {
     await putReview(root, 'scan.pdf', sidecar());
-    await mkdir(path.join(root, 'processed', 'swp.csv'));
     await assert.rejects(
       approveDocument({
         root,
         filename: 'scan.pdf',
         user: admin,
         edits: { doc_id: '32' },
-        now: new Date('2026-12-08T12:30:00.000Z')
+        now: new Date('2026-12-08T12:30:00.000Z'),
+        upload: async () => ({ ok: false, error: 'FileHold upload failed (HTTP 500)' })
       }),
-      /CSV append failed/
+      /FileHold upload failed \(HTTP 500\)/
     );
     const restored = JSON.parse(await readFile(path.join(root, 'review', 'scan.json'), 'utf8'));
     assert.equal(restored.status, 'matched_incomplete');
+    assert.equal(restored.fields.doc_id.value, null);
+    assert.equal(restored.filehold_error, 'FileHold upload failed (HTTP 500)');
     assert.equal(await readFile(path.join(root, 'review', 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+    await assert.rejects(readFile(path.join(root, 'processed', '1426-Procedure-12102026.pdf')));
     await assert.rejects(readFile(path.join(root, 'processed', 'scan.pdf')));
-    await assert.rejects(readFile(path.join(root, 'processed', 'scan.json')));
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -218,7 +240,7 @@ test('admin can approve a document that has no template without writing a csv', 
       edits: {},
       now: new Date('2026-12-08T12:30:00.000Z')
     });
-    assert.equal(result.csvWritten, false);
+    assert.equal(result.filed, false);
     const saved = JSON.parse(await readFile(path.join(root, 'processed', 'loose.json'), 'utf8'));
     assert.equal(saved.status, 'approved');
     assert.equal(saved.template_id, null);
@@ -455,9 +477,12 @@ test('approve stores edited SWP API fields and skips a blank new one', async () 
         DocName: 'New name',
         EmployeeName: 'Ada',
         WorkArea: ''
-      }
+      },
+      upload: async () => ({ ok: true })
     });
-    const saved = JSON.parse(await readFile(path.join(root, 'processed', 'scan.json'), 'utf8'));
+    const saved = JSON.parse(
+      await readFile(path.join(root, 'processed', '1426-New name-12102026.json'), 'utf8')
+    );
     assert.equal(saved.fields.DocName.value, 'New name');
     assert.equal(saved.fields.EmployeeName.value, 'Ada');
     assert.equal(saved.fields.WorkArea, undefined);
@@ -526,13 +551,14 @@ test('a FileHold share map reads input as intake and output as processed', async
       root: share,
       filename: 'scan.pdf',
       edits: { swpd: '20261012', doc_id: '469', staff_id: '1426' },
-      user: admin
+      user: admin,
+      upload: async () => ({ ok: true })
     });
-    assert.equal(approved.filename, 'scan.pdf');
-    assert.equal(await readFile(path.join(share.processed, 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(approved.filed, true);
+    assert.equal(approved.filename, '1426-Procedure-12102026.pdf');
+    assert.equal(await readFile(path.join(share.processed, '1426-Procedure-12102026.pdf'), 'utf8'), '%PDF-1.4\n');
     await assert.rejects(readFile(path.join(share.review, 'scan.pdf')));
-    const csv = await readFile(path.join(localTemplates, '..', 'processed', 'swp.csv'), 'utf8');
-    assert.match(csv, /1426/);
+    await assert.rejects(readFile(path.join(base, 'processed', 'swp.csv')));
   } finally {
     await rm(base, { recursive: true, force: true });
   }

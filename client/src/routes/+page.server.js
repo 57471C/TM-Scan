@@ -57,10 +57,10 @@ function noticeFor(url, folder) {
   }
   const movedName = safePdfName(url.searchParams.get('moved') || '');
   if (!movedName) return null;
-  if (url.searchParams.get('csv') === '0') {
-    return `Approved ${movedName}. It is in processed. No CSV row was written because it has no template.`;
+  if (url.searchParams.get('filed') === '0') {
+    return `Approved ${movedName}. It is in processed.`;
   }
-  return `Approved ${movedName}. It is in processed and the CSV was updated.`;
+  return `Approved ${movedName}. It is in FileHold and in processed.`;
 }
 
 export async function load({ url, cookies }) {
@@ -139,7 +139,7 @@ export const actions = {
       const params = new URLSearchParams({
         folder: 'review',
         moved: result.filename,
-        csv: result.csvWritten ? '1' : '0'
+        filed: result.filed ? '1' : '0'
       });
       throw redirect(303, `/?${params.toString()}`);
     } catch (cause) {

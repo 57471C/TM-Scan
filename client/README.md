@@ -51,7 +51,7 @@ The file is seeded with username `admin`, password `admin`, and `templates: ["*"
 
 ## Approve
 
-Approving a document in `review` writes the edited field values into the sidecar, moves the PDF and sidecar to `processed`, and appends a row to the template CSV. The CSV columns follow the template field order, the same order the scan server uses. Required template fields must be filled in. Approve is not offered for the other folders.
+Approving a document in `review` writes the edited field values into the sidecar. When the template has a FileHold folder and schema, approve posts the PDF to FileHold and then moves the PDF and sidecar to `processed`. A failed upload stays in `review` and shows the error. A document with no FileHold destination is archived locally. Required template fields must be filled in. Approve is not offered for the other folders.
 
 ## Tests
 

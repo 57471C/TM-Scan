@@ -10,7 +10,8 @@ const SIDECAR_KEYS = [
   'source_file',
   'processed_at',
   'extraction_method',
-  'ocr_boxes'
+  'ocr_boxes',
+  'filehold_error'
 ];
 
 /**
@@ -255,13 +256,28 @@ export function parseTemplate(data) {
       })
     : [];
   const output = record.output && typeof record.output === 'object' ? record.output : {};
+  const filehold = record.filehold && typeof record.filehold === 'object' ? record.filehold : {};
+  const metadataFields = Array.isArray(filehold.metadataFields)
+    ? filehold.metadataFields.flatMap((field) => {
+        if (!field || typeof field !== 'object' || typeof field.name !== 'string') return [];
+        const name = field.name.trim();
+        if (!name || name.length > 80 || /[\u0000-\u001f]/.test(name)) return [];
+        return [{ name, value: typeof field.value === 'string' ? field.value : '' }];
+      })
+    : [];
   return {
     id: record.id,
     name: typeof record.name === 'string' && record.name.trim() ? record.name.trim() : record.id,
     fields,
     output: {
       type: typeof output.type === 'string' ? output.type : '',
-      path: typeof output.path === 'string' ? output.path : ''
+      path: typeof output.path === 'string' ? output.path : '',
+      rename: typeof output.rename === 'string' ? output.rename : ''
+    },
+    filehold: {
+      folderPath: typeof filehold.folderPath === 'string' ? filehold.folderPath : '',
+      schemaName: typeof filehold.schemaName === 'string' ? filehold.schemaName : '',
+      metadataFields
     }
   };
 }
@@ -303,8 +319,19 @@ export function summarizeDocument(filename, sidecar, sidecarState) {
     source_file: source && typeof source.source_file === 'string' && source.source_file ? source.source_file : filename,
     ocr_preview: source && typeof source.ocr_preview === 'string' ? source.ocr_preview : '',
     ocr_boxes: parseOcrBoxes(source?.ocr_boxes),
+    filehold_error: cleanFileHoldError(source?.filehold_error),
     fieldList
   };
+}
+
+/** @param {unknown} value */
+function cleanFileHoldError(value) {
+  if (typeof value !== 'string') return '';
+  let out = '';
+  for (const ch of value) {
+    if (ch.codePointAt(0) > 0x1f && ch !== '\u007f') out += ch;
+  }
+  return [...out.trim()].slice(0, 240).join('');
 }
 
 /**
@@ -434,6 +461,7 @@ export function documentDetail(folder, doc) {
     ocr_preview: doc.ocr_preview,
     ocr_boxes: doc.ocr_boxes || [],
     fields: doc.fields,
+    filehold_error: doc.filehold_error || '',
     pdfUrl: fileHref(folder, doc.filename)
   };
 }

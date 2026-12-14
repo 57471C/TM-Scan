@@ -1,0 +1,283 @@
+import { lookupKey } from './swpApi.js';
+
+const PDF_NAME = /^[^\u0000-\u001f\\/]{1,236}\.pdf$/i;
+
+/**
+ * True when the template has a FileHold folder and schema to post.
+ * @param {{ filehold?: { folderPath?: string, schemaName?: string } } | null | undefined} template
+ */
+export function fileholdConfigured(template) {
+  const folder = text(template?.filehold?.folderPath);
+  const schema = text(template?.filehold?.schemaName);
+  return Boolean(folder && schema);
+}
+
+/**
+ * Expanded AddFileHoldDocument fields. `configured: false` means archive locally.
+ * @param {any} template
+ * @param {any} sidecar
+ * @param {Date} [now]
+ */
+export function fileholdRequest(template, sidecar, now = new Date()) {
+  if (!fileholdConfigured(template)) return { ok: false, configured: false, error: '' };
+  const folderPath = expandOutputValue(text(template.filehold.folderPath), sidecar, now).trim();
+  const schemaName = expandOutputValue(text(template.filehold.schemaName), sidecar, now).trim();
+  if (!usableFolder(folderPath)) return { ok: false, configured: true, error: 'FileHold folder path is not ready' };
+  if (!usableSchema(schemaName)) return { ok: false, configured: true, error: 'FileHold schema name is not ready' };
+  const archiveName = plannedArchiveName(template, sidecar, now);
+  if (!archiveName) return { ok: false, configured: true, error: 'FileHold document name is not ready' };
+  const documentName = archiveName.replace(/\.pdf$/i, '');
+  if (!documentName) return { ok: false, configured: true, error: 'FileHold document name is not ready' };
+  return {
+    ok: true,
+    configured: true,
+    folderPath,
+    schemaName,
+    documentName,
+    archiveName,
+    metadata: metadataJson(template, sidecar, now)
+  };
+}
+
+/**
+ * `{today}` is the UTC date. `{ddmmyyyy}` and `{dd/mm/yyyy}` come from the SWP sticker.
+ * `{PDFfilename}` is left unchanged.
+ * @param {string} value
+ * @param {any} sidecar
+ * @param {Date} [now]
+ */
+export function expandOutputValue(value, sidecar, now = new Date()) {
+  const saved = '\u0001PDFfilename\u0001';
+  let out = String(value ?? '').replaceAll('{PDFfilename}', saved);
+  if (out.includes('{today}')) out = out.replaceAll('{today}', todayDdmmyyyy(now));
+  out = replaceSwpTokens(out, sidecar);
+  const fields = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
+  for (const [name, field] of Object.entries(fields)) {
+    const placeholder = `{${name}}`;
+    if (!out.includes(placeholder)) continue;
+    const raw = field && typeof field === 'object' ? field.value : field;
+    out = out.replaceAll(placeholder, raw == null ? '' : String(raw));
+  }
+  return out.replaceAll(saved, '{PDFfilename}');
+}
+
+/**
+ * HTTP failure text for a FileHold response. Null means the upload was accepted.
+ * The token is never included.
+ * @param {number} status
+ * @param {string} body
+ * @param {string} token
+ */
+export function fileHoldResult(status, body, token) {
+  const parsed = parseJson(body);
+  const message = jsonMessage(parsed, token);
+  if (status === 200 || status === 201 || status === 204) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const record = /** @type {Record<string, unknown>} */ (parsed);
+    if (typeof record.status !== 'string' || record.status === 'ok') return null;
+    return message || 'FileHold upload was refused';
+  }
+  if (message) return message;
+  if (Number.isInteger(status) && status >= 100 && status <= 599) return `FileHold upload failed (HTTP ${status})`;
+  return 'FileHold upload failed';
+}
+
+/** @param {string} value */
+function text(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** @param {Date} now */
+function todayDdmmyyyy(now) {
+  const day = String(now.getUTCDate()).padStart(2, '0');
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const year = String(now.getUTCFullYear());
+  return `${day}/${month}/${year}`;
+}
+
+/** @param {string} out @param {any} sidecar */
+function replaceSwpTokens(out, sidecar) {
+  const dates = stickerFileDates(fieldText(sidecar, 'swpd'));
+  if (out.includes('{ddmmyyyy}')) out = out.replaceAll('{ddmmyyyy}', dates?.compact || '');
+  if (out.includes('{dd/mm/yyyy}')) out = out.replaceAll('{dd/mm/yyyy}', dates?.slashed || '');
+  if (out.includes('{filename}')) out = out.replaceAll('{filename}', swpFilenameStem(sidecar));
+  if (out.includes('{StaffID}')) {
+    out = out.replaceAll('{StaffID}', fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id'));
+  }
+  for (const name of ['DocName', 'EmployeeName', 'WorkArea']) {
+    const placeholder = `{${name}}`;
+    if (out.includes(placeholder)) out = out.replaceAll(placeholder, fieldText(sidecar, name));
+  }
+  return out;
+}
+
+/** @param {any} sidecar @param {string} name */
+function fieldText(sidecar, name) {
+  const raw = sidecar?.fields?.[name];
+  const value = raw && typeof raw === 'object' ? raw.value : raw;
+  if (value == null) return '';
+  return String(value).trim();
+}
+
+/** @param {string} swpd */
+export function stickerFileDates(swpd) {
+  const textValue = String(swpd || '').trim();
+  if (!/^\d{8}$/.test(textValue)) return null;
+  const year = Number(textValue.slice(0, 4));
+  const month = Number(textValue.slice(4, 6));
+  const day = Number(textValue.slice(6, 8));
+  if (!isCalendarDate(year, month, day)) return null;
+  const dd = String(day).padStart(2, '0');
+  const mm = String(month).padStart(2, '0');
+  return { compact: `${dd}${mm}${year}`, slashed: `${dd}/${mm}/${year}` };
+}
+
+/** @param {number} year @param {number} month @param {number} day */
+function isCalendarDate(year, month, day) {
+  if (year < 1900 || year > 2100 || day < 1) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const max = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month];
+  return Boolean(max) && day <= max;
+}
+
+/** @param {any} sidecar */
+function swpFilenameStem(sidecar) {
+  const staff = fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id');
+  if (!lookupKey(staff).call) return '';
+  const doc = sanitizeDocName(fieldText(sidecar, 'DocName'));
+  if (!doc) return '';
+  const dates = stickerFileDates(fieldText(sidecar, 'swpd'));
+  if (!dates) return '';
+  const stem = `${staff}-${doc}-${dates.compact}`;
+  if (stem.length > 236 || stem.includes('..') || stem.includes('/') || stem.includes('\\')) return '';
+  return stem;
+}
+
+/** @param {string} value */
+function sanitizeDocName(value) {
+  let out = '';
+  let prevDot = false;
+  for (const ch of String(value || '')) {
+    const code = ch.codePointAt(0);
+    if (code <= 0x1f || code === 0x7f || '\\/:*?"<>|{}'.includes(ch)) {
+      prevDot = false;
+      continue;
+    }
+    if (ch === '.') {
+      if (prevDot) continue;
+      prevDot = true;
+    } else {
+      prevDot = false;
+    }
+    out += ch;
+  }
+  out = [...out].slice(0, 150).join('').trim().replace(/^\.+|\.+$/g, '').trim();
+  if (!out || out === '.' || out === '..') return '';
+  return out;
+}
+
+/**
+ * @param {any} template
+ * @param {any} sidecar
+ * @param {Date} now
+ */
+function plannedArchiveName(template, sidecar, now) {
+  const pattern = text(template?.output?.rename);
+  if (!pattern) return '';
+  if (template.id === 'swp' && !swpFilenameStem(sidecar)) return '';
+  const name = expandOutputValue(pattern, sidecar, now);
+  if (!name || name === pattern || !usablePdfName(name)) return '';
+  return name;
+}
+
+/** @param {string} name */
+function usablePdfName(name) {
+  return (
+    name.length <= 240 &&
+    PDF_NAME.test(name) &&
+    name.trim() === name &&
+    !name.includes('{') &&
+    !name.includes('..')
+  );
+}
+
+/** @param {string} value */
+function usableFolder(value) {
+  return (
+    Boolean(value) &&
+    value.length <= 300 &&
+    value.trim() === value &&
+    !value.includes('{') &&
+    !value.includes('}') &&
+    !value.includes('\\') &&
+    !value.includes('..') &&
+    !/[\u0000-\u001f]/.test(value)
+  );
+}
+
+/** @param {string} value */
+function usableSchema(value) {
+  return (
+    Boolean(value) &&
+    value.length <= 80 &&
+    value.trim() === value &&
+    !value.includes('/') &&
+    !value.includes('\\') &&
+    !value.includes('{') &&
+    !value.includes('}') &&
+    !/[\u0000-\u001f]/.test(value)
+  );
+}
+
+/**
+ * @param {any} template
+ * @param {any} sidecar
+ * @param {Date} now
+ */
+function metadataJson(template, sidecar, now) {
+  const raw = template?.filehold?.metadataFields;
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  /** @type {Record<string, string>} */
+  const pairs = {};
+  for (const field of raw) {
+    const name = text(field?.name);
+    if (!name || name.length > 80 || /[\u0000-\u001f]/.test(name)) continue;
+    const value = typeof field?.value === 'string' ? field.value : '';
+    pairs[name] = expandOutputValue(value, sidecar, now);
+  }
+  if (Object.keys(pairs).length === 0) return null;
+  return JSON.stringify(pairs);
+}
+
+/** @param {string} body */
+function parseJson(body) {
+  if (!body || body.length > 100_000) return null;
+  try {
+    return JSON.parse(body);
+  } catch {
+    return null;
+  }
+}
+
+/** @param {unknown} parsed @param {string} token */
+function jsonMessage(parsed, token) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+  const record = /** @type {Record<string, unknown>} */ (parsed);
+  for (const key of ['message', 'error', 'Message', 'title']) {
+    const clean = cleanPublicMessage(record[key], token);
+    if (clean) return clean;
+  }
+  return '';
+}
+
+/** @param {unknown} value @param {string} token */
+function cleanPublicMessage(value, token) {
+  if (typeof value !== 'string') return '';
+  let out = '';
+  for (const ch of value) {
+    if (ch.codePointAt(0) > 0x1f && ch !== '\u007f') out += ch;
+  }
+  if (token) out = out.replaceAll(token, '');
+  out = out.trim();
+  return out ? [...out].slice(0, 240).join('') : '';
+}

@@ -21,17 +21,14 @@
     }
   ],
   "output": {
-    "type": "csv",
-    "path": "",
-    "rename": "{vendor}-{order}.PDF",
-    "csv_columns": [
-      {"header": "ImportType", "value": "Document"},
-      {"header": "ImportFileName", "value": "\\\\abbyy\\abbyyexport\\GeneralScans\\.pdf"},
-      {"header": "DocumentSchema", "value": "ScanAccounts"},
-      {"header": "Document Name", "value": "{vendor}-{order}.PDF"},
-      {"header": "Key Word Search", "value": "{vendor}"},
-      {"header": "FileDate", "value": "{today}"},
-      {"header": "Auto-filing Destination", "value": "A Triple M/Scanned Files//Accounts"}
+    "rename": "{vendor}-{order}.PDF"
+  },
+  "filehold": {
+    "folderPath": "A Triple M/Scanned Files/Accounts",
+    "schemaName": "ScanAccounts",
+    "metadataFields": [
+      {"name": "Key Word Search", "value": "{vendor}"},
+      {"name": "FileDate", "value": "{today}"}
     ]
   },
   "confidence_threshold": 0.5

@@ -692,6 +692,9 @@
   $: serverRunning = data.serverState?.running === true;
   $: serverDetail = data.serverState?.detail || 'Rust server status unknown';
   $: approveError = form?.action === 'approve' && form.filename === data.selected?.filename ? form.error : '';
+  $: storedFileHoldError =
+    data.folder === 'review' && typeof data.selected?.filehold_error === 'string' ? data.selected.filehold_error : '';
+  $: fileholdError = approveError || storedFileHoldError;
   $: selectedIndex = data.selected
     ? (data.documents || []).findIndex((doc) => doc.filename === data.selected?.filename)
     : -1;
@@ -1467,9 +1470,9 @@
                     {/each}
                   {/if}
 
-                  {#if approveError}
-                    <p class="motion-banner rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert">
-                      {approveError}
+                  {#if fileholdError}
+                    <p class="motion-banner rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert" data-filehold-error>
+                      {fileholdError}
                     </p>
                   {/if}
                 </div>
@@ -1479,7 +1482,7 @@
                     <button
                       class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-wait disabled:opacity-60"
                       type="submit"
-                      title="Saves the edited fields, moves this PDF and its sidecar to processed, and appends the template CSV. (Ctrl+Enter)"
+                      title="Saves the edited fields, sends this PDF to FileHold, and moves it to processed. (Ctrl+Enter)"
                       disabled={submitting}
                     >
                       <span>{submitting ? 'Approving…' : 'Approve'}</span>

@@ -24,5 +24,10 @@
     "type": "csv",
     "path": "../processed/staff.csv"
   },
+  "filehold": {
+    "folderPath": "",
+    "schemaName": "",
+    "metadataFields": []
+  },
   "confidence_threshold": 0.8
 }

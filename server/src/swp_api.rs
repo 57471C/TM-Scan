@@ -16,6 +16,7 @@ const MAX_BODY: usize = 100_000;
 const DEFAULT_BASE: &str = "https://apps.tmhpl.com.au/triplem.web/VisionAppApi";
 const DEFAULT_DOC: &str = "GetSWPDocName";
 const DEFAULT_STAFF: &str = "ListEmployeeDetail";
+const FILEHOLD_ENDPOINT: &str = "AddFileHoldDocument";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -354,6 +355,234 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+pub(crate) async fn upload_filehold_document(
+    pdf_path: &Path,
+    template: &crate::template::Template,
+    sidecar: &crate::template::ReviewSidecar,
+) -> Result<(), String> {
+    let parts = crate::template::prepare_filehold(template, sidecar)?;
+    let config = load_config().ok_or_else(|| "FileHold upload is not configured".to_string())?;
+    if config.token.is_empty() {
+        return Err("FileHold upload is not configured".to_string());
+    }
+    let url = endpoint_url(&config.base_url, FILEHOLD_ENDPOINT)
+        .ok_or_else(|| "FileHold upload is not configured".to_string())?;
+    if url.contains(&config.token) {
+        return Err("FileHold upload is not configured".to_string());
+    }
+    let pdf = tokio::fs::read(pdf_path)
+        .await
+        .map_err(|_| "FileHold upload failed".to_string())?;
+    if pdf.is_empty() {
+        return Err("FileHold upload failed".to_string());
+    }
+    let fields = filehold_fields(&parts);
+    let boundary = multipart_boundary(&pdf, &fields);
+    let body = multipart_body(&boundary, &fields, &parts.archive_name, &pdf);
+    let (header_path, body_path, out_path) = private_paths();
+    let _guard = PrivateFiles(vec![
+        header_path.clone(),
+        body_path.clone(),
+        out_path.clone(),
+    ]);
+    write_private(&header_path, &upload_header_bytes(&config.token, &boundary))
+        .map_err(|_| "FileHold upload failed".to_string())?;
+    write_private(&body_path, &body).map_err(|_| "FileHold upload failed".to_string())?;
+    let output = Command::new("curl")
+        .args(upload_curl_args(
+            &url,
+            &header_path,
+            &body_path,
+            &out_path,
+        ))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| "FileHold upload failed".to_string())?;
+    if output.status.code() == Some(28) {
+        return Err("FileHold upload timed out".to_string());
+    }
+    if !output.status.success() {
+        return Err("FileHold upload failed".to_string());
+    }
+    let code = String::from_utf8(output.stdout).map_err(|_| "FileHold upload failed".to_string())?;
+    let bytes = std::fs::read(&out_path).unwrap_or_default();
+    if let Some(message) = filehold_failure(code.trim(), &bytes, &config.token) {
+        return Err(message);
+    }
+    Ok(())
+}
+
+fn filehold_fields(parts: &crate::template::FileHoldParts) -> Vec<(&'static str, String)> {
+    let mut fields = vec![
+        ("folderPath", parts.folder_path.clone()),
+        ("schemaName", parts.schema_name.clone()),
+        ("documentName", parts.document_name.clone()),
+    ];
+    if let Some(metadata) = &parts.metadata {
+        if !metadata.is_empty() {
+            fields.push(("metadata", metadata.clone()));
+        }
+    }
+    fields
+}
+
+fn multipart_boundary(pdf: &[u8], fields: &[(&str, String)]) -> String {
+    let stamp = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    for n in 0..8u64 {
+        let boundary = format!("tmscan{stamp}x{n}{:x}", std::process::id());
+        let needle = boundary.as_bytes();
+        let in_pdf = pdf.windows(needle.len()).any(|window| window == needle);
+        let in_fields = fields.iter().any(|(_, value)| value.contains(&boundary));
+        if !in_pdf && !in_fields {
+            return boundary;
+        }
+    }
+    format!("tmscan{stamp}{:x}", std::process::id())
+}
+
+fn multipart_body(
+    boundary: &str,
+    fields: &[(&str, String)],
+    filename: &str,
+    pdf: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(pdf.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name={}\r\n\r\n",
+                quoted_param(name)
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename={}\r\nContent-Type: application/pdf\r\n\r\n",
+            quoted_param(filename)
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(pdf);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn quoted_param(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        if ch == '\r' || ch == '\n' {
+            continue;
+        }
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn upload_header_bytes(token: &str, boundary: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(token.len() + boundary.len() + 96);
+    bytes.extend_from_slice(b"X-Api-Key: ");
+    bytes.extend_from_slice(token.as_bytes());
+    bytes.extend_from_slice(b"\nAccept: application/json\nContent-Type: multipart/form-data; boundary=");
+    bytes.extend_from_slice(boundary.as_bytes());
+    bytes.extend_from_slice(b"\n");
+    bytes
+}
+
+fn upload_curl_args(url: &str, header: &Path, body: &Path, output: &Path) -> Vec<String> {
+    vec![
+        "--silent".to_string(),
+        "--show-error".to_string(),
+        "--max-time".to_string(),
+        "60".to_string(),
+        "--connect-timeout".to_string(),
+        "10".to_string(),
+        "--max-redirs".to_string(),
+        "0".to_string(),
+        "--proto".to_string(),
+        "=https,http".to_string(),
+        "--proto-redir".to_string(),
+        "-all".to_string(),
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        format!("@{}", header.display()),
+        "--data-binary".to_string(),
+        format!("@{}", body.display()),
+        "-o".to_string(),
+        output.display().to_string(),
+        "-w".to_string(),
+        "%{http_code}".to_string(),
+        url.to_string(),
+    ]
+}
+
+fn filehold_failure(code: &str, body: &[u8], token: &str) -> Option<String> {
+    let parsed = if body.len() > MAX_BODY {
+        None
+    } else {
+        serde_json::from_slice::<Value>(body).ok()
+    };
+    let message = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| json_message(obj, token));
+    if matches!(code, "200" | "201" | "204") {
+        let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
+            return None;
+        };
+        return match obj.get("status").and_then(Value::as_str) {
+            Some("ok") | None => None,
+            Some(_) => Some(message.unwrap_or_else(|| "FileHold upload was refused".to_string())),
+        };
+    }
+    if let Some(message) = message {
+        return Some(message);
+    }
+    if code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(format!("FileHold upload failed (HTTP {code})"))
+    } else {
+        Some("FileHold upload failed".to_string())
+    }
+}
+
+fn json_message(obj: &Map<String, Value>, token: &str) -> Option<String> {
+    for key in ["message", "error", "Message", "title"] {
+        if let Some(text) = obj.get(key).and_then(Value::as_str) {
+            if let Some(clean) = clean_public_message(text, token) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn clean_public_message(text: &str, token: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in text.chars() {
+        if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    if !token.is_empty() {
+        out = out.replace(token, "");
+    }
+    let out = out.trim();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.chars().take(240).collect())
+    }
+}
+
 fn ok_data(payload: &Value) -> Option<&Map<String, Value>> {
     let obj = payload.as_object()?;
     if obj.get("status")?.as_str()? != "ok" {
@@ -453,6 +682,73 @@ mod tests {
             .any(|pair| pair[0] == "--max-redirs" && pair[1] == "0"));
         assert!(joined.contains(&format!("@{}", header.display())));
         assert_eq!(mode, 0o600);
+        let boundary = "tmscanboundary";
+        let fields = vec![
+            ("folderPath", "Human Resources/Scanned Personnel Records/4130".to_string()),
+            ("schemaName", "HR-WHS".to_string()),
+            ("documentName", "4130-Procedure-07122026".to_string()),
+            ("metadata", "{\"Employee Number\":\"4130\"}".to_string()),
+        ];
+        let pdf = b"%PDF-1.4\n";
+        let upload_header = std::env::temp_dir().join(format!(
+            "tm-scan-fh-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _upload_guard = PrivateFiles(vec![upload_header.clone()]);
+        write_private(&upload_header, &upload_header_bytes(token, boundary)).unwrap();
+        let upload_args = upload_curl_args(
+            "https://apps.example/AddFileHoldDocument",
+            &upload_header,
+            Path::new("/tmp/body"),
+            Path::new("/tmp/out"),
+        );
+        let upload_joined = upload_args.join("\n");
+        assert!(!upload_joined.contains(token));
+        assert!(upload_joined.contains("60"));
+        assert!(upload_args.iter().any(|arg| arg == "POST"));
+        let body = multipart_body(boundary, &fields, "4130-Procedure-07122026.pdf", pdf);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"folderPath\""));
+        assert!(text.contains("Human Resources/Scanned Personnel Records/4130"));
+        assert!(text.contains("name=\"schemaName\""));
+        assert!(text.contains("name=\"documentName\""));
+        assert!(text.contains("name=\"metadata\""));
+        assert!(text.contains("name=\"file\"; filename=\"4130-Procedure-07122026.pdf\""));
+        assert!(text.contains("%PDF-1.4"));
+        assert!(!text.contains(token));
+        assert!(filehold_failure("200", br#"{"status":"ok"}"#, token).is_none());
+        assert_eq!(
+            filehold_failure(
+                "200",
+                br#"{"status":"refused","message":"bad super-secret-token"}"#,
+                token
+            )
+            .as_deref(),
+            Some("bad")
+        );
+        assert_eq!(
+            filehold_failure("200", br#"{"status":"refused","message":"super-secret-token"}"#, token)
+                .as_deref(),
+            Some("FileHold upload was refused")
+        );
+        assert_eq!(
+            filehold_failure("500", br#"{"message":"folder missing"}"#, token).as_deref(),
+            Some("folder missing")
+        );
+        assert_eq!(
+            filehold_failure("401", b"nope", token).as_deref(),
+            Some("FileHold upload failed (HTTP 401)")
+        );
+        let empty = filehold_failure("200", b"", token);
+        assert!(empty.is_none());
+        let omitted = multipart_body(
+            boundary,
+            &fields[..3],
+            "doc.pdf",
+            pdf,
+        );
+        assert!(!String::from_utf8_lossy(&omitted).contains("name=\"metadata\""));
         let stored = std::fs::read(&header).unwrap();
         assert!(stored
             .windows(token.len())

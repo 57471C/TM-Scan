@@ -2,7 +2,7 @@
 
 Document intake pipeline for Triple M.
 
-Watches a network folder for scanned PDFs, classifies them with explicit templates, extracts fields via OCR (anchor-based rules), and routes results to CSV or MSSQL. Low-confidence documents are moved to a `review/` folder for human correction.
+Watches a network folder for scanned PDFs, classifies them with explicit templates, extracts fields via OCR (anchor-based rules), and sends accepted PDFs to FileHold. Low-confidence documents are moved to a `review/` folder for human correction.
 
 ## Layout
 

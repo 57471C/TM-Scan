@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { expandOutputValue, fileHoldResult, fileholdRequest, stickerFileDates } from './filehold.js';
+import { sendFileHoldDocument } from './server/filehold.js';
+
+const swp = {
+  id: 'swp',
+  output: { rename: '{StaffID}-{DocName}-{ddmmyyyy}.pdf' },
+  filehold: {
+    folderPath: 'Human Resources/Scanned Personnel Records/{StaffID}',
+    schemaName: 'HR-WHS',
+    metadataFields: [
+      { name: 'Document Group', value: 'WHS Training' },
+      { name: 'Key Word Search', value: '{filename}' },
+      { name: 'Document Description', value: '{filename}' },
+      { name: 'Employee Number', value: '{StaffID}' },
+      { name: 'Employee Name', value: '{EmployeeName}' },
+      { name: 'Work Area', value: '{WorkArea}' },
+      { name: 'FileDate', value: '{dd/mm/yyyy}' }
+    ]
+  }
+};
+
+function sidecar(pairs) {
+  const fields = {};
+  for (const [name, value] of Object.entries(pairs)) fields[name] = { value, confidence: 1 };
+  return { fields };
+}
+
+test('SWP FileHold fields use the sticker date and the renamed stem', () => {
+  const ready = sidecar({
+    swpd: '20261207',
+    staff_id: '4130',
+    doc_id: '469',
+    DocName: 'SWP-PRO - Shuz Tung Mandrel Benders',
+    EmployeeName: 'Alistar Tovio',
+    WorkArea: 'Steel Proc (PRO)'
+  });
+  const request = fileholdRequest(swp, ready, new Date('2026-12-08T00:00:00.000Z'));
+  const stem = '4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026';
+  assert.equal(request.ok, true);
+  assert.equal(request.documentName, stem);
+  assert.equal(request.archiveName, `${stem}.pdf`);
+  assert.equal(request.schemaName, 'HR-WHS');
+  assert.equal(request.folderPath, 'Human Resources/Scanned Personnel Records/4130');
+  assert.equal(
+    request.metadata,
+    `{"Document Group":"WHS Training","Key Word Search":"${stem}","Document Description":"${stem}","Employee Number":"4130","Employee Name":"Alistar Tovio","Work Area":"Steel Proc (PRO)","FileDate":"07/12/2026"}`
+  );
+  assert.equal(fileholdRequest(swp, sidecar({ swpd: '20261207', staff_id: '4130' })).ok, false);
+  assert.equal(stickerFileDates('20260229'), null);
+  assert.equal(expandOutputValue('{today}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '08/12/2026');
+  assert.equal(expandOutputValue('keep {PDFfilename}', sidecar({})), 'keep {PDFfilename}');
+});
+
+test('AccountsAP metadata omits nothing that is listed and skips an empty list', () => {
+  const now = new Date('2026-12-14T01:00:00.000Z');
+  const request = fileholdRequest(
+    {
+      id: 'AccountsAP',
+      output: { rename: '{vendor}-{order}.PDF' },
+      filehold: {
+        folderPath: 'A Triple M/Scanned Files/Accounts',
+        schemaName: 'ScanAccounts',
+        metadataFields: [
+          { name: 'Key Word Search', value: '{vendor}' },
+          { name: 'FileDate', value: '{today}' }
+        ]
+      }
+    },
+    sidecar({ vendor: 'BAYFORD', order: '500560', swpd: '20261207' }),
+    now
+  );
+  assert.equal(request.documentName, 'BAYFORD-500560');
+  assert.equal(request.archiveName, 'BAYFORD-500560.PDF');
+  assert.equal(request.metadata, '{"Key Word Search":"BAYFORD","FileDate":"14/12/2026"}');
+  const bare = fileholdRequest(
+    {
+      id: 'staff-form',
+      output: { rename: '{staff_number}.pdf' },
+      filehold: { folderPath: '', schemaName: '', metadataFields: [] }
+    },
+    sidecar({ staff_number: '12' }),
+    now
+  );
+  assert.equal(bare.configured, false);
+});
+
+test('metadata JSON escapes quotes and a bad sticker date is blank', () => {
+  const request = fileholdRequest(
+    {
+      id: 'AccountsAP',
+      output: { rename: '{vendor}-{order}.PDF' },
+      filehold: {
+        folderPath: 'A Triple M/Scanned Files/Accounts',
+        schemaName: 'ScanAccounts',
+        metadataFields: [
+          { name: 'Document Description', value: '{DocName}' },
+          { name: 'FileDate', value: '{dd/mm/yyyy}' },
+          { name: 'Import', value: 'keep {PDFfilename}' }
+        ]
+      }
+    },
+    sidecar({ vendor: 'BAYFORD', order: '500560', swpd: '20260229', DocName: 'Bend, "press"' })
+  );
+  assert.equal(
+    request.metadata,
+    '{"Document Description":"Bend, \\"press\\"","FileDate":"","Import":"keep {PDFfilename}"}'
+  );
+});
+
+test('FileHold errors hide the API token', () => {
+  const token = 'super-secret-token';
+  assert.equal(fileHoldResult(200, '{"status":"ok"}', token), null);
+  assert.equal(fileHoldResult(201, '', token), null);
+  assert.equal(fileHoldResult(200, '{"status":"refused","message":"super-secret-token"}', token), 'FileHold upload was refused');
+  assert.equal(fileHoldResult(500, '{"message":"folder missing"}', token), 'folder missing');
+  assert.equal(fileHoldResult(401, 'nope', token), 'FileHold upload failed (HTTP 401)');
+  assert.equal(fileHoldResult(200, `{"status":"error","message":"bad ${token}"}`, token), 'bad');
+});
+
+test('the upload posts multipart fields and the API key header', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-filehold-api-'));
+  const pdf = path.join(dir, 'scan.pdf');
+  const settings = path.join(dir, 'swp-api.json');
+  const token = 'super-secret-token';
+  try {
+    await writeFile(pdf, '%PDF-1.4\n');
+    await writeFile(
+      settings,
+      `${JSON.stringify({ baseUrl: 'https://apps.example/api', docEndpoint: 'GetSWPDocName', staffEndpoint: 'ListEmployeeDetail', token })}\n`,
+      { mode: 0o600 }
+    );
+    /** @type {any[]} */
+    const calls = [];
+    const sent = await sendFileHoldDocument({
+      pdfPath: pdf,
+      archiveName: '1426-Procedure-12102026.pdf',
+      folderPath: 'Human Resources/Scanned Personnel Records/1426',
+      schemaName: 'HR-WHS',
+      documentName: '1426-Procedure-12102026',
+      metadata: '{"Employee Number":"1426"}',
+      file: settings,
+      env: {},
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        return { status: 200, text: async () => '{"status":"ok","data":{}}' };
+      }
+    });
+    assert.equal(sent.ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://apps.example/api/AddFileHoldDocument');
+    assert.equal(calls[0].init.headers['X-Api-Key'], token);
+    assert.equal(calls[0].init.method, 'POST');
+    assert.equal(calls[0].init.redirect, 'manual');
+    assert.equal(calls[0].init.body.get('folderPath'), 'Human Resources/Scanned Personnel Records/1426');
+    assert.equal(calls[0].init.body.get('schemaName'), 'HR-WHS');
+    assert.equal(calls[0].init.body.get('documentName'), '1426-Procedure-12102026');
+    assert.equal(calls[0].init.body.get('metadata'), '{"Employee Number":"1426"}');
+    assert.equal(calls[0].init.body.get('file').name, '1426-Procedure-12102026.pdf');
+    assert.equal(String(calls[0].url).includes(token), false);
+
+    const refused = await sendFileHoldDocument({
+      pdfPath: pdf,
+      archiveName: '1426-Procedure-12102026.pdf',
+      folderPath: 'Human Resources/Scanned Personnel Records/1426',
+      schemaName: 'HR-WHS',
+      documentName: '1426-Procedure-12102026',
+      file: settings,
+      env: {},
+      fetchImpl: async () => ({ status: 400, text: async () => `{"message":"no ${token}"}` })
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, 'no');
+    assert.equal(refused.error.includes(token), false);
+
+    const missing = await sendFileHoldDocument({
+      pdfPath: pdf,
+      folderPath: 'A',
+      schemaName: 'B',
+      documentName: 'C',
+      archiveName: 'C.pdf',
+      file: path.join(dir, 'missing.json'),
+      env: {},
+      fetchImpl: async () => {
+        throw new Error('should not be called');
+      }
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.error, 'FileHold upload is not configured');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

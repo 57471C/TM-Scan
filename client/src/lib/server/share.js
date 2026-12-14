@@ -1,11 +1,10 @@
-import { appendFile, copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   FOLDERS,
   SWP_API_FIELDS,
   applyFieldEdits,
   canSeeDocument,
-  csvDocument,
   fieldText,
   orderFields,
   parseTemplate,
@@ -13,8 +12,10 @@ import {
   safePdfName,
   summarizeDocument
 } from '../access.js';
-import { documentGroup, resolveOutputPath, sidecarPath } from '../paths.js';
+import { fileholdConfigured, fileholdRequest } from '../filehold.js';
+import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
+import { sendFileHoldDocument } from './filehold.js';
 
 export class ShareError extends Error {
   /**
@@ -110,23 +111,21 @@ export async function loadWorkspace(root, folder, user) {
 }
 
 /**
- * Move a review PDF and its updated sidecar to processed, then append the template CSV.
- * The CSV write is last. If it fails, the files are moved back.
- * @param {{ root: string, filename: string, edits: Record<string, string>, user: { username: string, templates?: string[] }, now?: Date }} input
+ * On a FileHold template, post the PDF first. Move it only after the API accepts it.
+ * A failure leaves the review copy in place and records the error on the sidecar.
+ * @param {{ root: string | Record<string, string>, filename: string, edits: Record<string, string>, user: { username: string, templates?: string[] }, now?: Date, upload?: typeof sendFileHoldDocument }} input
  */
-export async function approveDocument({ root, filename, edits, user, now = new Date() }) {
+export async function approveDocument({ root, filename, edits, user, now = new Date(), upload = sendFileHoldDocument }) {
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
 
   const srcPdf = containedFile(root, 'review', name);
-  const destPdf = containedFile(root, 'processed', name);
-  if (!srcPdf || !destPdf) throw new ShareError('Document not found', 404);
+  if (!srcPdf) throw new ShareError('Document not found', 404);
 
   const srcInfo = await realFileInside(srcPdf);
   if (!srcInfo) throw new ShareError('Document not found', 404);
 
   const srcJson = sidecarPath(srcPdf);
-  const destJson = sidecarPath(destPdf);
   const read = await readSidecar(srcJson);
   if (read.state === 'invalid' || read.state === 'unreadable') {
     throw new ShareError('Sidecar JSON could not be read');
@@ -134,9 +133,6 @@ export async function approveDocument({ root, filename, edits, user, now = new D
 
   const summary = summarizeDocument(name, read.sidecar, read.state);
   if (!canSeeDocument(user, summary, 'review')) throw new ShareError('Document not found', 404);
-  if (await exists(destPdf) || await exists(destJson)) {
-    throw new ShareError(`${name} is already in processed`);
-  }
 
   const templatesDir = folderDirectory(root, 'templates') || '';
   const templates = await loadTemplateIndex(templatesDir);
@@ -170,46 +166,70 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     if (missing.length > 0) {
       throw new ShareError(`Fill required fields: ${missing.map((field) => field.name).join(', ')}`);
     }
-    if (template.output.type.toLowerCase() !== 'csv') {
-      throw new ShareError(`Template ${template.id} does not write a CSV`);
+  }
+
+  const prepared = template && fileholdConfigured(template) ? fileholdRequest(template, updated, now) : null;
+  if (prepared && !prepared.ok) {
+    await rememberFileHoldError(srcJson, prepared.error);
+    throw new ShareError(prepared.error);
+  }
+
+  const archiveName = prepared?.ok ? prepared.archiveName : name;
+  const finalPdf = containedFile(root, 'processed', archiveName);
+  const finalJson = finalPdf ? sidecarPath(finalPdf) : null;
+  if (!finalPdf || !finalJson) throw new ShareError('FileHold document name is not ready');
+  if (await exists(finalPdf) || await exists(finalJson)) {
+    throw new ShareError(`${archiveName} is already in processed`);
+  }
+
+  if (prepared?.ok) {
+    const sent = await upload({
+      pdfPath: srcPdf,
+      archiveName: prepared.archiveName,
+      folderPath: prepared.folderPath,
+      schemaName: prepared.schemaName,
+      documentName: prepared.documentName,
+      metadata: prepared.metadata
+    });
+    if (!sent?.ok) {
+      const message = fileHoldMessage(sent?.error);
+      await rememberFileHoldError(srcJson, message);
+      throw new ShareError(message);
     }
-    const csvPath = resolveOutputPath(template.output.path, templatesDir);
-    if (!csvPath) throw new ShareError(`Template ${template.id} has an empty CSV path`);
   }
 
   const originalRaw = read.raw;
-  await mkdir(path.dirname(destPdf), { recursive: true });
+  await mkdir(path.dirname(finalPdf), { recursive: true });
   try {
-    await moveFile(srcPdf, destPdf);
-    await writeFile(destJson, `${JSON.stringify(updated, null, 2)}\n`);
-    if (originalRaw != null) await unlink(srcJson);
+    await moveFile(srcPdf, finalPdf);
+    await writeFile(finalJson, `${JSON.stringify(updated, null, 2)}\n`);
+    if (originalRaw != null && srcJson !== finalJson) await unlink(srcJson);
   } catch (error) {
     try {
-      await rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw });
+      await rollback({ srcPdf, destPdf: finalPdf, srcJson, destJson: finalJson, originalRaw });
     } catch (rollbackError) {
       console.error(rollbackError);
     }
+    if (prepared?.ok) throw new ShareError('FileHold accepted the PDF, but it could not be moved to processed');
     throw error;
   }
 
-  if (!template) {
-    return { filename: name, csvWritten: false };
-  }
+  return { filename: archiveName, filed: Boolean(prepared?.ok) };
+}
 
-  try {
-    await appendTemplateCsv(template, templatesDir, updated);
-  } catch (error) {
-    try {
-      await rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw });
-    } catch (rollbackError) {
-      console.error(rollbackError);
-      throw new ShareError('CSV append failed and the move could not be undone');
-    }
-    const code = error && typeof error === 'object' && 'code' in error ? error.code : 'error';
-    throw new ShareError(`CSV append failed (${code})`);
-  }
+/** @param {unknown} value */
+function fileHoldMessage(value) {
+  const message = typeof value === 'string' ? value.trim() : '';
+  if (!message || message.length > 240 || /[\u0000-\u001f]/.test(message)) return 'FileHold upload failed';
+  return message;
+}
 
-  return { filename: name, csvWritten: true };
+/** @param {string} jsonPath @param {string} message */
+async function rememberFileHoldError(jsonPath, message) {
+  const read = await readSidecar(jsonPath);
+  if (read.state !== 'ok' || !read.sidecar || typeof read.sidecar !== 'object') return;
+  const next = { ...read.sidecar, filehold_error: message };
+  await writeFile(jsonPath, `${JSON.stringify(next, null, 2)}\n`);
 }
 
 /**
@@ -499,32 +519,6 @@ async function loadTemplateIndex(templatesDir) {
     }
   }
   return index;
-}
-
-/**
- * @param {NonNullable<ReturnType<typeof parseTemplate>>} template
- * @param {string} templatesDir
- * @param {any} sidecar
- */
-async function appendTemplateCsv(template, templatesDir, sidecar) {
-  const csvPath = resolveOutputPath(template.output.path, templatesDir);
-  if (!csvPath) throw new ShareError(`Template ${template.id} has an empty CSV path`);
-  const parent = path.dirname(csvPath);
-  if (parent && parent !== '.') await mkdir(parent, { recursive: true });
-
-  let includeHeader = true;
-  try {
-    const info = await stat(csvPath);
-    includeHeader = info.size === 0;
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-
-  /** @type {Record<string, string>} */
-  const valuesByName = {};
-  const fieldNames = template.fields.map((field) => field.name);
-  for (const fieldName of fieldNames) valuesByName[fieldName] = fieldText(sidecar, fieldName);
-  await appendFile(csvPath, csvDocument({ fieldNames, valuesByName, includeHeader }));
 }
 
 /** @param {string} jsonPath */

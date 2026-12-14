@@ -25,16 +25,16 @@
         {/each}
       </dl>
       {#if node.columns && node.columns.length}
-        <table class="mt-3 w-full border-collapse text-xs" data-csv-columns>
+        <table class="mt-3 w-full border-collapse text-xs" data-metadata-fields>
           <thead>
             <tr class="type-table-head text-left text-zinc-600 dark:text-zinc-400">
-              <th class="border-b border-zinc-200 py-1 pr-2 font-semibold dark:border-zinc-800" scope="col">Header</th>
+              <th class="border-b border-zinc-200 py-1 pr-2 font-semibold dark:border-zinc-800" scope="col">Field</th>
               <th class="border-b border-zinc-200 py-1 font-semibold dark:border-zinc-800" scope="col">Value</th>
             </tr>
           </thead>
           <tbody>
             {#each node.columns as column}
-              <tr data-csv-column={column.header}>
+              <tr data-metadata-field={column.header}>
                 <th class="py-1 pr-2 text-left font-medium text-zinc-900 dark:text-zinc-100" scope="row">{column.header}</th>
                 <td class="break-all py-1 font-mono text-zinc-700 dark:text-zinc-300">{column.value}</td>
               </tr>

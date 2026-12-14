@@ -35,14 +35,14 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(line(swp, 'field', 'Max digits', 'staff_id'), '4');
   assert.equal(line(swp, 'route', 'Require review'), 'true');
   assert.equal(line(swp, 'route', 'Destination'), 'review');
-  assert.equal(line(swp, 'output', 'CSV path'), '../processed/swp.csv');
+  assert.equal(line(swp, 'output', 'Folder'), 'Human Resources/Scanned Personnel Records/{StaffID}');
+  assert.equal(line(swp, 'output', 'Schema'), 'HR-WHS');
   assert.equal(line(swp, 'output', 'Rename'), '{StaffID}-{DocName}-{ddmmyyyy}.pdf');
-  assert.equal(swp.nodes.at(-1).columns.length, 11);
-  assert.equal(swp.nodes.at(-1).columns[0].header, 'ImportType');
-  assert.equal(swp.nodes.at(-1).columns[1].value, '\\\\abbyy\\abbyyexport\\GeneralScans\\{PDFfilename}');
-  assert.equal(swp.nodes.at(-1).columns.at(-2).header, 'FileDate');
-  assert.equal(swp.nodes.at(-1).columns.at(-2).value, '{dd/mm/yyyy}');
-  assert.equal(swp.nodes.at(-1).columns.at(-1).value, 'Human Resources/Scanned Personnel Records//{StaffID}');
+  assert.equal(swp.nodes.at(-1).columns.length, 7);
+  assert.equal(swp.nodes.at(-1).columns[0].header, 'Document Group');
+  assert.equal(swp.nodes.at(-1).columns[0].value, 'WHS Training');
+  assert.equal(swp.nodes.at(-1).columns.at(-1).header, 'FileDate');
+  assert.equal(swp.nodes.at(-1).columns.at(-1).value, '{dd/mm/yyyy}');
 
   assert.deepEqual(accounts.nodes.map((node) => node.kind), ['trigger', 'field', 'field', 'route', 'output']);
   assert.equal(line(accounts, 'trigger', 'Keywords'), 'AccountsAP');
@@ -51,11 +51,13 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(line(accounts, 'field', 'Max digits', 'order'), '—');
   assert.equal(line(accounts, 'route', 'Require review'), 'false');
   assert.equal(line(accounts, 'route', 'Destination'), 'processed');
-  assert.equal(line(accounts, 'output', 'CSV path'), '—');
+  assert.equal(line(accounts, 'output', 'Folder'), 'A Triple M/Scanned Files/Accounts');
+  assert.equal(line(accounts, 'output', 'Schema'), 'ScanAccounts');
   assert.equal(line(accounts, 'output', 'Rename'), '{vendor}-{order}.PDF');
-  assert.equal(accounts.nodes.at(-1).columns.length, 7);
-  assert.equal(accounts.nodes.at(-1).columns[0].header, 'ImportType');
-  assert.equal(accounts.nodes.at(-1).columns[1].value, '\\\\abbyy\\abbyyexport\\GeneralScans\\.pdf');
+  assert.equal(accounts.nodes.at(-1).columns.length, 2);
+  assert.equal(accounts.nodes.at(-1).columns[0].header, 'Key Word Search');
+  assert.equal(accounts.nodes.at(-1).columns[0].value, '{vendor}');
+  assert.equal(accounts.nodes.at(-1).columns[1].value, '{today}');
 });
 
 test('the catalog reads template files and skips junk', async () => {

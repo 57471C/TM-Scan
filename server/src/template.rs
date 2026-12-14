@@ -25,6 +25,8 @@ pub struct Template {
     pub output: Output,
     pub confidence_threshold: f64,
     #[serde(default)]
+    pub filehold: FileHold,
+    #[serde(default)]
     pub split: Option<String>,
     /// When true, always route to review even if confidence is high.
     /// Human verification is required before the document can be processed.
@@ -51,21 +53,33 @@ pub struct Field {
     pub max_digits: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CsvColumn {
-    pub header: String,
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct FileHoldField {
+    pub name: String,
+    #[serde(default)]
     pub value: String,
+}
+
+#[derive(Debug, Deserialize, Clone, Default, PartialEq)]
+pub struct FileHold {
+    #[serde(default, rename = "folderPath")]
+    pub folder_path: String,
+    #[serde(default, rename = "schemaName")]
+    pub schema_name: String,
+    #[serde(default, rename = "metadataFields")]
+    pub metadata_fields: Vec<FileHoldField>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Output {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type")]
+    #[allow(dead_code)]
     pub output_type: String,
+    #[serde(default)]
+    #[allow(dead_code)]
     pub path: String,
     #[serde(default)]
     pub rename: Option<String>,
-    #[serde(default)]
-    pub csv_columns: Vec<CsvColumn>,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -86,6 +100,9 @@ pub struct ReviewSidecar {
     pub extraction_method: String,
     #[serde(default)]
     pub ocr_boxes: Vec<crate::ocr::OcrBox>,
+    /// Set when a FileHold upload failed and the PDF stayed in review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filehold_error: Option<String>,
 }
 
 impl ReviewSidecar {
@@ -105,6 +122,7 @@ impl ReviewSidecar {
             processed_at: processed_at_now(),
             extraction_method: extraction_method.to_string(),
             ocr_boxes,
+            filehold_error: None,
         }
     }
 
@@ -143,6 +161,7 @@ impl ReviewSidecar {
             processed_at: processed_at_now(),
             extraction_method: extraction_method.to_string(),
             ocr_boxes,
+            filehold_error: None,
         }
     }
 }
@@ -378,133 +397,6 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
     sidecar.status == "matched" && sidecar.overall_confidence > template.confidence_threshold
 }
 
-pub async fn append_output_csv(
-    template: &Template,
-    templates_dir: &Path,
-    sidecar: &ReviewSidecar,
-) -> Result<PathBuf> {
-    if template.output.path.trim().is_empty() {
-        return Ok(PathBuf::new());
-    }
-    if !routes_to_processed(template, sidecar) {
-        anyhow::bail!(
-            "template {} is not a full match above the confidence threshold (status {}, confidence {})",
-            template.id,
-            sidecar.status,
-            sidecar.overall_confidence
-        );
-    }
-    if !template.output.output_type.eq_ignore_ascii_case("csv") {
-        anyhow::bail!(
-            "template {} output type {:?} is not csv",
-            template.id,
-            template.output.output_type
-        );
-    }
-
-    let path = resolve_output_path(Path::new(&template.output.path), templates_dir);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("Failed to create CSV directory {}", parent.display()))?;
-        }
-    }
-
-    let write_header = match tokio::fs::metadata(&path).await {
-        Ok(meta) => meta.len() == 0,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-        Err(err) => {
-            return Err(err).with_context(|| format!("Failed to stat CSV {}", path.display()));
-        }
-    };
-
-    let mut body = String::new();
-    if write_header {
-        let header = template
-            .fields
-            .iter()
-            .map(|field| csv_cell(&field.name))
-            .collect::<Vec<_>>()
-            .join(",");
-        body.push_str(&header);
-        body.push('\n');
-    }
-    let row = template
-        .fields
-        .iter()
-        .map(|field| {
-            let value = sidecar
-                .fields
-                .get(&field.name)
-                .and_then(|extracted| extracted.value.as_deref())
-                .unwrap_or("");
-            csv_cell(value)
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    body.push_str(&row);
-    body.push('\n');
-
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("Failed to open CSV {}", path.display()))?;
-    use std::io::Write;
-    file.write_all(body.as_bytes())
-        .with_context(|| format!("Failed to append CSV row to {}", path.display()))?;
-    Ok(path)
-}
-
-pub async fn write_per_file_csv(
-    pdf_path: &Path,
-    sidecar: &ReviewSidecar,
-    template: Option<&Template>,
-) -> Result<PathBuf> {
-    let path = pdf_path.with_extension("csv");
-
-    let body = if let Some(tpl) = template {
-        if !tpl.output.csv_columns.is_empty() {
-            build_custom_csv(tpl, sidecar)
-        } else {
-            build_simple_csv(sidecar)
-        }
-    } else {
-        build_simple_csv(sidecar)
-    };
-
-    tokio::fs::write(&path, body)
-        .await
-        .with_context(|| format!("Failed to write per-file CSV {}", path.display()))?;
-    Ok(path)
-}
-
-fn build_custom_csv(template: &Template, sidecar: &ReviewSidecar) -> String {
-    let header = template
-        .output
-        .csv_columns
-        .iter()
-        .map(|col| csv_cell(&col.header))
-        .collect::<Vec<_>>()
-        .join(",");
-    let row = template
-        .output
-        .csv_columns
-        .iter()
-        .map(|col| {
-            let expanded = expand_placeholders(&col.value, sidecar);
-            csv_cell(&expanded)
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{header}\n{row}\n")
-}
-
-fn expand_placeholders(value: &str, sidecar: &ReviewSidecar) -> String {
-    expand_output_value(value, sidecar)
-}
-
 /// `{today}` stays the UTC date used by AccountsAP.
 /// `{ddmmyyyy}` and `{dd/mm/yyyy}` come from the SWP sticker (`swpd`, yyyymmdd).
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
@@ -672,6 +564,131 @@ pub(crate) fn swp_output_name_ready(sidecar: &ReviewSidecar) -> bool {
     swp_filename_stem(sidecar).is_some()
 }
 
+pub(crate) fn filehold_configured(template: &Template) -> bool {
+    !template.filehold.folder_path.trim().is_empty()
+        && !template.filehold.schema_name.trim().is_empty()
+}
+
+pub(crate) struct FileHoldParts {
+    pub folder_path: String,
+    pub schema_name: String,
+    pub document_name: String,
+    pub archive_name: String,
+    pub metadata: Option<String>,
+}
+
+/// Expanded FileHold form values. `metadata` is omitted when the template lists none.
+pub(crate) fn prepare_filehold(
+    template: &Template,
+    sidecar: &ReviewSidecar,
+) -> Result<FileHoldParts, String> {
+    if !filehold_configured(template) {
+        return Err("FileHold upload is not configured".to_string());
+    }
+    let folder_path = expand_output_value(template.filehold.folder_path.trim(), sidecar);
+    let schema_name = expand_output_value(template.filehold.schema_name.trim(), sidecar);
+    if !usable_folder(&folder_path) {
+        return Err("FileHold folder path is not ready".to_string());
+    }
+    if !usable_schema(&schema_name) {
+        return Err("FileHold schema name is not ready".to_string());
+    }
+    let archive_name = planned_archive_name(template, sidecar)
+        .ok_or_else(|| "FileHold document name is not ready".to_string())?;
+    let document_name = strip_pdf_extension(&archive_name);
+    if document_name.is_empty() {
+        return Err("FileHold document name is not ready".to_string());
+    }
+    Ok(FileHoldParts {
+        folder_path,
+        schema_name,
+        document_name,
+        archive_name,
+        metadata: metadata_json(template, sidecar),
+    })
+}
+
+pub(crate) fn planned_archive_name(template: &Template, sidecar: &ReviewSidecar) -> Option<String> {
+    let pattern = template.output.rename.as_deref()?;
+    if pattern.trim().is_empty() {
+        return None;
+    }
+    if template.id == "swp" && !swp_output_name_ready(sidecar) {
+        return None;
+    }
+    let new_name = expand_output_value(pattern, sidecar);
+    if new_name.is_empty() || new_name == pattern || !usable_pdf_name(&new_name) {
+        return None;
+    }
+    Some(new_name)
+}
+
+fn strip_pdf_extension(name: &str) -> String {
+    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".pdf") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn usable_pdf_name(name: &str) -> bool {
+    name.len() <= 240
+        && name.len() > 4
+        && name.to_ascii_lowercase().ends_with(".pdf")
+        && name.trim() == name
+        && !name.contains('{')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(|ch| ch.is_control())
+}
+
+fn usable_folder(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 300
+        && value.trim() == value
+        && !value.contains('{')
+        && !value.contains('}')
+        && !value.contains('\\')
+        && !value.contains("..")
+        && !value.chars().any(|ch| ch.is_control())
+}
+
+fn usable_schema(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 80
+        && value.trim() == value
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains('{')
+        && !value.contains('}')
+        && !value.chars().any(|ch| ch.is_control())
+}
+
+fn metadata_json(template: &Template, sidecar: &ReviewSidecar) -> Option<String> {
+    let mut body = String::from("{");
+    let mut count = 0usize;
+    for field in &template.filehold.metadata_fields {
+        let name = field.name.trim();
+        if name.is_empty() || name.chars().any(|ch| ch.is_control()) {
+            continue;
+        }
+        let value = expand_output_value(&field.value, sidecar);
+        if count > 0 {
+            body.push(',');
+        }
+        body.push_str(&serde_json::to_string(name).ok()?);
+        body.push(':');
+        body.push_str(&serde_json::to_string(&value).ok()?);
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    body.push('}');
+    Some(body)
+}
+
 /// API values are notes. They must not change match status or confidence.
 pub(crate) fn apply_swp_lookup(
     sidecar: &mut ReviewSidecar,
@@ -702,61 +719,6 @@ fn put_note_field(sidecar: &mut ReviewSidecar, name: &str, value: String) {
             confidence: 1.0,
         },
     );
-}
-
-fn build_simple_csv(sidecar: &ReviewSidecar) -> String {
-    let mut keys: Vec<&String> = sidecar.fields.keys().collect();
-    keys.sort();
-    let header = keys
-        .iter()
-        .map(|k| csv_cell(k))
-        .collect::<Vec<_>>()
-        .join(",");
-    let row = keys
-        .iter()
-        .map(|k| {
-            let val = sidecar
-                .fields
-                .get(*k)
-                .and_then(|f| f.value.as_deref())
-                .unwrap_or("");
-            csv_cell(val)
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{header}\n{row}\n")
-}
-
-fn resolve_output_path(path: &Path, templates_dir: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        templates_dir.join(path)
-    };
-    normalize_path(&joined)
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn csv_cell(value: &str) -> String {
-    if value.contains(['"', ',', '\n', '\r']) {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
-    }
 }
 
 fn average_confidence(fields: &BTreeMap<String, ExtractedField>) -> f64 {
@@ -1368,9 +1330,9 @@ mod tests {
                 output_type: "csv".into(),
                 path: String::new(),
                 rename: None,
-                csv_columns: vec![],
             },
             confidence_threshold: 0.5,
+            filehold: FileHold::default(),
             split: None,
             require_review,
         }
@@ -1410,6 +1372,7 @@ mod tests {
             processed_at: String::new(),
             extraction_method: "text-layer".into(),
             ocr_boxes: vec![],
+            filehold_error: None,
         };
         assert!(!routes_to_processed(bare.template, &sidecar));
 
@@ -1653,9 +1616,9 @@ mod tests {
                 output_type: "csv".into(),
                 path: "".into(),
                 rename: None,
-                csv_columns: vec![],
             },
             confidence_threshold: 0.5,
+            filehold: FileHold::default(),
             split: None,
             require_review: true,
         };
@@ -1669,6 +1632,7 @@ mod tests {
             processed_at: "".into(),
             extraction_method: "ocr".into(),
             ocr_boxes: vec![],
+            filehold_error: None,
         };
         assert!(!routes_to_processed(&template, &sidecar));
     }
@@ -1684,6 +1648,7 @@ mod tests {
             processed_at: String::new(),
             extraction_method: "ocr".into(),
             ocr_boxes: vec![],
+            filehold_error: None,
         }
     }
 
@@ -1735,6 +1700,7 @@ mod tests {
             processed_at: String::new(),
             extraction_method: "text-layer".into(),
             ocr_boxes: vec![],
+            filehold_error: None,
         }
     }
 
@@ -1792,16 +1758,19 @@ mod tests {
             "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026.pdf"
         );
         let stem = "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026";
-        let import = r#"\\abbyy\abbyyexport\GeneralScans\{PDFfilename}"#;
-        let csv = build_custom_csv(&template, &sidecar);
-        let expected = format!(
-            "ImportType,ImportFileName,DocumentSchema,Document Group,Key Word Search,Document Description,Employee Number,Employee Name,Work Area,FileDate,Auto-filing Destination\n\
-Document,{import},HR-WHS,WHS Training,{stem},{stem},4130,Alistar Tovio,Steel Proc (PRO),07/12/2026,Human Resources/Scanned Personnel Records//4130\n"
+        let parts = prepare_filehold(&template, &sidecar).unwrap();
+        assert_eq!(parts.archive_name, format!("{stem}.pdf"));
+        assert_eq!(parts.document_name, stem);
+        assert_eq!(parts.schema_name, "HR-WHS");
+        assert_eq!(
+            parts.folder_path,
+            "Human Resources/Scanned Personnel Records/4130"
         );
-        assert_eq!(csv, expected);
-        assert!(csv.contains(r#"\\abbyy\abbyyexport\GeneralScans\{PDFfilename}"#));
-        assert!(!csv.contains(&format!("{stem}.pdf")));
-        assert!(!csv.contains("2026-12-07"));
+        let metadata = format!(
+            "{{\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"Document Description\":\"{stem}\",\"Employee Number\":\"4130\",\"Employee Name\":\"Alistar Tovio\",\"Work Area\":\"Steel Proc (PRO)\",\"FileDate\":\"07/12/2026\"}}"
+        );
+        assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
+        assert!(!metadata.contains("2026-12-07"));
 
         let dated = note_sidecar(&[("swpd", "19990131"), ("staff_id", "4130")]);
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &dated), "31/01/1999");
@@ -1831,42 +1800,48 @@ Document,{import},HR-WHS,WHS Training,{stem},{stem},4130,Alistar Tovio,Steel Pro
             expand_output_value("{vendor}-{order}.PDF", &sidecar),
             "BAYFORD-500560.PDF"
         );
-        let import = &template.output.csv_columns[1].value;
-        assert_eq!(expand_output_value(import, &sidecar), *import);
-        let file_date = template
-            .output
-            .csv_columns
-            .iter()
-            .find(|column| column.header == "FileDate")
-            .unwrap();
-        assert_eq!(file_date.value, "{today}");
-        assert_eq!(
-            expand_output_value(&file_date.value, &sidecar),
+        let parts = prepare_filehold(&template, &sidecar).unwrap();
+        assert_eq!(parts.document_name, "BAYFORD-500560");
+        assert_eq!(parts.archive_name, "BAYFORD-500560.PDF");
+        assert_eq!(parts.schema_name, "ScanAccounts");
+        assert_eq!(parts.folder_path, "A Triple M/Scanned Files/Accounts");
+        let metadata = format!(
+            "{{\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
             today_ddmmyyyy()
         );
+        assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
     }
 
     #[test]
-    fn custom_csv_quotes_a_comma_and_blanks_a_bad_sticker_date() {
+    fn metadata_json_escapes_quotes_and_blanks_a_bad_sticker_date() {
         let mut template = accounts_template();
-        template.output.csv_columns = vec![
-            CsvColumn {
-                header: "Document Description".into(),
+        template.filehold.folder_path = "A Triple M/Scanned Files/Accounts".into();
+        template.filehold.schema_name = "ScanAccounts".into();
+        template.output.rename = Some("{vendor}-{order}.PDF".into());
+        template.filehold.metadata_fields = vec![
+            FileHoldField {
+                name: "Document Description".into(),
                 value: "{DocName}".into(),
             },
-            CsvColumn {
-                header: "FileDate".into(),
+            FileHoldField {
+                name: "FileDate".into(),
                 value: "{dd/mm/yyyy}".into(),
             },
-            CsvColumn {
-                header: "Import".into(),
+            FileHoldField {
+                name: "Import".into(),
                 value: "keep {PDFfilename}".into(),
             },
         ];
-        let sidecar = note_sidecar(&[("swpd", "20260229"), ("DocName", "Bend, \"press\"")]);
+        let sidecar = note_sidecar(&[
+            ("vendor", "BAYFORD"),
+            ("order", "500560"),
+            ("swpd", "20260229"),
+            ("DocName", "Bend, \"press\""),
+        ]);
+        let parts = prepare_filehold(&template, &sidecar).unwrap();
         assert_eq!(
-            build_custom_csv(&template, &sidecar),
-            "Document Description,FileDate,Import\n\"Bend, \"\"press\"\"\",,keep {PDFfilename}\n"
+            parts.metadata.as_deref(),
+            Some("{\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
         );
         assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
 

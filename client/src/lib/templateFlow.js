@@ -33,13 +33,13 @@ function fieldsOf(data) {
   return fields;
 }
 
-function columnsOf(data) {
-  const raw = data?.output?.csv_columns;
+function metadataOf(data) {
+  const raw = data?.filehold?.metadataFields;
   if (!Array.isArray(raw)) return [];
   const columns = [];
   for (const entry of raw) {
-    if (!entry || typeof entry !== 'object' || typeof entry.header !== 'string') continue;
-    const header = entry.header.trim();
+    if (!entry || typeof entry !== 'object' || typeof entry.name !== 'string') continue;
+    const header = entry.name.trim();
     if (!header) continue;
     columns.push({ header, value: typeof entry.value === 'string' ? entry.value : '' });
   }
@@ -62,9 +62,11 @@ export function templateFlow(data) {
   const requireReview = record.require_review === true;
   const destination = requireReview ? 'review' : 'processed';
   const output = record.output && typeof record.output === 'object' ? record.output : {};
-  const csvPath = text(output.path) || '—';
+  const filehold = record.filehold && typeof record.filehold === 'object' ? record.filehold : {};
+  const folderPath = text(filehold.folderPath) || '—';
+  const schemaName = text(filehold.schemaName) || '—';
   const rename = text(output.rename) || '—';
-  const columns = columnsOf(record);
+  const columns = metadataOf(record);
 
   /** @type {{ kind: string, title: string, field?: string, lines: { label: string, value: string }[], columns?: { header: string, value: string }[] }[]} */
   const nodes = [
@@ -100,7 +102,8 @@ export function templateFlow(data) {
     kind: 'output',
     title: 'Output',
     lines: [
-      { label: 'CSV path', value: csvPath },
+      { label: 'Folder', value: folderPath },
+      { label: 'Schema', value: schemaName },
       { label: 'Rename', value: rename }
     ],
     columns

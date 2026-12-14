@@ -146,32 +146,7 @@ fn planned_rename(
     template: &template::Template,
     sidecar: &template::ReviewSidecar,
 ) -> Option<String> {
-    let pattern = template.output.rename.as_deref()?;
-    if pattern.trim().is_empty() {
-        return None;
-    }
-    if template.id == "swp" && !template::swp_output_name_ready(sidecar) {
-        return None;
-    }
-    let new_name = template::expand_output_value(pattern, sidecar);
-    if new_name.is_empty() || new_name == pattern {
-        return None;
-    }
-    if template.id == "swp" && !usable_swp_pdf_name(&new_name) {
-        return None;
-    }
-    Some(new_name)
-}
-
-fn usable_swp_pdf_name(name: &str) -> bool {
-    name.len() <= 240
-        && name.ends_with(".pdf")
-        && name.trim() == name
-        && !name.contains('{')
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.chars().any(|ch| ch.is_control())
+    template::planned_archive_name(template, sidecar)
 }
 
 async fn maybe_rename(
@@ -220,7 +195,9 @@ async fn maybe_rename(
             let old_csv = dest.with_extension("csv");
             let new_csv = new_path.with_extension("csv");
             if let Err(err) = tokio::fs::rename(&old_csv, &new_csv).await {
-                tracing::error!("CSV rename failed {:?} -> {:?}: {}", old_csv, new_csv, err);
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::error!("CSV rename failed {:?} -> {:?}: {}", old_csv, new_csv, err);
+                }
             }
             new_path
         }
@@ -236,7 +213,6 @@ async fn process_pdf(
     review: &PathBuf,
     processed: &PathBuf,
     exceptions: &PathBuf,
-    templates_dir: &PathBuf,
     templates: &[template::Template],
 ) {
     tracing::info!("Processing PDF: {:?}", path);
@@ -356,23 +332,30 @@ async fn process_pdf(
     let Some(name) = path.file_name() else {
         return;
     };
+    let mut filehold_error = None;
     let accepted_for_processed = match matched {
         Some(template) if template::routes_to_processed(template, &sidecar) => {
-            match template::append_output_csv(template, templates_dir, &sidecar).await {
-                Ok(csv_path) => {
-                    if !csv_path.as_os_str().is_empty() {
-                        tracing::info!("Appended CSV row to {}", csv_path.display());
+            if template::filehold_configured(template) {
+                match swp_api::upload_filehold_document(path, template, &sidecar).await {
+                    Ok(()) => {
+                        tracing::info!("FileHold accepted {:?}", path);
+                        true
                     }
-                    true
+                    Err(message) => {
+                        tracing::error!(
+                            "FileHold upload failed for {:?}: {message}; sending to review",
+                            path
+                        );
+                        filehold_error = Some(message);
+                        false
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(
-                        "CSV append failed for {:?}: {:#}; sending to review",
-                        path,
-                        e
-                    );
-                    false
-                }
+            } else {
+                tracing::info!(
+                    "template={} has no FileHold destination; archiving locally",
+                    template.id
+                );
+                true
             }
         }
         Some(template) if sidecar.status == "matched" => {
@@ -386,6 +369,9 @@ async fn process_pdf(
         }
         _ => false,
     };
+    if let Some(message) = filehold_error {
+        sidecar.filehold_error = Some(message);
+    }
     let place = output_place(matched.is_some(), accepted_for_processed);
     let dest_dir = match place {
         "processed" => processed,
@@ -402,10 +388,6 @@ async fn process_pdf(
     match template::write_review_sidecar(&dest, &sidecar).await {
         Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
-    }
-    match template::write_per_file_csv(&dest, &sidecar, matched).await {
-        Ok(csv_path) => tracing::info!("Wrote per-file CSV {:?}", csv_path),
-        Err(e) => tracing::error!("Per-file CSV failed for {:?}: {:#}", dest, e),
     }
 
     let _final = maybe_rename(&dest, matched, &sidecar).await;
@@ -449,7 +431,6 @@ async fn main() -> Result<()> {
                     &cfg.review,
                     &cfg.processed,
                     &cfg.exceptions,
-                    &cfg.templates,
                     &templates,
                 )
                 .await;
@@ -472,7 +453,6 @@ async fn main() -> Result<()> {
                         &cfg.review,
                         &cfg.processed,
                         &cfg.exceptions,
-                        &cfg.templates,
                         &templates,
                     )
                     .await;
@@ -550,6 +530,7 @@ mod tests {
                 processed_at: String::new(),
                 extraction_method: "text-layer".into(),
                 ocr_boxes: vec![],
+                filehold_error: None,
             }
         }
 

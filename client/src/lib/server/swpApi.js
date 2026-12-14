@@ -88,6 +88,15 @@ async function writeStored(file, config) {
  * @param {string} [file]
  * @param {NodeJS.ProcessEnv} [env]
  */
+/**
+ * Full settings, including the token. Server code only.
+ * @param {string} [file]
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export async function loadSwpRuntime(file = swpApiFilePath(), env = process.env) {
+  return applyEnvToken(await readStored(file), env);
+}
+
 export async function loadSwpSettings(file = swpApiFilePath(), env = process.env) {
   try {
     const stored = await readStored(file);
