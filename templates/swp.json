@@ -42,13 +42,11 @@
     "folderPath": "Human Resources/Scanned Personnel Records/{StaffID}",
     "schemaName": "HR-WHS",
     "metadataFields": [
-      {"name": "Document Group", "value": "WHS Training"},
-      {"name": "Key Word Search", "value": "{filename}"},
-      {"name": "Document Description", "value": "{filename}"},
-      {"name": "Employee Number", "value": "{StaffID}"},
+      {"name": "Document Description", "value": "{DocName}"},
       {"name": "Employee Name", "value": "{EmployeeName}"},
-      {"name": "Work Area", "value": "{WorkArea}"},
-      {"name": "FileDate", "value": "{dd/mm/yyyy}"}
+      {"name": "Work Area ", "value": "{WorkArea}"},
+      {"name": "Document Group", "value": "WHS Training"},
+      {"name": "Key Word Search", "value": "{filename}"}
     ]
   },
   "confidence_threshold": 0.5

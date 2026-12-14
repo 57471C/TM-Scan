@@ -39,8 +39,8 @@ function metadataOf(data) {
   const columns = [];
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object' || typeof entry.name !== 'string') continue;
-    const header = entry.name.trim();
-    if (!header) continue;
+    const header = entry.name;
+    if (!header.trim() || /[\u0000-\u001f]/.test(header)) continue;
     columns.push({ header, value: typeof entry.value === 'string' ? entry.value : '' });
   }
   return columns;

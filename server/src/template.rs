@@ -594,8 +594,8 @@ pub(crate) struct FileHoldParts {
     pub metadata: Option<String>,
 }
 
-/// Expanded FileHold form values. `metadata` is the extracted fields plus the
-/// template's FileHold fields, and is omitted when both are empty.
+/// Expanded FileHold form values. `metadata` is only the template's
+/// metadata fields, in that order, and is omitted when the list is empty.
 pub(crate) fn prepare_filehold(
     template: &Template,
     sidecar: &ReviewSidecar,
@@ -617,12 +617,13 @@ pub(crate) fn prepare_filehold(
     if document_name.is_empty() {
         return Err("FileHold document name is not ready".to_string());
     }
+    let metadata = metadata_json(template, sidecar, &document_name);
     Ok(FileHoldParts {
         folder_path,
         schema_name,
         document_name,
         archive_name,
-        metadata: metadata_json(template, sidecar),
+        metadata,
     })
 }
 
@@ -683,32 +684,23 @@ fn usable_schema(value: &str) -> bool {
         && !value.chars().any(|ch| ch.is_control())
 }
 
-fn metadata_json(template: &Template, sidecar: &ReviewSidecar) -> Option<String> {
+fn metadata_json(
+    template: &Template,
+    sidecar: &ReviewSidecar,
+    document_name: &str,
+) -> Option<String> {
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
-    let mut extracted: Vec<(String, String)> = Vec::new();
-    for (name, field) in &sidecar.fields {
-        let name = name.trim();
-        if !usable_meta_name(name) {
-            continue;
-        }
-        let Some(value) = field.value.as_deref().map(str::trim) else {
-            continue;
-        };
-        if value.is_empty() || seen.contains_key(name) {
-            continue;
-        }
-        seen.insert(name.to_string(), ());
-        extracted.push((name.to_string(), value.to_string()));
-    }
-    extracted.sort_by(|left, right| left.0.cmp(&right.0));
-    pairs.append(&mut extracted);
     for field in &template.filehold.metadata_fields {
-        let name = field.name.trim();
+        let name = field.name.as_str();
         if !usable_meta_name(name) || seen.contains_key(name) {
             continue;
         }
-        let value = expand_output_value(&field.value, sidecar);
+        let value = if field.value.trim() == "{filename}" {
+            document_name.to_string()
+        } else {
+            expand_output_value(&field.value, sidecar)
+        };
         seen.insert(name.to_string(), ());
         pairs.push((name.to_string(), value));
     }
@@ -729,7 +721,7 @@ fn metadata_json(template: &Template, sidecar: &ReviewSidecar) -> Option<String>
 }
 
 fn usable_meta_name(name: &str) -> bool {
-    !name.is_empty() && !name.chars().any(|ch| ch.is_control())
+    !name.trim().is_empty() && !name.chars().any(|ch| ch.is_control())
 }
 
 /// API values are notes. They must not change match status or confidence.
@@ -1814,7 +1806,7 @@ mod tests {
             "Human Resources/Scanned Personnel Records/4130"
         );
         let metadata = format!(
-            "{{\"DocName\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"EmployeeName\":\"Alistar Tovio\",\"WorkArea\":\"Steel Proc (PRO)\",\"doc_id\":\"469\",\"staff_id\":\"4130\",\"swpd\":\"20261207\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"Document Description\":\"{stem}\",\"Employee Number\":\"4130\",\"Employee Name\":\"Alistar Tovio\",\"Work Area\":\"Steel Proc (PRO)\",\"FileDate\":\"07/12/2026\"}}"
+            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\"}}"
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("2026-12-07"));
@@ -1854,7 +1846,7 @@ mod tests {
         assert_eq!(parts.schema_name, "ScanAccounts");
         assert_eq!(parts.folder_path, "A Triple M/Scanned Files/Accounts");
         let metadata = format!(
-            "{{\"DocName\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"order\":\"500560\",\"swpd\":\"20261207\",\"vendor\":\"BAYFORD\",\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
+            "{{\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
             today_ddmmyyyy()
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
@@ -1889,7 +1881,7 @@ mod tests {
         let parts = prepare_filehold(&template, &sidecar).unwrap();
         assert_eq!(
             parts.metadata.as_deref(),
-            Some("{\"DocName\":\"Bend, \\\"press\\\"\",\"order\":\"500560\",\"swpd\":\"20260229\",\"vendor\":\"BAYFORD\",\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
+            Some("{\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
         );
         assert_eq!(expand_output_value("{yyyymmdd}", &sidecar), "");
         assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");

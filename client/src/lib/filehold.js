@@ -35,7 +35,7 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
     schemaName,
     documentName,
     archiveName,
-    metadata: metadataJson(template, sidecar, now)
+    metadata: metadataJson(template, sidecar, now, documentName)
   };
 }
 
@@ -236,27 +236,25 @@ function usableSchema(value) {
  * @param {any} sidecar
  * @param {Date} now
  */
-function metadataJson(template, sidecar, now) {
+/**
+ * Template metadata fields only, in template order. A trailing space in a key is kept.
+ * `{filename}` is the document name, which is the archive filename without its extension.
+ * @param {any} template
+ * @param {any} sidecar
+ * @param {Date} now
+ * @param {string} documentName
+ */
+function metadataJson(template, sidecar, now, documentName) {
   /** @type {Record<string, string>} */
   const pairs = {};
-  const extracted = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
-  for (const name of Object.keys(extracted).sort()) {
-    const key = text(name);
-    if (!key || /[\u0000-\u001f]/.test(key) || Object.prototype.hasOwnProperty.call(pairs, key)) continue;
-    const value = extracted[name]?.value;
-    if (value == null) continue;
-    const stored = String(value).trim();
-    if (!stored) continue;
-    pairs[key] = stored;
-  }
   const raw = template?.filehold?.metadataFields;
-  if (Array.isArray(raw)) {
-    for (const field of raw) {
-      const name = text(field?.name);
-      if (!name || /[\u0000-\u001f]/.test(name) || Object.prototype.hasOwnProperty.call(pairs, name)) continue;
-      const value = typeof field?.value === 'string' ? field.value : '';
-      pairs[name] = expandOutputValue(value, sidecar, now);
-    }
+  if (!Array.isArray(raw)) return null;
+  for (const field of raw) {
+    if (!field || typeof field.name !== 'string') continue;
+    const name = field.name;
+    if (!name.trim() || /[\u0000-\u001f]/.test(name) || Object.prototype.hasOwnProperty.call(pairs, name)) continue;
+    const value = typeof field.value === 'string' ? field.value : '';
+    pairs[name] = value.trim() === '{filename}' ? documentName : expandOutputValue(value, sidecar, now);
   }
   if (Object.keys(pairs).length === 0) return null;
   return JSON.stringify(pairs);

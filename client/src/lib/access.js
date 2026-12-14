@@ -290,8 +290,8 @@ export function parseTemplate(data) {
   const metadataFields = Array.isArray(filehold.metadataFields)
     ? filehold.metadataFields.flatMap((field) => {
         if (!field || typeof field !== 'object' || typeof field.name !== 'string') return [];
-        const name = field.name.trim();
-        if (!name || name.length > 80 || /[\u0000-\u001f]/.test(name)) return [];
+        const name = field.name;
+        if (!name.trim() || name.length > 80 || /[\u0000-\u001f]/.test(name)) return [];
         return [{ name, value: typeof field.value === 'string' ? field.value : '' }];
       })
     : [];
