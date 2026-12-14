@@ -206,6 +206,36 @@ export function workspaceHref(folder, doc) {
   return `/?${params.toString()}`;
 }
 
+/**
+ * The queue row after `filename`. Null when that row is missing or last.
+ * @param {{ filename?: string }[] | null | undefined} documents
+ * @param {string} filename
+ */
+export function nextQueueFilename(documents, filename) {
+  const list = Array.isArray(documents) ? documents : [];
+  const index = list.findIndex((doc) => doc?.filename === filename);
+  if (index < 0) return null;
+  const next = list[index + 1]?.filename;
+  return typeof next === 'string' && next ? next : null;
+}
+
+/**
+ * Review URL after a successful approve. `next` is the following queue row.
+ * @param {{ moved: string, queued: boolean, next?: string | null, original?: string }} input
+ */
+export function approveHref({ moved, queued, next, original }) {
+  const params = new URLSearchParams({
+    folder: 'review',
+    moved: String(moved || ''),
+    queued: queued ? '1' : '0'
+  });
+  const nextName = safePdfName(next || '');
+  if (nextName && nextName !== safePdfName(original || '') && nextName !== safePdfName(moved || '')) {
+    params.set('doc', nextName);
+  }
+  return `/?${params.toString()}`;
+}
+
 /** Sidebar folders. The templates entry is the admin flowchart, not a PDF list. */
 export function visibleFolders(folders, admin) {
   return (folders || []).filter((folder) => folder.id !== 'templates' || admin);

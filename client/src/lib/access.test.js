@@ -17,6 +17,8 @@ import {
   safePdfName,
   parseOcrBoxes,
   summarizeDocument,
+  approveHref,
+  nextQueueFilename,
   templateFlowHref,
   visibleFolders,
   workspaceHref
@@ -218,6 +220,23 @@ test('summarize reads the sidecar columns and approval confirms edited fields', 
   assert.equal(withApi.fields.EmployeeName.value, 'Ada');
   assert.equal(withApi.fields.WorkArea, undefined);
   assert.equal(withApi.fields.staff_id.value, '1426');
+});
+
+test('approve advances to the next queue row and clears the last one', () => {
+  const documents = [{ filename: 'a.pdf' }, { filename: 'b.pdf' }, { filename: 'c.pdf' }];
+  assert.equal(nextQueueFilename(documents, 'a.pdf'), 'b.pdf');
+  assert.equal(nextQueueFilename(documents, 'c.pdf'), null);
+  assert.equal(nextQueueFilename(documents, 'missing.pdf'), null);
+  assert.equal(nextQueueFilename([], 'a.pdf'), null);
+  const advanced = new URL(approveHref({ moved: 'a-renamed.pdf', queued: true, next: 'b.pdf', original: 'a.pdf' }), 'http://local');
+  assert.equal(advanced.searchParams.get('folder'), 'review');
+  assert.equal(advanced.searchParams.get('doc'), 'b.pdf');
+  assert.equal(advanced.searchParams.get('moved'), 'a-renamed.pdf');
+  assert.equal(advanced.searchParams.get('queued'), '1');
+  const cleared = new URL(approveHref({ moved: 'c-renamed.pdf', queued: false, next: null, original: 'c.pdf' }), 'http://local');
+  assert.equal(cleared.searchParams.get('doc'), null);
+  assert.equal(cleared.searchParams.get('queued'), '0');
+  assert.equal(new URL(approveHref({ moved: 'a.pdf', queued: false, next: 'a.pdf', original: 'a.pdf' }), 'http://local').searchParams.get('doc'), null);
 });
 
 test('workspace links keep the folder and document', () => {

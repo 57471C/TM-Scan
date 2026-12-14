@@ -1395,14 +1395,22 @@
                 class="flex min-h-0 flex-1 flex-col overflow-hidden"
                 use:enhance={() => {
                   submitting = true;
-                  return async ({ update }) => {
-                    await update();
-                    submitting = false;
+                  return async ({ result, update }) => {
+                    try {
+                      if (result.type === 'redirect') {
+                        await goto(result.location, { invalidateAll: true, noScroll: true, keepFocus: false });
+                        return;
+                      }
+                      await update();
+                    } finally {
+                      submitting = false;
+                    }
                   };
                 }}
               >
                 <div class="min-h-0 flex-1 space-y-1 overflow-auto px-4 py-3">
                   <input type="hidden" name="filename" value={data.selected.filename} />
+                  <input type="hidden" name="next" value={nextDoc?.filename || ''} />
                   {#if reviewFields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}

@@ -2,6 +2,7 @@ import { error, fail, isRedirect, redirect } from '@sveltejs/kit';
 import {
   FOLDERS,
   accessLabel,
+  approveHref,
   documentDetail,
   isAdmin,
   safeFieldName,
@@ -136,12 +137,16 @@ export const actions = {
         edits,
         user
       });
-      const params = new URLSearchParams({
-        folder: 'review',
-        moved: result.filename,
-        queued: result.queued ? '1' : '0'
-      });
-      throw redirect(303, `/?${params.toString()}`);
+      const next = safePdfName(String(data.get('next') || ''));
+      throw redirect(
+        303,
+        approveHref({
+          moved: result.filename,
+          queued: result.queued,
+          next,
+          original: filename
+        })
+      );
     } catch (cause) {
       if (isRedirect(cause)) throw cause;
       const shareError = cause instanceof ShareError || cause?.name === 'ShareError';
