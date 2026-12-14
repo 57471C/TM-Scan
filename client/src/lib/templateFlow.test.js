@@ -38,15 +38,19 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(line(swp, 'output', 'Folder'), 'Human Resources/Scanned Personnel Records/{StaffID}');
   assert.equal(line(swp, 'output', 'Schema'), 'HR-WHS');
   assert.equal(line(swp, 'output', 'Rename'), '{StaffID}-{DocName}-{yyyymmdd}.pdf');
-  assert.equal(swp.nodes.at(-1).columns.length, 5);
+  assert.equal(swp.nodes.at(-1).columns.length, 7);
   assert.equal(swp.nodes.at(-1).columns[0].header, 'Document Description');
   assert.equal(swp.nodes.at(-1).columns[0].value, '{DocName}');
-  assert.equal(swp.nodes.at(-1).columns[2].header, 'Work Area ');
-  assert.equal(swp.nodes.at(-1).columns[2].value, '{WorkArea}');
-  assert.equal(swp.nodes.at(-1).columns[3].header, 'Document Group');
-  assert.equal(swp.nodes.at(-1).columns[3].value, 'WHS Training');
-  assert.equal(swp.nodes.at(-1).columns.at(-1).header, 'Key Word Search');
-  assert.equal(swp.nodes.at(-1).columns.at(-1).value, '{filename}');
+  assert.equal(swp.nodes.at(-1).columns[1].header, 'Employee Number');
+  assert.equal(swp.nodes.at(-1).columns[1].value, '{staff_id}');
+  assert.equal(swp.nodes.at(-1).columns[3].header, 'Work Area ');
+  assert.equal(swp.nodes.at(-1).columns[3].value, '{WorkArea}');
+  assert.equal(swp.nodes.at(-1).columns[4].header, 'Document Group');
+  assert.equal(swp.nodes.at(-1).columns[4].value, 'WHS Training');
+  assert.equal(swp.nodes.at(-1).columns[5].header, 'Key Word Search');
+  assert.equal(swp.nodes.at(-1).columns[5].value, '{filename}');
+  assert.equal(swp.nodes.at(-1).columns[6].header, 'FileDate');
+  assert.equal(swp.nodes.at(-1).columns[6].value, '{dd-mm-yyyy}');
 
   assert.deepEqual(accounts.nodes.map((node) => node.kind), ['trigger', 'field', 'field', 'route', 'output']);
   assert.equal(line(accounts, 'trigger', 'Keywords'), 'AccountsAP');

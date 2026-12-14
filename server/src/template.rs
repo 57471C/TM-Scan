@@ -407,7 +407,7 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
 }
 
 /// `{today}` stays the UTC date used by AccountsAP.
-/// `{yyyymmdd}`, `{ddmmyyyy}`, and `{dd/mm/yyyy}` come from the SWP sticker (`swpd`).
+/// `{yyyymmdd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker (`swpd`).
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
     let saved_pdf = "\u{1}PDFfilename\u{1}";
     let mut out = value.replace("{PDFfilename}", saved_pdf);
@@ -440,6 +440,10 @@ fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
         let slashed = dates.as_ref().map(|pair| pair.1.as_str()).unwrap_or("");
         *out = out.replace("{dd/mm/yyyy}", slashed);
     }
+    if out.contains("{dd-mm-yyyy}") {
+        let dashed = dates.as_ref().map(|pair| pair.2.as_str()).unwrap_or("");
+        *out = out.replace("{dd-mm-yyyy}", dashed);
+    }
     let stem = swp_filename_stem(sidecar);
     if out.contains("{filename}") {
         *out = out.replace("{filename}", stem.as_deref().unwrap_or(""));
@@ -468,8 +472,8 @@ fn field_text<'a>(sidecar: &'a ReviewSidecar, name: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-/// `swpd` is yyyymmdd from the sticker. The pair is `(ddmmyyyy, dd/mm/yyyy)`.
-pub(crate) fn sticker_file_dates(swpd: &str) -> Option<(String, String)> {
+/// `swpd` is yyyymmdd from the sticker. The triple is `(ddmmyyyy, dd/mm/yyyy, dd-mm-yyyy)`.
+pub(crate) fn sticker_file_dates(swpd: &str) -> Option<(String, String, String)> {
     let text = swpd.trim();
     if text.len() != 8 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -483,6 +487,7 @@ pub(crate) fn sticker_file_dates(swpd: &str) -> Option<(String, String)> {
     Some((
         format!("{day:02}{month:02}{year:04}"),
         format!("{day:02}/{month:02}/{year:04}"),
+        format!("{day:02}-{month:02}-{year:04}"),
     ))
 }
 
@@ -1747,11 +1752,15 @@ mod tests {
     fn sticker_date_formats_the_swp_file_date_and_name() {
         assert_eq!(
             sticker_file_dates("20261207"),
-            Some(("07122026".into(), "07/12/2026".into()))
+            Some(("07122026".into(), "07/12/2026".into(), "07-12-2026".into()))
+        );
+        assert_eq!(
+            sticker_file_dates("20261212"),
+            Some(("12122026".into(), "12/12/2026".into(), "12-12-2026".into()))
         );
         assert_eq!(
             sticker_file_dates("20240229"),
-            Some(("29022024".into(), "29/02/2024".into()))
+            Some(("29022024".into(), "29/02/2024".into(), "29-02-2024".into()))
         );
         assert_eq!(sticker_file_dates("20260229"), None);
         assert_eq!(sticker_file_dates("20261301"), None);
@@ -1760,7 +1769,7 @@ mod tests {
         assert_eq!(sticker_file_dates(""), None);
         assert_eq!(
             sticker_file_dates(" 20261207 "),
-            Some(("07122026".into(), "07/12/2026".into()))
+            Some(("07122026".into(), "07/12/2026".into(), "07-12-2026".into()))
         );
         assert_eq!(sticker_file_dates("18991231"), None);
         assert_eq!(sticker_file_dates("21010101"), None);
@@ -1768,7 +1777,7 @@ mod tests {
         assert_eq!(sticker_file_dates("19000229"), None);
         assert_eq!(
             sticker_file_dates("20000229"),
-            Some(("29022000".into(), "29/02/2000".into()))
+            Some(("29022000".into(), "29/02/2000".into(), "29-02-2000".into()))
         );
     }
 
@@ -1806,14 +1815,19 @@ mod tests {
             "Human Resources/Scanned Personnel Records/4130"
         );
         let metadata = format!(
-            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\"}}"
+            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Number\":\"4130\",\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"FileDate\":\"07-12-2026\"}}"
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("2026-12-07"));
+        assert!(!metadata.contains("07/12/2026"));
+        for key in ["DocName", "EmployeeName", "WorkArea", "doc_id", "staff_id", "swpd"] {
+            assert!(!metadata.contains(&format!("\"{key}\"")));
+        }
 
         let dated = note_sidecar(&[("swpd", "19990131"), ("staff_id", "4130")]);
         assert_eq!(expand_output_value("{yyyymmdd}", &dated), "19990131");
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &dated), "31/01/1999");
+        assert_eq!(expand_output_value("{dd-mm-yyyy}", &dated), "31-01-1999");
         assert_eq!(expand_output_value("{ddmmyyyy}", &dated), "31011999");
         assert_eq!(expand_output_value("{today}", &dated), today_ddmmyyyy());
         assert_eq!(expand_output_value("{filename}", &dated), "");
@@ -1885,10 +1899,12 @@ mod tests {
         );
         assert_eq!(expand_output_value("{yyyymmdd}", &sidecar), "");
         assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
+        assert_eq!(expand_output_value("{dd-mm-yyyy}", &sidecar), "");
 
         let padded = note_sidecar(&[("swpd", " 20261207 ")]);
         assert_eq!(expand_output_value("{yyyymmdd}", &padded), "20261207");
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &padded), "07/12/2026");
+        assert_eq!(expand_output_value("{dd-mm-yyyy}", &padded), "07-12-2026");
         assert_eq!(expand_output_value("{ddmmyyyy}", &padded), "07122026");
     }
 

@@ -43,10 +43,12 @@
     "schemaName": "HR-WHS",
     "metadataFields": [
       {"name": "Document Description", "value": "{DocName}"},
+      {"name": "Employee Number", "value": "{staff_id}"},
       {"name": "Employee Name", "value": "{EmployeeName}"},
       {"name": "Work Area ", "value": "{WorkArea}"},
       {"name": "Document Group", "value": "WHS Training"},
-      {"name": "Key Word Search", "value": "{filename}"}
+      {"name": "Key Word Search", "value": "{filename}"},
+      {"name": "FileDate", "value": "{dd-mm-yyyy}"}
     ]
   },
   "confidence_threshold": 0.5

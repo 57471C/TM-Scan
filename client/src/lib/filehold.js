@@ -40,7 +40,7 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
 }
 
 /**
- * `{today}` is the UTC date. `{yyyymmdd}`, `{ddmmyyyy}`, and `{dd/mm/yyyy}` come from the SWP sticker.
+ * `{today}` is the UTC date. `{yyyymmdd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
  * `{PDFfilename}` is left unchanged.
  * @param {string} value
  * @param {any} sidecar
@@ -102,6 +102,7 @@ function replaceSwpTokens(out, sidecar) {
   if (out.includes('{yyyymmdd}')) out = out.replaceAll('{yyyymmdd}', dates ? swpd : '');
   if (out.includes('{ddmmyyyy}')) out = out.replaceAll('{ddmmyyyy}', dates?.compact || '');
   if (out.includes('{dd/mm/yyyy}')) out = out.replaceAll('{dd/mm/yyyy}', dates?.slashed || '');
+  if (out.includes('{dd-mm-yyyy}')) out = out.replaceAll('{dd-mm-yyyy}', dates?.dashed || '');
   if (out.includes('{filename}')) out = out.replaceAll('{filename}', swpFilenameStem(sidecar));
   if (out.includes('{StaffID}')) {
     out = out.replaceAll('{StaffID}', fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id'));
@@ -131,7 +132,11 @@ export function stickerFileDates(swpd) {
   if (!isCalendarDate(year, month, day)) return null;
   const dd = String(day).padStart(2, '0');
   const mm = String(month).padStart(2, '0');
-  return { compact: `${dd}${mm}${year}`, slashed: `${dd}/${mm}/${year}` };
+  return {
+    compact: `${dd}${mm}${year}`,
+    slashed: `${dd}/${mm}/${year}`,
+    dashed: `${dd}-${mm}-${year}`
+  };
 }
 
 /** @param {number} year @param {number} month @param {number} day */
