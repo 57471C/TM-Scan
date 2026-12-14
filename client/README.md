@@ -47,7 +47,7 @@ Sign in on the review page. `POST /api/login` checks the password and sets the `
 
 Accounts live in `server/users.json`, next to `config.json`. Each entry has `username`, a bcrypt `password_hash`, and `templates`. `["*"]` grants every template, including unmatched and exception documents, and is the only grant that can open the Users and Settings pages. Other accounts see only documents whose `template_id` is in their list.
 
-The file is seeded with username `admin`, password `admin`, and `templates: ["*"]`. The password is stored only as a hash. An admin can add, edit, and delete users from the Users page. The last admin cannot be deleted.
+Git ignores `server/users.json`. A missing file is seeded with username `admin`, password `admin`, and `templates: ["*"]`. The password is stored only as a hash. An admin can add, edit, and delete users from the Users page. The last admin cannot be deleted.
 
 ## Approve
 
