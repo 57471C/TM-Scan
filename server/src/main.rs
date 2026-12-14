@@ -774,7 +774,7 @@ mod tests {
         ]);
         assert_eq!(
             super::planned_rename(&swp, &ready).as_deref(),
-            Some("4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026.pdf")
+            Some("4130-SWP-PRO - Shuz Tung Mandrel Benders-20261207.pdf")
         );
         let invoice = sidecar(&[
             ("vendor", "BAYFORD"),

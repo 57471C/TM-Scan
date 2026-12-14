@@ -24,7 +24,7 @@ const swpTemplate = {
     { name: 'doc_id', required: true },
     { name: 'staff_id', required: true }
   ],
-  output: { rename: '{StaffID}-{DocName}-{ddmmyyyy}.pdf' },
+  output: { rename: '{StaffID}-{DocName}-{yyyymmdd}.pdf' },
   filehold: {
     folderPath: 'Human Resources/Scanned Personnel Records/{StaffID}',
     schemaName: 'HR-WHS',
@@ -128,14 +128,14 @@ test('approve moves the pdf and sidecar to processed without calling FileHold', 
       now
     });
     assert.equal(result.queued, true);
-    assert.equal(result.filename, '1426-Procedure-12102026.pdf');
+    assert.equal(result.filename, '1426-Procedure-20261012.pdf');
     await assert.rejects(readFile(path.join(root, 'review', 'scan.pdf')));
-    const saved = JSON.parse(await readFile(path.join(root, 'processed', '1426-Procedure-12102026.json'), 'utf8'));
+    const saved = JSON.parse(await readFile(path.join(root, 'processed', '1426-Procedure-20261012.json'), 'utf8'));
     assert.equal(saved.status, 'approved');
     assert.equal(saved.fields.doc_id.value, '32');
     assert.equal(saved.processed_at, '2026-12-08T12:30:00.000Z');
     assert.equal(saved.filehold_error, undefined);
-    assert.equal(await readFile(path.join(root, 'processed', '1426-Procedure-12102026.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(await readFile(path.join(root, 'processed', '1426-Procedure-20261012.pdf'), 'utf8'), '%PDF-1.4\n');
     await assert.rejects(readFile(path.join(root, 'processed', 'swp.csv')));
 
     await putReview(root, 'second.pdf', sidecar({ source_file: 'second.pdf' }));
@@ -146,7 +146,7 @@ test('approve moves the pdf and sidecar to processed without calling FileHold', 
       edits: { doc_id: '7', swpd: '20261013', staff_id: '99' },
       now
     });
-    assert.equal(second.filename, '99-Procedure-13102026.pdf');
+    assert.equal(second.filename, '99-Procedure-20261013.pdf');
     await assert.rejects(readFile(path.join(root, 'processed', 'swp.csv')));
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -466,7 +466,7 @@ test('approve stores edited SWP API fields and skips a blank new one', async () 
       },
     });
     const saved = JSON.parse(
-      await readFile(path.join(root, 'processed', '1426-New name-12102026.json'), 'utf8')
+      await readFile(path.join(root, 'processed', '1426-New name-20261012.json'), 'utf8')
     );
     assert.equal(saved.fields.DocName.value, 'New name');
     assert.equal(saved.fields.EmployeeName.value, 'Ada');
@@ -539,8 +539,8 @@ test('a FileHold share map reads input as intake and output as processed', async
       user: admin
     });
     assert.equal(approved.queued, true);
-    assert.equal(approved.filename, '1426-Procedure-12102026.pdf');
-    assert.equal(await readFile(path.join(share.processed, '1426-Procedure-12102026.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal(approved.filename, '1426-Procedure-20261012.pdf');
+    assert.equal(await readFile(path.join(share.processed, '1426-Procedure-20261012.pdf'), 'utf8'), '%PDF-1.4\n');
     await assert.rejects(readFile(path.join(share.review, 'scan.pdf')));
     await assert.rejects(readFile(path.join(base, 'processed', 'swp.csv')));
   } finally {

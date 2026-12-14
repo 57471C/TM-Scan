@@ -407,7 +407,7 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
 }
 
 /// `{today}` stays the UTC date used by AccountsAP.
-/// `{ddmmyyyy}` and `{dd/mm/yyyy}` come from the SWP sticker (`swpd`, yyyymmdd).
+/// `{yyyymmdd}`, `{ddmmyyyy}`, and `{dd/mm/yyyy}` come from the SWP sticker (`swpd`).
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
     let saved_pdf = "\u{1}PDFfilename\u{1}";
     let mut out = value.replace("{PDFfilename}", saved_pdf);
@@ -426,7 +426,12 @@ pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> Strin
 }
 
 fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
-    let dates = field_text(sidecar, "swpd").and_then(sticker_file_dates);
+    let swpd = field_text(sidecar, "swpd");
+    let dates = swpd.and_then(sticker_file_dates);
+    if out.contains("{yyyymmdd}") {
+        let iso = swpd.filter(|_| dates.is_some()).unwrap_or("");
+        *out = out.replace("{yyyymmdd}", iso);
+    }
     if out.contains("{ddmmyyyy}") {
         let compact = dates.as_ref().map(|pair| pair.0.as_str()).unwrap_or("");
         *out = out.replace("{ddmmyyyy}", compact);
@@ -561,8 +566,11 @@ pub(crate) fn swp_filename_stem(sidecar: &ReviewSidecar) -> Option<String> {
         return None;
     }
     let doc = sanitize_swp_doc_name(field_text(sidecar, "DocName")?)?;
-    let (compact, _) = sticker_file_dates(field_text(sidecar, "swpd")?)?;
-    let stem = format!("{staff}-{doc}-{compact}");
+    let swpd = field_text(sidecar, "swpd")?;
+    if sticker_file_dates(swpd).is_none() {
+        return None;
+    }
+    let stem = format!("{staff}-{doc}-{swpd}");
     if stem.len() > 236 || stem.contains("..") || stem.contains('/') || stem.contains('\\') {
         return None;
     }
@@ -1780,7 +1788,7 @@ mod tests {
         assert!(template.require_review);
         assert_eq!(
             template.output.rename.as_deref(),
-            Some("{StaffID}-{DocName}-{ddmmyyyy}.pdf")
+            Some("{StaffID}-{DocName}-{yyyymmdd}.pdf")
         );
         let sidecar = note_sidecar(&[
             ("swpd", "20261207"),
@@ -1794,9 +1802,9 @@ mod tests {
         assert!(swp_output_name_ready(&sidecar));
         assert_eq!(
             expand_output_value(template.output.rename.as_deref().unwrap(), &sidecar),
-            "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026.pdf"
+            "4130-SWP-PRO - Shuz Tung Mandrel Benders-20261207.pdf"
         );
-        let stem = "4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026";
+        let stem = "4130-SWP-PRO - Shuz Tung Mandrel Benders-20261207";
         let parts = prepare_filehold(&template, &sidecar).unwrap();
         assert_eq!(parts.archive_name, format!("{stem}.pdf"));
         assert_eq!(parts.document_name, stem);
@@ -1812,6 +1820,7 @@ mod tests {
         assert!(!metadata.contains("2026-12-07"));
 
         let dated = note_sidecar(&[("swpd", "19990131"), ("staff_id", "4130")]);
+        assert_eq!(expand_output_value("{yyyymmdd}", &dated), "19990131");
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &dated), "31/01/1999");
         assert_eq!(expand_output_value("{ddmmyyyy}", &dated), "31011999");
         assert_eq!(expand_output_value("{today}", &dated), today_ddmmyyyy());
@@ -1882,9 +1891,11 @@ mod tests {
             parts.metadata.as_deref(),
             Some("{\"DocName\":\"Bend, \\\"press\\\"\",\"order\":\"500560\",\"swpd\":\"20260229\",\"vendor\":\"BAYFORD\",\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
         );
+        assert_eq!(expand_output_value("{yyyymmdd}", &sidecar), "");
         assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
 
         let padded = note_sidecar(&[("swpd", " 20261207 ")]);
+        assert_eq!(expand_output_value("{yyyymmdd}", &padded), "20261207");
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &padded), "07/12/2026");
         assert_eq!(expand_output_value("{ddmmyyyy}", &padded), "07122026");
     }

@@ -36,7 +36,7 @@
     }
   ],
   "output": {
-    "rename": "{StaffID}-{DocName}-{ddmmyyyy}.pdf"
+    "rename": "{StaffID}-{DocName}-{yyyymmdd}.pdf"
   },
   "filehold": {
     "folderPath": "Human Resources/Scanned Personnel Records/{StaffID}",

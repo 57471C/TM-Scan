@@ -40,7 +40,7 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
 }
 
 /**
- * `{today}` is the UTC date. `{ddmmyyyy}` and `{dd/mm/yyyy}` come from the SWP sticker.
+ * `{today}` is the UTC date. `{yyyymmdd}`, `{ddmmyyyy}`, and `{dd/mm/yyyy}` come from the SWP sticker.
  * `{PDFfilename}` is left unchanged.
  * @param {string} value
  * @param {any} sidecar
@@ -97,7 +97,9 @@ function todayDdmmyyyy(now) {
 
 /** @param {string} out @param {any} sidecar */
 function replaceSwpTokens(out, sidecar) {
-  const dates = stickerFileDates(fieldText(sidecar, 'swpd'));
+  const swpd = fieldText(sidecar, 'swpd');
+  const dates = stickerFileDates(swpd);
+  if (out.includes('{yyyymmdd}')) out = out.replaceAll('{yyyymmdd}', dates ? swpd : '');
   if (out.includes('{ddmmyyyy}')) out = out.replaceAll('{ddmmyyyy}', dates?.compact || '');
   if (out.includes('{dd/mm/yyyy}')) out = out.replaceAll('{dd/mm/yyyy}', dates?.slashed || '');
   if (out.includes('{filename}')) out = out.replaceAll('{filename}', swpFilenameStem(sidecar));
@@ -146,9 +148,9 @@ function swpFilenameStem(sidecar) {
   if (!lookupKey(staff).call) return '';
   const doc = sanitizeDocName(fieldText(sidecar, 'DocName'));
   if (!doc) return '';
-  const dates = stickerFileDates(fieldText(sidecar, 'swpd'));
-  if (!dates) return '';
-  const stem = `${staff}-${doc}-${dates.compact}`;
+  const swpd = fieldText(sidecar, 'swpd');
+  if (!stickerFileDates(swpd)) return '';
+  const stem = `${staff}-${doc}-${swpd}`;
   if (stem.length > 236 || stem.includes('..') || stem.includes('/') || stem.includes('\\')) return '';
   return stem;
 }

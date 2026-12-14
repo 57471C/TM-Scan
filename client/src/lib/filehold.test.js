@@ -8,7 +8,7 @@ import { sendFileHoldDocument } from './server/filehold.js';
 
 const swp = {
   id: 'swp',
-  output: { rename: '{StaffID}-{DocName}-{ddmmyyyy}.pdf' },
+  output: { rename: '{StaffID}-{DocName}-{yyyymmdd}.pdf' },
   filehold: {
     folderPath: 'Human Resources/Scanned Personnel Records/{StaffID}',
     schemaName: 'HR-WHS',
@@ -40,7 +40,7 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
     WorkArea: 'Steel Proc (PRO)'
   });
   const request = fileholdRequest(swp, ready, new Date('2026-12-08T00:00:00.000Z'));
-  const stem = '4130-SWP-PRO - Shuz Tung Mandrel Benders-07122026';
+  const stem = '4130-SWP-PRO - Shuz Tung Mandrel Benders-20261207';
   assert.equal(request.ok, true);
   assert.equal(request.documentName, stem);
   assert.equal(request.archiveName, `${stem}.pdf`);
@@ -52,6 +52,8 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   );
   assert.equal(fileholdRequest(swp, sidecar({ swpd: '20261207', staff_id: '4130' })).ok, false);
   assert.equal(stickerFileDates('20260229'), null);
+  assert.equal(expandOutputValue('{yyyymmdd}', sidecar({ swpd: '20261207' })), '20261207');
+  assert.equal(expandOutputValue('{dd/mm/yyyy}', sidecar({ swpd: '20261207' })), '07/12/2026');
   assert.equal(expandOutputValue('{today}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '08/12/2026');
   assert.equal(expandOutputValue('keep {PDFfilename}', sidecar({})), 'keep {PDFfilename}');
 });
