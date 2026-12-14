@@ -57,10 +57,10 @@ function noticeFor(url, folder) {
   }
   const movedName = safePdfName(url.searchParams.get('moved') || '');
   if (!movedName) return null;
-  if (url.searchParams.get('filed') === '0') {
-    return `Approved ${movedName}. It is in processed.`;
+  if (url.searchParams.get('queued') === '1') {
+    return `Approved ${movedName}. It is in processed and will be sent to FileHold.`;
   }
-  return `Approved ${movedName}. It is in FileHold and in processed.`;
+  return `Approved ${movedName}. It is in processed.`;
 }
 
 export async function load({ url, cookies }) {
@@ -139,7 +139,7 @@ export const actions = {
       const params = new URLSearchParams({
         folder: 'review',
         moved: result.filename,
-        filed: result.filed ? '1' : '0'
+        queued: result.queued ? '1' : '0'
       });
       throw redirect(303, `/?${params.toString()}`);
     } catch (cause) {

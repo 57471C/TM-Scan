@@ -2,7 +2,7 @@
 
 Document intake pipeline for Triple M.
 
-Watches a network folder for scanned PDFs, classifies them with explicit templates, extracts fields via OCR (anchor-based rules), and sends accepted PDFs to FileHold. Low-confidence documents are moved to a `review/` folder for human correction.
+Watches a network folder for scanned PDFs, classifies them with explicit templates, extracts fields via OCR (anchor-based rules), and queues accepted PDFs in `processed/`. A poll posts those PDFs to FileHold and moves the accepted ones to `archive/`. Low-confidence documents are moved to a `review/` folder for human correction.
 
 ## Layout
 
@@ -19,7 +19,8 @@ Watches a network folder for scanned PDFs, classifies them with explicit templat
   intake/          ← drop scanned PDFs here (watched)
   review/          ← low-confidence items land here
   exceptions/      ← unmatched PDFs land here
-  processed/       ← successfully handled documents
+  processed/       ← accepted documents waiting to be sent
+  archive/         ← documents FileHold has accepted
   templates/       ← JSON template definitions
 ```
 

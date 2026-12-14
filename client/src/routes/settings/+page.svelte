@@ -165,7 +165,7 @@
         <div>
           <h2 class="type-section-title">FileHold</h2>
           <p class="mt-1 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-            Base directory for the FileHold share. Leave this blank to keep the intake, review, exceptions, processed, and templates paths in config.json.
+            Base directory for the FileHold share. Leave this blank to keep the intake, review, exceptions, processed, archive, and templates paths in config.json.
           </p>
         </div>
         {#if shareMessage}

@@ -693,7 +693,10 @@
   $: serverDetail = data.serverState?.detail || 'Rust server status unknown';
   $: approveError = form?.action === 'approve' && form.filename === data.selected?.filename ? form.error : '';
   $: storedFileHoldError =
-    data.folder === 'review' && typeof data.selected?.filehold_error === 'string' ? data.selected.filehold_error : '';
+    (data.folder === 'review' || data.folder === 'processed') &&
+    typeof data.selected?.filehold_error === 'string'
+      ? data.selected.filehold_error
+      : '';
   $: fileholdError = approveError || storedFileHoldError;
   $: selectedIndex = data.selected
     ? (data.documents || []).findIndex((doc) => doc.filename === data.selected?.filename)
@@ -1482,7 +1485,7 @@
                     <button
                       class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-wait disabled:opacity-60"
                       type="submit"
-                      title="Saves the edited fields, sends this PDF to FileHold, and moves it to processed. (Ctrl+Enter)"
+                      title="Saves the edited fields and moves the PDF and sidecar to processed. FileHold sends it from there. (Ctrl+Enter)"
                       disabled={submitting}
                     >
                       <span>{submitting ? 'Approving…' : 'Approve'}</span>

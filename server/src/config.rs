@@ -12,6 +12,9 @@ pub struct Config {
     pub intake: PathBuf,
     pub review: PathBuf,
     pub processed: PathBuf,
+    /// Sent FileHold documents land here. Omitted or empty means `<processed parent>/archive`.
+    #[serde(default)]
+    pub archive: PathBuf,
     pub templates: PathBuf,
     /// Unmatched PDFs land here. Omitted or empty means `<intake parent>/exceptions`.
     #[serde(default)]
@@ -52,7 +55,11 @@ impl Config {
         if self.exceptions.as_os_str().is_empty() {
             self.exceptions = default_exceptions_dir(&self.intake);
         }
+        let archive_set = !self.archive.as_os_str().is_empty();
         self.apply_base_directory();
+        if !archive_set {
+            self.archive = default_archive_dir(&self.processed);
+        }
     }
 
     fn apply_base_directory(&mut self) {
@@ -89,6 +96,7 @@ impl Config {
             ("intake", &self.intake),
             ("review", &self.review),
             ("processed", &self.processed),
+            ("archive", &self.archive),
             ("exceptions", &self.exceptions),
             ("templates", &self.templates),
         ] {
@@ -126,6 +134,13 @@ fn default_exceptions_dir(intake: &Path) -> PathBuf {
     match intake.parent() {
         Some(parent) => parent.join("exceptions"),
         None => PathBuf::from("exceptions"),
+    }
+}
+
+fn default_archive_dir(processed: &Path) -> PathBuf {
+    match processed.parent() {
+        Some(parent) => parent.join("archive"),
+        None => PathBuf::from("archive"),
     }
 }
 
@@ -247,6 +262,10 @@ mod tests {
         assert_eq!(
             cfg.exceptions,
             PathBuf::from("/mnt/k_drive/Temp/TM-Scan/exceptions")
+        );
+        assert_eq!(
+            cfg.archive,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/archive")
         );
     }
 
@@ -444,6 +463,7 @@ mod tests {
         assert_eq!(cfg.review, base.join("review"));
         assert_eq!(cfg.exceptions, base.join("exceptions"));
         assert_eq!(cfg.processed, base.join("output"));
+        assert_eq!(cfg.archive, base.join("archive"));
         assert_eq!(
             cfg.templates,
             PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")

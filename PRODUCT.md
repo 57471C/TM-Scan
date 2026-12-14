@@ -12,7 +12,7 @@ Primary users are Triple M department staff (Accounts AP, Safety/SWP) and intern
 
 ## Product Purpose
 
-Internal document intake and review pipeline for Triple M. A Rust server watches an SMB share for scanned PDFs, extracts text from the PDF text layer, classifies documents using JSON templates, extracts structured fields, and writes sidecars. Accepted PDFs are posted to FileHold. The SvelteKit review client lets staff inspect flagged or review-required PDFs, verify or edit extracted fields alongside PDF anchor highlights and OCR text, and approve or move documents to `processed/`. Success is fast, accurate field verification and approval with zero missed required fields.
+Internal document intake and review pipeline for Triple M. A Rust server watches an SMB share for scanned PDFs, extracts text from the PDF text layer, classifies documents using JSON templates, extracts structured fields, and writes sidecars. Accepted PDFs wait in `processed/` until a poll posts them to FileHold and moves them to `archive/`. The SvelteKit review client lets staff inspect flagged or review-required PDFs, verify or edit extracted fields alongside PDF anchor highlights and OCR text, and approve or move documents to `processed/`. Success is fast, accurate field verification and approval with zero missed required fields.
 
 ## Positioning
 
@@ -23,14 +23,14 @@ Purpose-built internal operational tool coupled directly to Triple M's SMB share
 - Desktop-first web workspace accessed over VPN via hostname `marker` (or `localhost:5173`).
 - Split layout: folder sidebar, resizable PDF queue table with bulk select/move/delete, resizable right-hand PDF preview (`pdfjs-dist` with template anchor highlights), editable sidecar fields, and OCR text pane; dark mode default with light mode toggle persisted in `localStorage`.
 - Data resides on SMB share mounted at `/mnt/k_drive/Temp/TM-Scan/` (`TM_SCAN_ROOT` override); Rust server and Vite/SvelteKit client run on Linux Mint (`/home/terry/TM-Scan/`).
-- Active templates: `AccountsAP` (Accounts AP Invoice: `vendor`, `order`, renamed PDF posted to FileHold) and `swp` (Safe Work Procedure: `SWPD:`, `doc_id`, `staff_id`, page-split, `require_review: true`, posted to FileHold on approve).
+- Active templates: `AccountsAP` (Accounts AP Invoice: `vendor`, `order`, renamed PDF queued for FileHold) and `swp` (Safe Work Procedure: `SWPD:`, `doc_id`, `staff_id`, page-split, `require_review: true`, queued for FileHold on approve).
 
 ## Capabilities and Constraints
 
 - Never bind to port 8080 (owned by another service; Vite uses 5173).
 - Vite must preserve `server.host: true` and `allowedHosts: ['marker', 'localhost']` for VPN access.
 - OCR fallback is disabled; only the PDF text layer is used.
-- Routing: full matches go to `processed/` after a FileHold upload when the template configures one; low-confidence, incomplete, or `require_review: true` (SWP always requires human review) go to `review/`; unmatched go to `exceptions/`. A failed upload stays in `review/` with the error.
+- Routing: full matches go to `processed/`; low-confidence, incomplete, or `require_review: true` (SWP always requires human review) go to `review/`; unmatched go to `exceptions/`. A poll posts configured FileHold documents from `processed/` and moves successes to `archive/`. A failed upload stays in `processed/` and is retried.
 - Local auth (`POST /api/login`, `tm_scan_session` cookie, bcrypt hashes in `server/users.json`) with per-template access; `["*"]` required for `/users` and unmatched/exceptions; last admin cannot be deleted.
 - Admin Settings page (accounts with `["*"]`) runs `scripts/` to stop/build/restart the Rust server and Vite client, and stores the SWP API token server-side; live server status indicator in header; template flowcharts in `templates` view and `/templates`. `GET /server-status` requires that same admin session.
 - Preserve existing Triple M / TM-Scan terminology (`intake`, `review`, `exceptions`, `processed`, `templates`, `sidecar`, `SWPD`, `AccountsAP`).

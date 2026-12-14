@@ -2,9 +2,9 @@
 
 ## Architecture
 
-- **Server** (Rust): runs on the Linux Mint box at `/home/terry/TM-Scan/server`. Watches the SMB share for PDFs, extracts text, matches templates, and writes sidecars. Accounts AP auto-route posts the PDF to FileHold.
+- **Server** (Rust): runs on the Linux Mint box at `/home/terry/TM-Scan/server`. Watches the SMB share for PDFs, extracts text, matches templates, and writes sidecars. Each poll posts PDFs waiting in `processed/` to FileHold and moves accepted ones to `archive/`.
 - **Client** (SvelteKit): in `client/`. Review UI. Dev server must be reachable over VPN via hostname `marker`.
-- **Data**: lives on the SMB share mounted at `/mnt/k_drive/Temp/TM-Scan/` (`intake/`, `review/`, `exceptions/`, `processed/`, `templates/`).
+- **Data**: lives on the SMB share mounted at `/mnt/k_drive/Temp/TM-Scan/` (`intake/`, `review/`, `exceptions/`, `processed/`, `archive/`, `templates/`).
 
 ## Hard constraints
 
@@ -12,7 +12,7 @@
 - Client Vite config must keep `server.host: true` and `allowedHosts: ['marker', 'localhost']` so it works over VPN.
 - Templates are JSON files on the share. Classification is by sticker tag (e.g. `SWPD:`).
 - OCR fallback is currently disabled. Only the PDF text layer is used.
-- Low-confidence or incomplete matches go to `review/`. Unmatched go to `exceptions/`. Full matches go to `processed/`. A configured FileHold template is posted first; a failed upload stays in `review/` with the error. SWP always requires review, and approve posts it.
+- Low-confidence or incomplete matches go to `review/`. Unmatched go to `exceptions/`. Full matches, and approved SWP documents, go to `processed/`. The poll posts a configured FileHold template from there. Success moves the PDF and sidecar to `archive/`. A non-2xx response or a timeout stays in `processed/` and is retried. SWP always requires review. Approve moves it to `processed/` and does not call FileHold itself.
 
 ## Settings
 

@@ -51,7 +51,7 @@ The file is seeded with username `admin`, password `admin`, and `templates: ["*"
 
 ## Approve
 
-Approving a document in `review` writes the edited field values into the sidecar. When the template has a FileHold folder and schema, approve posts the PDF to FileHold and then moves the PDF and sidecar to `processed`. A failed upload stays in `review` and shows the error. A document with no FileHold destination is archived locally. Required template fields must be filled in. Approve is not offered for the other folders.
+Approving a document in `review` writes the edited field values into the sidecar and moves the PDF and sidecar to `processed`. It does not call FileHold. The scan server posts processed PDFs on its poll and moves accepted ones to `archive/`. A failed upload stays in `processed` and is retried. Required template fields must be filled in. A FileHold template also needs a usable document name before approve will move it. Approve is not offered for the other folders.
 
 ## Tests
 

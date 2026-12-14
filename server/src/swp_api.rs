@@ -525,6 +525,10 @@ fn upload_curl_args(url: &str, header: &Path, body: &Path, output: &Path) -> Vec
     ]
 }
 
+fn http_success(code: &str) -> bool {
+    matches!(code.parse::<u16>(), Ok(status) if (200..300).contains(&status))
+}
+
 fn filehold_failure(code: &str, body: &[u8], token: &str) -> Option<String> {
     let parsed = if body.len() > MAX_BODY {
         None
@@ -535,7 +539,7 @@ fn filehold_failure(code: &str, body: &[u8], token: &str) -> Option<String> {
         .as_ref()
         .and_then(Value::as_object)
         .and_then(|obj| json_message(obj, token));
-    if matches!(code, "200" | "201" | "204") {
+    if http_success(code) {
         let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
             return None;
         };
@@ -741,6 +745,11 @@ mod tests {
             Some("FileHold upload failed (HTTP 401)")
         );
         let empty = filehold_failure("200", b"", token);
+        assert!(filehold_failure("202", b"", token).is_none());
+        assert_eq!(
+            filehold_failure("302", b"nope", token).as_deref(),
+            Some("FileHold upload failed (HTTP 302)")
+        );
         assert!(empty.is_none());
         let omitted = multipart_body(
             boundary,

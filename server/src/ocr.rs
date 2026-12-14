@@ -16,7 +16,7 @@
 //! `process_pdf` uses it only after the full page matched no template.
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -50,7 +50,7 @@ pub const METHOD_OCR: &str = "ocr";
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// One Tesseract word, in pixels of the 300 DPI page image. Origin is the top left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrBox {
     pub text: String,
     pub x: u32,

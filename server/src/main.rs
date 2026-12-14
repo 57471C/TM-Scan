@@ -332,32 +332,8 @@ async fn process_pdf(
     let Some(name) = path.file_name() else {
         return;
     };
-    let mut filehold_error = None;
     let accepted_for_processed = match matched {
-        Some(template) if template::routes_to_processed(template, &sidecar) => {
-            if template::filehold_configured(template) {
-                match swp_api::upload_filehold_document(path, template, &sidecar).await {
-                    Ok(()) => {
-                        tracing::info!("FileHold accepted {:?}", path);
-                        true
-                    }
-                    Err(message) => {
-                        tracing::error!(
-                            "FileHold upload failed for {:?}: {message}; sending to review",
-                            path
-                        );
-                        filehold_error = Some(message);
-                        false
-                    }
-                }
-            } else {
-                tracing::info!(
-                    "template={} has no FileHold destination; archiving locally",
-                    template.id
-                );
-                true
-            }
-        }
+        Some(template) if template::routes_to_processed(template, &sidecar) => true,
         Some(template) if sidecar.status == "matched" => {
             tracing::info!(
                 "template={} confidence={} is not above threshold {}; sending to review",
@@ -369,9 +345,6 @@ async fn process_pdf(
         }
         _ => false,
     };
-    if let Some(message) = filehold_error {
-        sidecar.filehold_error = Some(message);
-    }
     let place = output_place(matched.is_some(), accepted_for_processed);
     let dest_dir = match place {
         "processed" => processed,
@@ -393,6 +366,191 @@ async fn process_pdf(
     let _final = maybe_rename(&dest, matched, &sidecar).await;
 }
 
+/// Post processed PDFs that have not been sent. A success moves the PDF and
+/// sidecar to archive. A non-2xx response or a timeout leaves them in processed.
+async fn send_processed(
+    processed: &Path,
+    archive: &Path,
+    templates: &[template::Template],
+) {
+    send_processed_with(processed, archive, templates, &LiveUpload).await;
+}
+
+trait FileHoldUpload {
+    fn upload<'a>(
+        &'a self,
+        pdf: &'a Path,
+        template: &'a template::Template,
+        sidecar: &'a template::ReviewSidecar,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+    >;
+}
+
+struct LiveUpload;
+
+impl FileHoldUpload for LiveUpload {
+    fn upload<'a>(
+        &'a self,
+        pdf: &'a Path,
+        template: &'a template::Template,
+        sidecar: &'a template::ReviewSidecar,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(swp_api::upload_filehold_document(pdf, template, sidecar))
+    }
+}
+
+async fn send_processed_with(
+    processed: &Path,
+    archive: &Path,
+    templates: &[template::Template],
+    upload: &impl FileHoldUpload,
+) {
+    let mut pdfs = Vec::new();
+    let mut entries = match tokio::fs::read_dir(processed).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            tracing::error!("Could not read processed {}: {}", processed.display(), err);
+            return;
+        }
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let is_file = entry
+            .file_type()
+            .await
+            .map(|kind| kind.is_file())
+            .unwrap_or(false);
+        if is_file && is_pdf(&path) {
+            pdfs.push(path);
+        }
+    }
+    pdfs.sort();
+    for pdf in pdfs {
+        send_one(&pdf, archive, templates, upload).await;
+    }
+}
+
+async fn send_one(
+    pdf: &Path,
+    archive: &Path,
+    templates: &[template::Template],
+    upload: &impl FileHoldUpload,
+) {
+    let json_path = pdf.with_extension("json");
+    let bytes = match tokio::fs::read(&json_path).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!("Could not read sidecar for {:?}: {}", pdf, err);
+            return;
+        }
+    };
+    let mut sidecar: template::ReviewSidecar = match serde_json::from_slice(&bytes) {
+        Ok(sidecar) => sidecar,
+        Err(err) => {
+            tracing::error!("Could not read sidecar for {:?}: {}", pdf, err);
+            return;
+        }
+    };
+    let Some(template_id) = sidecar.template_id.clone() else {
+        return;
+    };
+    let Some(template) = templates.iter().find(|template| template.id == template_id) else {
+        tracing::error!(
+            "FileHold upload failed for {:?}: template {template_id} was not found",
+            pdf
+        );
+        return;
+    };
+    if !template::filehold_configured(template) {
+        return;
+    }
+    if sidecar.filehold_sent {
+        match move_sent_pair(pdf, archive).await {
+            Ok(()) => tracing::info!("Moved already accepted {:?} to archive", pdf),
+            Err(message) => tracing::error!("{message}"),
+        }
+        return;
+    }
+    match upload.upload(pdf, template, &sidecar).await {
+        Ok(()) => {
+            sidecar.filehold_sent = true;
+            sidecar.filehold_error = None;
+            if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
+                tracing::error!(
+                    "FileHold accepted {:?}, but the sidecar could not be marked sent: {:#}",
+                    pdf,
+                    err
+                );
+                return;
+            }
+            match move_sent_pair(pdf, archive).await {
+                Ok(()) => tracing::info!("FileHold accepted {:?}; moved to archive", pdf),
+                Err(message) => {
+                    sidecar.filehold_error = Some(message.clone());
+                    if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
+                        tracing::error!(
+                            "Could not record FileHold error for {:?}: {:#}",
+                            pdf,
+                            err
+                        );
+                    }
+                    tracing::error!("{message}");
+                }
+            }
+        }
+        Err(message) => {
+            tracing::error!("FileHold upload failed for {:?}: {message}", pdf);
+            if sidecar.filehold_error.as_deref() != Some(message.as_str()) {
+                sidecar.filehold_error = Some(message);
+                if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
+                    tracing::error!(
+                        "Could not record FileHold error for {:?}: {:#}",
+                        pdf,
+                        err
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
+    let Some(name) = pdf.file_name() else {
+        return Err("FileHold accepted the PDF, but it could not be moved to archive".to_string());
+    };
+    let dest_pdf = archive_dir.join(name);
+    let src_json = pdf.with_extension("json");
+    let dest_json = dest_pdf.with_extension("json");
+    if dest_pdf.exists() || dest_json.exists() {
+        return Err(format!(
+            "FileHold accepted the PDF, but {} is already in archive",
+            name.to_string_lossy()
+        ));
+    }
+    if let Err(err) = tokio::fs::rename(pdf, &dest_pdf).await {
+        return Err(format!(
+            "FileHold accepted the PDF, but it could not be moved to archive ({err})"
+        ));
+    }
+    if let Err(err) = tokio::fs::rename(&src_json, &dest_json).await {
+        let _ = tokio::fs::rename(&dest_pdf, pdf).await;
+        return Err(format!(
+            "FileHold accepted the PDF, but it could not be moved to archive ({err})"
+        ));
+    }
+    let src_csv = pdf.with_extension("csv");
+    let dest_csv = dest_pdf.with_extension("csv");
+    if let Err(err) = tokio::fs::rename(&src_csv, &dest_csv).await {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::error!("CSV move failed {:?} -> {:?}: {}", src_csv, dest_csv, err);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -403,10 +561,11 @@ async fn main() -> Result<()> {
     let base = cfg.base_directory.trim();
     let base_label = if base.is_empty() { "(unset)" } else { base };
     tracing::info!(
-        "Config paths: intake={} review={} processed={} exceptions={} templates={} base={}",
+        "Config paths: intake={} review={} processed={} archive={} exceptions={} templates={} base={}",
         cfg.intake.display(),
         cfg.review.display(),
         cfg.processed.display(),
+        cfg.archive.display(),
         cfg.exceptions.display(),
         cfg.templates.display(),
         base_label
@@ -437,6 +596,7 @@ async fn main() -> Result<()> {
             }
         }
     }
+    send_processed(&cfg.processed, &cfg.archive, &templates).await;
 
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
@@ -462,6 +622,7 @@ async fn main() -> Result<()> {
         }
 
         seen = current;
+        send_processed(&cfg.processed, &cfg.archive, &templates).await;
     }
 }
 
@@ -531,6 +692,7 @@ mod tests {
                 extraction_method: "text-layer".into(),
                 ocr_boxes: vec![],
                 filehold_error: None,
+                filehold_sent: false,
             }
         }
 
@@ -563,5 +725,170 @@ mod tests {
         assert!(super::is_pdf(Path::new("file.PDF")));
         assert!(super::is_pdf(Path::new("file.Pdf")));
         assert!(!super::is_pdf(Path::new("file.txt")));
+    }
+
+    struct ScriptedUpload {
+        results: std::sync::Mutex<Vec<Result<(), String>>>,
+        calls: std::sync::Mutex<u32>,
+    }
+
+    impl super::FileHoldUpload for ScriptedUpload {
+        fn upload<'a>(
+            &'a self,
+            _pdf: &'a std::path::Path,
+            _template: &'a super::template::Template,
+            _sidecar: &'a super::template::ReviewSidecar,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
+        > {
+            *self.calls.lock().expect("calls") += 1;
+            let result = self
+                .results
+                .lock()
+                .expect("results")
+                .pop()
+                .unwrap_or(Ok(()));
+            Box::pin(async move { result })
+        }
+    }
+
+    fn load_template(name: &str) -> super::template::Template {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../templates/{name}"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-scan-send-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("processed")).unwrap();
+        std::fs::create_dir_all(dir.join("archive")).unwrap();
+        dir
+    }
+
+    fn invoice_sidecar(sent: bool) -> super::template::ReviewSidecar {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            "vendor".into(),
+            super::template::ExtractedField {
+                value: Some("BAYFORD".into()),
+                confidence: 1.0,
+            },
+        );
+        fields.insert(
+            "order".into(),
+            super::template::ExtractedField {
+                value: Some("500560".into()),
+                confidence: 1.0,
+            },
+        );
+        super::template::ReviewSidecar {
+            template_id: Some("AccountsAP".into()),
+            status: "approved".into(),
+            ocr_preview: String::new(),
+            fields,
+            overall_confidence: 1.0,
+            source_file: "scan.pdf".into(),
+            processed_at: String::new(),
+            extraction_method: "text-layer".into(),
+            ocr_boxes: vec![],
+            filehold_error: None,
+            filehold_sent: sent,
+        }
+    }
+
+    fn write_pair(dir: &std::path::Path, name: &str, sidecar: &super::template::ReviewSidecar) {
+        std::fs::write(dir.join(name), b"%PDF-1.4\n").unwrap();
+        let json = serde_json::to_vec_pretty(sidecar).unwrap();
+        std::fs::write(dir.join(name).with_extension("json"), json).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_processed_pdf_is_posted_and_then_moved_to_archive() {
+        let root = scratch("posted");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        write_pair(&processed, "BAYFORD-500560.PDF", &invoice_sidecar(false));
+        let upload = ScriptedUpload {
+            results: std::sync::Mutex::new(vec![Ok(())]),
+            calls: std::sync::Mutex::new(0),
+        };
+        super::send_processed_with(&processed, &archive, &[load_template("AccountsAP.json")], &upload).await;
+        assert_eq!(*upload.calls.lock().unwrap(), 1);
+        assert!(!processed.join("BAYFORD-500560.PDF").exists());
+        assert!(archive.join("BAYFORD-500560.PDF").exists());
+        let saved: super::template::ReviewSidecar =
+            serde_json::from_slice(&std::fs::read(archive.join("BAYFORD-500560.json")).unwrap()).unwrap();
+        assert!(saved.filehold_sent);
+        assert!(saved.filehold_error.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_stays_in_processed_and_retries() {
+        let root = scratch("retry");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        write_pair(&processed, "BAYFORD-500560.PDF", &invoice_sidecar(false));
+        let upload = ScriptedUpload {
+            results: std::sync::Mutex::new(vec![
+                Err("FileHold upload timed out".into()),
+                Err("FileHold upload failed (HTTP 500)".into()),
+            ]),
+            calls: std::sync::Mutex::new(0),
+        };
+        let templates = [load_template("AccountsAP.json")];
+        super::send_processed_with(&processed, &archive, &templates, &upload).await;
+        super::send_processed_with(&processed, &archive, &templates, &upload).await;
+        assert_eq!(*upload.calls.lock().unwrap(), 2);
+        assert!(processed.join("BAYFORD-500560.PDF").exists());
+        assert!(!archive.join("BAYFORD-500560.PDF").exists());
+        let saved: super::template::ReviewSidecar =
+            serde_json::from_slice(&std::fs::read(processed.join("BAYFORD-500560.json")).unwrap()).unwrap();
+        assert!(!saved.filehold_sent);
+        assert_eq!(saved.filehold_error.as_deref(), Some("FileHold upload timed out"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_pdf_is_moved_without_posting_again() {
+        let root = scratch("sent");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        write_pair(&processed, "BAYFORD-500560.PDF", &invoice_sidecar(true));
+        let upload = ScriptedUpload {
+            results: std::sync::Mutex::new(vec![Err("should not post".into())]),
+            calls: std::sync::Mutex::new(0),
+        };
+        super::send_processed_with(&processed, &archive, &[load_template("AccountsAP.json")], &upload).await;
+        assert_eq!(*upload.calls.lock().unwrap(), 0);
+        assert!(archive.join("BAYFORD-500560.PDF").exists());
+        assert!(!processed.join("BAYFORD-500560.PDF").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_template_without_filehold_stays_in_processed() {
+        let root = scratch("local");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        let mut sidecar = invoice_sidecar(false);
+        sidecar.template_id = Some("staff-form".into());
+        write_pair(&processed, "form.pdf", &sidecar);
+        let upload = ScriptedUpload {
+            results: std::sync::Mutex::new(vec![Err("should not post".into())]),
+            calls: std::sync::Mutex::new(0),
+        };
+        super::send_processed_with(&processed, &archive, &[load_template("example.json")], &upload).await;
+        assert_eq!(*upload.calls.lock().unwrap(), 0);
+        assert!(processed.join("form.pdf").exists());
+        assert!(!archive.join("form.pdf").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

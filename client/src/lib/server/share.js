@@ -15,7 +15,6 @@ import {
 import { fileholdConfigured, fileholdRequest } from '../filehold.js';
 import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
-import { sendFileHoldDocument } from './filehold.js';
 
 export class ShareError extends Error {
   /**
@@ -111,11 +110,11 @@ export async function loadWorkspace(root, folder, user) {
 }
 
 /**
- * On a FileHold template, post the PDF first. Move it only after the API accepts it.
- * A failure leaves the review copy in place and records the error on the sidecar.
- * @param {{ root: string | Record<string, string>, filename: string, edits: Record<string, string>, user: { username: string, templates?: string[] }, now?: Date, upload?: typeof sendFileHoldDocument }} input
+ * Save the edited fields and move the PDF and sidecar to processed.
+ * FileHold is not called here. The scan server posts processed PDFs on its poll.
+ * @param {{ root: string | Record<string, string>, filename: string, edits: Record<string, string>, user: { username: string, templates?: string[] }, now?: Date }} input
  */
-export async function approveDocument({ root, filename, edits, user, now = new Date(), upload = sendFileHoldDocument }) {
+export async function approveDocument({ root, filename, edits, user, now = new Date() }) {
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
 
@@ -182,22 +181,6 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     throw new ShareError(`${archiveName} is already in processed`);
   }
 
-  if (prepared?.ok) {
-    const sent = await upload({
-      pdfPath: srcPdf,
-      archiveName: prepared.archiveName,
-      folderPath: prepared.folderPath,
-      schemaName: prepared.schemaName,
-      documentName: prepared.documentName,
-      metadata: prepared.metadata
-    });
-    if (!sent?.ok) {
-      const message = fileHoldMessage(sent?.error);
-      await rememberFileHoldError(srcJson, message);
-      throw new ShareError(message);
-    }
-  }
-
   const originalRaw = read.raw;
   await mkdir(path.dirname(finalPdf), { recursive: true });
   try {
@@ -210,18 +193,10 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     } catch (rollbackError) {
       console.error(rollbackError);
     }
-    if (prepared?.ok) throw new ShareError('FileHold accepted the PDF, but it could not be moved to processed');
     throw error;
   }
 
-  return { filename: archiveName, filed: Boolean(prepared?.ok) };
-}
-
-/** @param {unknown} value */
-function fileHoldMessage(value) {
-  const message = typeof value === 'string' ? value.trim() : '';
-  if (!message || message.length > 240 || /[\u0000-\u001f]/.test(message)) return 'FileHold upload failed';
-  return message;
+  return { filename: archiveName, queued: Boolean(prepared?.ok) };
 }
 
 /** @param {string} jsonPath @param {string} message */

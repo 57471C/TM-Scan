@@ -82,13 +82,13 @@ pub struct Output {
     pub rename: Option<String>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ExtractedField {
     pub value: Option<String>,
     pub confidence: f64,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReviewSidecar {
     pub template_id: Option<String>,
     pub status: String,
@@ -100,9 +100,16 @@ pub struct ReviewSidecar {
     pub extraction_method: String,
     #[serde(default)]
     pub ocr_boxes: Vec<crate::ocr::OcrBox>,
-    /// Set when a FileHold upload failed and the PDF stayed in review.
+    /// Last FileHold send failure. The PDF stays in processed until a later poll succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filehold_error: Option<String>,
+    /// The upload was accepted. A later poll only retries the move into archive.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub filehold_sent: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ReviewSidecar {
@@ -123,6 +130,7 @@ impl ReviewSidecar {
             extraction_method: extraction_method.to_string(),
             ocr_boxes,
             filehold_error: None,
+            filehold_sent: false,
         }
     }
 
@@ -162,6 +170,7 @@ impl ReviewSidecar {
             extraction_method: extraction_method.to_string(),
             ocr_boxes,
             filehold_error: None,
+            filehold_sent: false,
         }
     }
 }
@@ -1373,6 +1382,7 @@ mod tests {
             extraction_method: "text-layer".into(),
             ocr_boxes: vec![],
             filehold_error: None,
+            filehold_sent: false,
         };
         assert!(!routes_to_processed(bare.template, &sidecar));
 
@@ -1633,6 +1643,7 @@ mod tests {
             extraction_method: "ocr".into(),
             ocr_boxes: vec![],
             filehold_error: None,
+            filehold_sent: false,
         };
         assert!(!routes_to_processed(&template, &sidecar));
     }
@@ -1649,6 +1660,7 @@ mod tests {
             extraction_method: "ocr".into(),
             ocr_boxes: vec![],
             filehold_error: None,
+            filehold_sent: false,
         }
     }
 
@@ -1701,6 +1713,7 @@ mod tests {
             extraction_method: "text-layer".into(),
             ocr_boxes: vec![],
             filehold_error: None,
+            filehold_sent: false,
         }
     }
 
