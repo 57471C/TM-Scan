@@ -14,6 +14,7 @@ import {
   PREVIEW_MIN,
   QUEUE_DEFAULT,
   QUEUE_MIN,
+  QUEUE_ROW_HEIGHT,
   SELECT_COLUMN,
   columnWidthsFrom,
   fieldsLimit,
@@ -25,6 +26,7 @@ import {
   resizeFields,
   resizeFromTop,
   resizePanel,
+  snapQueueHeight,
   tableWidth
 } from './panes.js';
 
@@ -72,4 +74,19 @@ test('panel, preview, and OCR drags follow the pointer and stop at the edges', (
   assert.equal(resizeFields(380, 50, 1200), 430);
   assert.equal(resizeFields(380, -300, 1200), FIELDS_MIN);
   assert.equal(resizeFields(380, 500, 700), 380);
+});
+
+test('snapQueueHeight aligns queue height to whole rows above chrome', () => {
+  assert.equal(QUEUE_ROW_HEIGHT, 36);
+  // chrome = 69 (header 37 + thead 32), rowHeight = 36
+  assert.equal(snapQueueHeight(220, QUEUE_MIN, 400, 69, 36), 213); // 4 rows
+  assert.equal(snapQueueHeight(165, QUEUE_MIN, 400, 69, 36), 177); // 3 rows
+  // Clamps to minRows and maxRows without exceeding upper bound
+  assert.equal(snapQueueHeight(120, QUEUE_MIN, 400, 69, 36), 141); // 2 rows (>= 120)
+  assert.equal(snapQueueHeight(500, QUEUE_MIN, 260, 69, 36), 249); // 5 rows (<= 260)
+  // Accounts for extra chrome (e.g. horizontal scrollbar +15px)
+  assert.equal(snapQueueHeight(220, QUEUE_MIN, 400, 84, 36), 228); // 84 + 4*36
+  // Falls back cleanly on invalid rowHeight or tight upper bound
+  assert.equal(snapQueueHeight(220, QUEUE_MIN, 400, 69, 0), 220);
+  assert.equal(snapQueueHeight(150, QUEUE_MIN, 130, 110, 36), 130);
 });

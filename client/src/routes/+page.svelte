@@ -20,6 +20,7 @@
     PANEL_MIN,
     QUEUE_DEFAULT,
     QUEUE_MIN,
+    QUEUE_ROW_HEIGHT,
     SELECT_COLUMN,
     STORAGE,
     columnWidthsFrom,
@@ -31,6 +32,7 @@
     resizeFields,
     resizeFromBottom,
     resizePanel,
+    snapQueueHeight,
     tableWidth
   } from '$lib/panes.js';
 
@@ -134,6 +136,13 @@
   let serverDetail = data.serverState?.detail || 'Rust server status unknown';
   /** @type {HTMLElement | null} */
   let workspaceEl = null;
+  /** @type {HTMLElement | null} */
+  let queueHeaderEl = null;
+  /** @type {HTMLElement | null} */
+  let queueScrollEl = null;
+  /** @type {HTMLElement | null} */
+  let queueTheadEl = null;
+  let queueTheadHeight = 32;
   /** @type {HTMLFormElement | null} */
   let approveFormEl = null;
   /** @type {HTMLDialogElement | null} */
@@ -450,11 +459,29 @@
     }
   }
 
+  function queueMetrics() {
+    const header = queueHeaderEl?.offsetHeight || 37;
+    const thead = queueTheadEl?.offsetHeight || 32;
+    const hScroll = queueScrollEl ? Math.max(0, queueScrollEl.offsetHeight - queueScrollEl.clientHeight) : 0;
+    const firstRow = queueScrollEl?.querySelector('tbody tr[data-doc]');
+    const row = firstRow ? Math.round(firstRow.getBoundingClientRect().height) : QUEUE_ROW_HEIGHT;
+    if (thead !== queueTheadHeight) queueTheadHeight = thead;
+    return {
+      chrome: header + thead + hScroll,
+      row: row > 0 ? row : QUEUE_ROW_HEIGHT
+    };
+  }
+
+  function fitQueueHeight(target) {
+    const { chrome, row } = queueMetrics();
+    return snapQueueHeight(target, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0), chrome, row);
+  }
+
   function applyFit() {
     const nextPanel = readSize(preferredPanel, PANEL_DEFAULT, PANEL_MIN, panelLimit(viewportWidth));
     const wsHeight = workspaceEl?.clientHeight || 0;
     const wsWidth = workspaceEl?.clientWidth || viewportWidth;
-    const nextQueue = readSize(preferredQueue, QUEUE_DEFAULT, QUEUE_MIN, queueLimit(wsHeight));
+    const nextQueue = fitQueueHeight(readSize(preferredQueue, QUEUE_DEFAULT, QUEUE_MIN, queueLimit(wsHeight)));
     const nextFields = readSize(preferredFields, FIELDS_DEFAULT, FIELDS_MIN, fieldsLimit(wsWidth));
     if (nextPanel !== panelWidth) panelWidth = nextPanel;
     if (nextQueue !== queueHeight) queueHeight = nextQueue;
@@ -541,7 +568,7 @@
       panelWidth = resizePanel(drag.start, delta, viewportWidth);
       preferredPanel = panelWidth;
     } else if (drag.kind === 'queue') {
-      queueHeight = resizeFromBottom(drag.start, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
+      queueHeight = fitQueueHeight(resizeFromBottom(drag.start, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0)));
       preferredQueue = queueHeight;
     } else if (drag.kind === 'fields') {
       fieldsWidth = resizeFields(drag.start, delta, workspaceEl?.clientWidth || viewportWidth);
@@ -606,7 +633,8 @@
       writeStored(STORAGE.panel, panelWidth);
       redrawPreview();
     } else if (kind === 'queue') {
-      queueHeight = resizeFromBottom(queueHeight, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
+      const step = delta > 0 ? queueMetrics().row : -queueMetrics().row;
+      queueHeight = fitQueueHeight(queueHeight + step);
       preferredQueue = queueHeight;
       writeStored(STORAGE.queue, queueHeight);
     } else if (kind === 'fields') {
@@ -743,7 +771,12 @@
     void workspaceEl;
     void data.selected;
     void viewportWidth;
-    applyFit();
+    void pagedDocuments.length;
+    void (selectedCount > 0);
+    void columnWidths;
+    tick().then(() => {
+      if (!dragging) applyFit();
+    });
   }
 
   onMount(() => {
@@ -998,7 +1031,10 @@
         data-queue-pane
         data-queue-height={data.selected ? queueHeight : undefined}
       >
-      <div class="pane-header pane-header-compact shrink-0 border-b border-zinc-200 dark:border-zinc-800">
+      <div
+        bind:this={queueHeaderEl}
+        class="pane-header pane-header-compact shrink-0 border-b border-zinc-200 dark:border-zinc-800"
+      >
         <h2 class="type-section-title capitalize text-zinc-900 dark:text-zinc-100">{data.folder}</h2>
         <div class="flex flex-wrap items-center gap-3">
           {#if selectedCount > 0}
@@ -1067,7 +1103,11 @@
       </div>
 
 
-      <div class="min-h-0 flex-1 overflow-auto">
+      <div
+        bind:this={queueScrollEl}
+        class="queue-scroll min-h-0 flex-1 overflow-auto"
+        style="--queue-thead-h: {queueTheadHeight}px"
+      >
         <table class="w-full border-collapse text-sm" style="width: max(100%, {tableWidth(columnWidths)}px); table-layout: fixed">
           <caption class="sr-only">PDFs in {data.folder}</caption>
           <colgroup>
@@ -1077,9 +1117,12 @@
             {/each}
             <col />
           </colgroup>
-          <thead class="type-table-head sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-zinc-600 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400">
-            <tr>
-              <th class="px-1 py-2 text-center font-semibold" scope="col">
+          <thead
+            bind:this={queueTheadEl}
+            class="type-table-head sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-zinc-600 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400"
+          >
+            <tr class="h-8">
+              <th class="px-1 py-1.5 text-center font-semibold" scope="col">
                 <input
                   bind:this={selectAllEl}
                   class="h-3.5 w-3.5 accent-sky-600"
@@ -1094,7 +1137,7 @@
               {#each COLUMNS as column}
                 {@const alignRight = RIGHT_ALIGN_COLUMNS.has(column)}
                 <th
-                  class="relative px-2 py-2 font-semibold {alignRight ? 'pr-3 text-right' : 'text-left'}"
+                  class="relative px-2 py-1.5 font-semibold {alignRight ? 'pr-3 text-right' : 'text-left'}"
                   scope="col"
                   data-column={column}
                   data-col-width={columnWidths[column]}
@@ -1118,7 +1161,7 @@
                   ></div>
                 </th>
               {/each}
-              <th class="px-2 py-2 pr-3 text-right font-semibold" scope="col">
+              <th class="px-2 py-1.5 pr-3 text-right font-semibold" scope="col">
                 <span class="sr-only">Actions</span>
               </th>
             </tr>
@@ -1159,12 +1202,12 @@
                   data-doc={doc.filename}
                   data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
                   aria-selected={selected}
-                  class="group motion-surface cursor-pointer border-b border-zinc-200/70 dark:border-zinc-800/80 {selected
+                  class="group motion-surface h-9 cursor-pointer border-b border-zinc-200/70 dark:border-zinc-800/80 {selected
                     ? 'bg-sky-50/90 row-selected dark:bg-sky-950/60'
                     : 'hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'}"
                   on:click={(event) => openRow(href, event)}
                 >
-                  <td class="px-1 py-1.5 text-center" on:click|stopPropagation>
+                  <td class="px-1 py-1 text-center" on:click|stopPropagation>
                     <input
                       class="h-3.5 w-3.5 accent-sky-600"
                       type="checkbox"
@@ -1174,7 +1217,7 @@
                       on:click|preventDefault={() => toggleOne(doc.filename)}
                     />
                   </td>
-                  <td class="overflow-hidden px-2 py-1.5 font-medium" title={doc.filename}>
+                  <td class="overflow-hidden px-2 py-1 font-medium" title={doc.filename}>
                     <a
                       href={href}
                       dir="auto"
@@ -1189,31 +1232,31 @@
                       <span class="min-w-0 truncate leading-6">{truncateMiddle(doc.filename, 56)}</span>
                     </a>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.template)}</span>
                   </td>
-                  <td class="overflow-hidden px-2 py-1.5">
+                  <td class="overflow-hidden px-2 py-1">
                     <span
                       class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(doc.status)}"
                       data-status={doc.status}
                       title={doc.status}
                     >{statusLabel(doc.status)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.staff_id)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.doc_id || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.doc_id || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.doc_id)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.swpd || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.swpd || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.swpd)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right text-xs {selected ? 'text-sky-800 dark:text-sky-200' : 'text-zinc-600 dark:text-zinc-400'}" title={doc.processed_at || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right text-xs {selected ? 'text-sky-800 dark:text-sky-200' : 'text-zinc-600 dark:text-zinc-400'}" title={doc.processed_at || ''}>
                     <span class="block truncate leading-6">{formatTimestamp(doc.processed_at)}</span>
                   </td>
-                  <td class="px-2 py-1.5 pr-3 text-right" on:click|stopPropagation>
+                  <td class="px-2 py-1 pr-3 text-right" on:click|stopPropagation>
                     <button
-                      class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1.5 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+                      class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
                       type="button"
                       aria-label="Delete {doc.filename}"
                       title="Delete {doc.filename}"
