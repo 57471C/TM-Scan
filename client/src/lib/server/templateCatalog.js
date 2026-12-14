@@ -1,17 +1,20 @@
 import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { templateFlow } from '../templateFlow.js';
+import { activeShare } from './shareConfig.js';
 import { shareRoot } from './share.js';
 
 export function templatesDirectory(root = shareRoot()) {
+  if (root && typeof root === 'object' && typeof root.templates === 'string') return path.resolve(root.templates);
   return path.join(root, 'templates');
 }
 
 /** Read template JSON files and turn each one into a flowchart. Invalid files are skipped. */
-export async function readTemplateFlows(dir = templatesDirectory()) {
+export async function readTemplateFlows(dir) {
+  const folder = dir || templatesDirectory(await activeShare());
   let names;
   try {
-    names = await readdir(dir);
+    names = await readdir(folder);
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'EPERM') return [];
     throw error;
@@ -21,7 +24,7 @@ export async function readTemplateFlows(dir = templatesDirectory()) {
   for (const name of names.sort()) {
     if (!name.endsWith('.json') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
     try {
-      const parsed = JSON.parse(await readFile(path.join(dir, name), 'utf8'));
+      const parsed = JSON.parse(await readFile(path.join(folder, name), 'utf8'));
       const flow = templateFlow(parsed);
       if (!flow || seen.has(flow.id)) continue;
       seen.add(flow.id);

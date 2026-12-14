@@ -2,14 +2,8 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import {
-    fieldLabel,
-    isSwpDisplayedNote,
-    swpSidecarNotes,
-    templateFlowHref,
-    visibleFolders,
-    workspaceHref
-  } from '$lib/access.js';
+  import { SWP_API_FIELDS, fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { applyLookupNames, isSwpReview, lookupPlan } from '$lib/swpApi.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
@@ -26,6 +20,7 @@
     PANEL_MIN,
     QUEUE_DEFAULT,
     QUEUE_MIN,
+    QUEUE_ROW_HEIGHT,
     SELECT_COLUMN,
     STORAGE,
     columnWidthsFrom,
@@ -37,6 +32,7 @@
     resizeFields,
     resizeFromBottom,
     resizePanel,
+    snapQueueHeight,
     tableWidth
   } from '$lib/panes.js';
 
@@ -111,9 +107,25 @@
   let queueHeight = QUEUE_DEFAULT;
   let fieldsWidth = FIELDS_DEFAULT;
   let previewRender = 0;
+  let previewWidth = 0;
   let activeField = '';
   let hoveredField = '';
   let lastSelectedDoc = '';
+  /** Edited values for the open document. Reset when the selection changes. Never filled by a page-load lookup. */
+  /** @type {Record<string, string>} */
+  let fieldDraft = {};
+  /** Value in the input when it received focus, so an unchanged blur does not call the API. */
+  /** @type {Record<string, string>} */
+  let focusSnapshot = {};
+  /** @type {Record<string, string>} */
+  let lookupError = {};
+  /** @type {Record<string, boolean>} */
+  let lookupBusy = {};
+  /** @type {Record<string, number>} */
+  let lookupSeq = {};
+  let selectionEpoch = 0;
+  /** Epoch captured when a field is focused, so a blur caused by opening another document does not look up. */
+  let focusEpoch = 0;
   let pageIndex = 0;
   let lastListKey = '';
   let visibleNotice = '';
@@ -124,6 +136,13 @@
   let serverDetail = data.serverState?.detail || 'Rust server status unknown';
   /** @type {HTMLElement | null} */
   let workspaceEl = null;
+  /** @type {HTMLElement | null} */
+  let queueHeaderEl = null;
+  /** @type {HTMLElement | null} */
+  let queueScrollEl = null;
+  /** @type {HTMLElement | null} */
+  let queueTheadEl = null;
+  let queueTheadHeight = 32;
   /** @type {HTMLFormElement | null} */
   let approveFormEl = null;
   /** @type {HTMLDialogElement | null} */
@@ -206,6 +225,7 @@
   }
 
   function fieldValue(field) {
+    if (Object.hasOwn(fieldDraft, field.name)) return fieldDraft[field.name];
     if (
       form?.action === 'approve' &&
       form.filename === data.selected?.filename &&
@@ -215,6 +235,79 @@
       return form.values[field.name];
     }
     return field.value ?? '';
+  }
+
+  /** @param {string} name */
+  function swpReadOnly(name) {
+    return isSwpReview(data.folder, data.selected?.template_id) && SWP_API_FIELDS.includes(name);
+  }
+
+  /** @param {string} name @param {string} value */
+  function rememberDraft(name, value) {
+    fieldDraft = { ...fieldDraft, [name]: value };
+    if (!lookupError[name]) return;
+    const next = { ...lookupError };
+    delete next[name];
+    lookupError = next;
+  }
+
+  /**
+   * Look up a changed doc id or staff id. The page does not call this on load.
+   * @param {string} name
+   * @param {string} value
+   */
+  async function lookupEditedField(name, value) {
+    if (!isSwpReview(data.folder, data.selected?.template_id)) return;
+    const before = Object.hasOwn(focusSnapshot, name) ? focusSnapshot[name] : '';
+    const plan = lookupPlan(name, before, value);
+    const changed = String(before).trim() !== String(value ?? '').trim();
+    if (!plan.call) {
+      if (plan.invalid) lookupError = { ...lookupError, [name]: 'Lookup failed' };
+      else if (changed && lookupError[name]) {
+        const next = { ...lookupError };
+        delete next[name];
+        lookupError = next;
+      }
+      return;
+    }
+    const epoch = selectionEpoch;
+    const seq = (lookupSeq[name] || 0) + 1;
+    lookupSeq = { ...lookupSeq, [name]: seq };
+    const pendingError = { ...lookupError };
+    delete pendingError[name];
+    lookupError = pendingError;
+    lookupBusy = { ...lookupBusy, [name]: true };
+    const stillCurrent = () => epoch === selectionEpoch && lookupSeq[name] === seq;
+    try {
+      const response = await fetch('/api/swp-lookup', {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ field: name, value: plan.value })
+      });
+      if (!stillCurrent()) return;
+      /** @type {unknown} */
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!stillCurrent()) return;
+      if (!response.ok || !payload || typeof payload !== 'object' || payload.ok !== true) {
+        lookupError = { ...lookupError, [name]: 'Lookup failed' };
+        return;
+      }
+      fieldDraft = applyLookupNames(fieldDraft, name, payload);
+    } catch {
+      if (stillCurrent()) lookupError = { ...lookupError, [name]: 'Lookup failed' };
+    } finally {
+      if (stillCurrent()) {
+        const busy = { ...lookupBusy };
+        delete busy[name];
+        lookupBusy = busy;
+      }
+    }
   }
 
   function openRow(href, event) {
@@ -366,25 +459,59 @@
     }
   }
 
+  function queueMetrics() {
+    const header = queueHeaderEl?.offsetHeight || 37;
+    const thead = queueTheadEl?.offsetHeight || 32;
+    const hScroll = queueScrollEl ? Math.max(0, queueScrollEl.offsetHeight - queueScrollEl.clientHeight) : 0;
+    const firstRow = queueScrollEl?.querySelector('tbody tr[data-doc]');
+    const row = firstRow ? Math.round(firstRow.getBoundingClientRect().height) : QUEUE_ROW_HEIGHT;
+    if (thead !== queueTheadHeight) queueTheadHeight = thead;
+    return {
+      chrome: header + thead + hScroll,
+      row: row > 0 ? row : QUEUE_ROW_HEIGHT
+    };
+  }
+
+  function fitQueueHeight(target) {
+    const { chrome, row } = queueMetrics();
+    return snapQueueHeight(target, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0), chrome, row);
+  }
+
   function applyFit() {
     const nextPanel = readSize(preferredPanel, PANEL_DEFAULT, PANEL_MIN, panelLimit(viewportWidth));
     const wsHeight = workspaceEl?.clientHeight || 0;
     const wsWidth = workspaceEl?.clientWidth || viewportWidth;
-    const nextQueue = readSize(preferredQueue, QUEUE_DEFAULT, QUEUE_MIN, queueLimit(wsHeight));
+    const nextQueue = fitQueueHeight(readSize(preferredQueue, QUEUE_DEFAULT, QUEUE_MIN, queueLimit(wsHeight)));
     const nextFields = readSize(preferredFields, FIELDS_DEFAULT, FIELDS_MIN, fieldsLimit(wsWidth));
     if (nextPanel !== panelWidth) panelWidth = nextPanel;
     if (nextQueue !== queueHeight) queueHeight = nextQueue;
     if (nextFields !== fieldsWidth) fieldsWidth = nextFields;
   }
 
+  function previewPaneWidth() {
+    return document.querySelector('[data-preview-pane]')?.clientWidth || 0;
+  }
+
+  function redrawPreview() {
+    previewRender += 1;
+    tick().then(() => {
+      const next = previewPaneWidth();
+      if (next) previewWidth = next;
+    });
+  }
+
   function schedulePreviewRedraw() {
     if (redrawTimer) clearTimeout(redrawTimer);
     redrawTimer = setTimeout(() => {
-      previewRender += 1;
+      const next = previewPaneWidth();
+      if (!next || next === previewWidth) return;
+      previewWidth = next;
+      redrawPreview();
     }, 180);
   }
 
   async function refreshServer() {
+    if (!data.user?.admin) return;
     try {
       const response = await fetch('/server-status', { headers: { accept: 'application/json' } });
       if (!response.ok) throw new Error('status failed');
@@ -441,7 +568,7 @@
       panelWidth = resizePanel(drag.start, delta, viewportWidth);
       preferredPanel = panelWidth;
     } else if (drag.kind === 'queue') {
-      queueHeight = resizeFromBottom(drag.start, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
+      queueHeight = fitQueueHeight(resizeFromBottom(drag.start, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0)));
       preferredQueue = queueHeight;
     } else if (drag.kind === 'fields') {
       fieldsWidth = resizeFields(drag.start, delta, workspaceEl?.clientWidth || viewportWidth);
@@ -460,7 +587,7 @@
     if (kind === 'panel') {
       preferredPanel = panelWidth;
       writeStored(STORAGE.panel, panelWidth);
-      previewRender += 1;
+      redrawPreview();
     }
     if (kind === 'queue') {
       preferredQueue = queueHeight;
@@ -469,7 +596,7 @@
     if (kind === 'fields') {
       preferredFields = fieldsWidth;
       writeStored(STORAGE.fields, fieldsWidth);
-      previewRender += 1;
+      redrawPreview();
     }
     dragging = false;
   }
@@ -504,16 +631,17 @@
       panelWidth = resizePanel(panelWidth, delta, viewportWidth);
       preferredPanel = panelWidth;
       writeStored(STORAGE.panel, panelWidth);
-      previewRender += 1;
+      redrawPreview();
     } else if (kind === 'queue') {
-      queueHeight = resizeFromBottom(queueHeight, delta, QUEUE_MIN, queueLimit(workspaceEl?.clientHeight || 0));
+      const step = delta > 0 ? queueMetrics().row : -queueMetrics().row;
+      queueHeight = fitQueueHeight(queueHeight + step);
       preferredQueue = queueHeight;
       writeStored(STORAGE.queue, queueHeight);
     } else if (kind === 'fields') {
       fieldsWidth = resizeFields(fieldsWidth, delta, workspaceEl?.clientWidth || viewportWidth);
       preferredFields = fieldsWidth;
       writeStored(STORAGE.fields, fieldsWidth);
-      previewRender += 1;
+      redrawPreview();
     }
   }
 
@@ -541,7 +669,7 @@
       preferredPanel = PANEL_DEFAULT;
       writeStored(STORAGE.panel, preferredPanel);
       applyFit();
-      previewRender += 1;
+      redrawPreview();
     } else if (kind === 'queue') {
       preferredQueue = QUEUE_DEFAULT;
       writeStored(STORAGE.queue, preferredQueue);
@@ -550,7 +678,7 @@
       preferredFields = FIELDS_DEFAULT;
       writeStored(STORAGE.fields, preferredFields);
       applyFit();
-      previewRender += 1;
+      redrawPreview();
     }
   }
 
@@ -601,10 +729,7 @@
       ? data.documents[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
-  $: swpNotes = swpSidecarNotes(data.selected?.template_id && String(data.selected.template_id).toLowerCase() === 'swp' ? data.selected.fields : []);
-  $: reviewFields = (data.selected?.fields || []).filter(
-    (field) => !isSwpDisplayedNote(data.selected?.template_id, field.name)
-  );
+  $: reviewFields = reviewFormFields(data.selected?.template_id, data.selected?.fields);
   $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
@@ -615,6 +740,12 @@
     lastSelectedDoc = currentSelectedKey;
     activeField = '';
     hoveredField = '';
+    fieldDraft = {};
+    focusSnapshot = {};
+    lookupError = {};
+    lookupBusy = {};
+    lookupSeq = {};
+    selectionEpoch += 1;
     if (selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
     if (layoutReady && data.selected?.filename && typeof CSS !== 'undefined') {
       const targetName = data.selected.filename;
@@ -634,7 +765,12 @@
     void workspaceEl;
     void data.selected;
     void viewportWidth;
-    applyFit();
+    void pagedDocuments.length;
+    void (selectedCount > 0);
+    void columnWidths;
+    tick().then(() => {
+      if (!dragging) applyFit();
+    });
   }
 
   onMount(() => {
@@ -646,6 +782,9 @@
     preferredFields = readSize(readStored(STORAGE.fields), FIELDS_DEFAULT, FIELDS_MIN, 4000);
     layoutReady = true;
     applyFit();
+    tick().then(() => {
+      previewWidth = previewPaneWidth();
+    });
     if (visibleNotice) startNoticeTimer();
 
     const onResize = () => {
@@ -653,15 +792,18 @@
       schedulePreviewRedraw();
     };
     window.addEventListener('resize', onResize);
-    const serverTimer = setInterval(refreshServer, 15000);
     const onFocus = () => {
       refreshServer();
     };
-    window.addEventListener('focus', onFocus);
+    let serverTimer = 0;
+    if (data.user?.admin) {
+      serverTimer = setInterval(refreshServer, 15000);
+      window.addEventListener('focus', onFocus);
+    }
     return () => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('focus', onFocus);
-      clearInterval(serverTimer);
+      if (serverTimer) clearInterval(serverTimer);
       if (redrawTimer) clearTimeout(redrawTimer);
       if (noticeTimer) clearTimeout(noticeTimer);
       finishDrag();
@@ -702,8 +844,8 @@
             : 'bg-rose-500/10 text-rose-700 ring-rose-500/25 hover:bg-rose-500/15 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/25 dark:hover:bg-rose-500/20'}"
           type="button"
           data-server-indicator={serverRunning ? 'running' : 'stopped'}
-          title="{serverDetail}. Click to check again."
-          aria-label="{serverDetail}. Click to check again."
+          title={data.user?.admin ? `${serverDetail}. Click to check again.` : serverDetail}
+          aria-label={data.user?.admin ? `${serverDetail}. Click to check again.` : serverDetail}
           on:click={refreshServer}
         >
           <span
@@ -883,7 +1025,10 @@
         data-queue-pane
         data-queue-height={data.selected ? queueHeight : undefined}
       >
-      <div class="pane-header pane-header-compact shrink-0 border-b border-zinc-200 dark:border-zinc-800">
+      <div
+        bind:this={queueHeaderEl}
+        class="pane-header pane-header-compact shrink-0 border-b border-zinc-200 dark:border-zinc-800"
+      >
         <h2 class="type-section-title capitalize text-zinc-900 dark:text-zinc-100">{data.folder}</h2>
         <div class="flex flex-wrap items-center gap-3">
           {#if selectedCount > 0}
@@ -952,7 +1097,11 @@
       </div>
 
 
-      <div class="min-h-0 flex-1 overflow-auto">
+      <div
+        bind:this={queueScrollEl}
+        class="queue-scroll min-h-0 flex-1 overflow-auto"
+        style="--queue-thead-h: {queueTheadHeight}px"
+      >
         <table class="w-full border-collapse text-sm" style="width: max(100%, {tableWidth(columnWidths)}px); table-layout: fixed">
           <caption class="sr-only">PDFs in {data.folder}</caption>
           <colgroup>
@@ -962,9 +1111,12 @@
             {/each}
             <col />
           </colgroup>
-          <thead class="type-table-head sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-zinc-600 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400">
-            <tr>
-              <th class="px-1 py-2 text-center font-semibold" scope="col">
+          <thead
+            bind:this={queueTheadEl}
+            class="type-table-head sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 text-zinc-600 backdrop-blur-sm dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400"
+          >
+            <tr class="h-8">
+              <th class="px-1 py-1.5 text-center font-semibold" scope="col">
                 <input
                   bind:this={selectAllEl}
                   class="h-3.5 w-3.5 accent-sky-600"
@@ -979,7 +1131,7 @@
               {#each COLUMNS as column}
                 {@const alignRight = RIGHT_ALIGN_COLUMNS.has(column)}
                 <th
-                  class="relative px-2 py-2 font-semibold {alignRight ? 'pr-3 text-right' : 'text-left'}"
+                  class="relative px-2 py-1.5 font-semibold {alignRight ? 'pr-3 text-right' : 'text-left'}"
                   scope="col"
                   data-column={column}
                   data-col-width={columnWidths[column]}
@@ -1003,7 +1155,7 @@
                   ></div>
                 </th>
               {/each}
-              <th class="px-2 py-2 pr-3 text-right font-semibold" scope="col">
+              <th class="px-2 py-1.5 pr-3 text-right font-semibold" scope="col">
                 <span class="sr-only">Actions</span>
               </th>
             </tr>
@@ -1037,19 +1189,19 @@
                 </td>
               </tr>
             {:else}
-              {#each pagedDocuments as doc}
+              {#each pagedDocuments as doc (doc.filename)}
                 {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
                 <tr
                   data-doc={doc.filename}
                   data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
                   aria-selected={selected}
-                  class="group motion-surface cursor-pointer border-b border-zinc-200/70 dark:border-zinc-800/80 {selected
+                  class="group motion-surface h-9 cursor-pointer border-b border-zinc-200/70 dark:border-zinc-800/80 {selected
                     ? 'bg-sky-50/90 row-selected dark:bg-sky-950/60'
                     : 'hover:bg-zinc-100/70 dark:hover:bg-zinc-800/60'}"
                   on:click={(event) => openRow(href, event)}
                 >
-                  <td class="px-1 py-1.5 text-center" on:click|stopPropagation>
+                  <td class="px-1 py-1 text-center" on:click|stopPropagation>
                     <input
                       class="h-3.5 w-3.5 accent-sky-600"
                       type="checkbox"
@@ -1059,7 +1211,7 @@
                       on:click|preventDefault={() => toggleOne(doc.filename)}
                     />
                   </td>
-                  <td class="overflow-hidden px-2 py-1.5 font-medium" title={doc.filename}>
+                  <td class="overflow-hidden px-2 py-1 font-medium" title={doc.filename}>
                     <a
                       href={href}
                       dir="auto"
@@ -1074,31 +1226,31 @@
                       <span class="min-w-0 truncate leading-6">{truncateMiddle(doc.filename, 56)}</span>
                     </a>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.template)}</span>
                   </td>
-                  <td class="overflow-hidden px-2 py-1.5">
+                  <td class="overflow-hidden px-2 py-1">
                     <span
                       class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(doc.status)}"
                       data-status={doc.status}
                       title={doc.status}
                     >{statusLabel(doc.status)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.staff_id)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.doc_id || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.doc_id || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.doc_id)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.swpd || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.swpd || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.swpd)}</span>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1.5 pr-3 text-right text-xs {selected ? 'text-sky-800 dark:text-sky-200' : 'text-zinc-600 dark:text-zinc-400'}" title={doc.processed_at || ''}>
+                  <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right text-xs {selected ? 'text-sky-800 dark:text-sky-200' : 'text-zinc-600 dark:text-zinc-400'}" title={doc.processed_at || ''}>
                     <span class="block truncate leading-6">{formatTimestamp(doc.processed_at)}</span>
                   </td>
-                  <td class="px-2 py-1.5 pr-3 text-right" on:click|stopPropagation>
+                  <td class="px-2 py-1 pr-3 text-right" on:click|stopPropagation>
                     <button
-                      class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1.5 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+                      class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
                       type="button"
                       aria-label="Delete {doc.filename}"
                       title="Delete {doc.filename}"
@@ -1245,11 +1397,12 @@
               >
                 <div class="min-h-0 flex-1 space-y-1 overflow-auto px-4 py-3">
                   <input type="hidden" name="filename" value={data.selected.filename} />
-                  {#if data.selected.fields.length === 0}
+                  {#if reviewFields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
-                    {#each reviewFields as field}
-                      {@const currentValue = fieldValue(field)}
+                    {#each reviewFields as field (field.name)}
+                      {@const currentValue = Object.hasOwn(fieldDraft, field.name) ? fieldDraft[field.name] : fieldValue(field)}
+                      {@const readOnlyApi = swpReadOnly(field.name)}
                       {@const isFocused = activeField === field.name}
                       {@const isHovered = hoveredField === field.name}
                       <label
@@ -1280,7 +1433,24 @@
                         </span>
                         <div class="min-w-0">
                           <div class="flex min-w-0 items-start gap-2">
-                            {#if data.folder === 'review'}
+                            {#if data.folder === 'review' && readOnlyApi}
+                              <input
+                                readonly
+                                tabindex="-1"
+                                dir="auto"
+                                maxlength="255"
+                                aria-readonly="true"
+                                class="motion-surface min-w-0 flex-1 cursor-default rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 font-mono text-sm leading-6 tabular-nums text-zinc-700 outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                                name="field__{field.name}"
+                                value={currentValue}
+                                autocomplete="off"
+                                spellcheck="false"
+                                on:focus={() => (activeField = field.name)}
+                                on:blur={() => {
+                                  if (activeField === field.name) activeField = '';
+                                }}
+                              />
+                            {:else if data.folder === 'review'}
                               <input
                                 dir="auto"
                                 maxlength="255"
@@ -1289,9 +1459,20 @@
                                 value={currentValue}
                                 autocomplete="off"
                                 spellcheck="false"
-                                on:focus={() => (activeField = field.name)}
-                                on:blur={() => {
+                                on:focus={(event) => {
+                                  activeField = field.name;
+                                  focusEpoch = selectionEpoch;
+                                  focusSnapshot[field.name] = event.currentTarget.value;
+                                }}
+                                on:input={(event) => rememberDraft(field.name, event.currentTarget.value)}
+                                on:blur={(event) => {
+                                  if (selectionEpoch !== focusEpoch) return;
+                                  const value = event.currentTarget.value;
+                                  rememberDraft(field.name, value);
                                   if (activeField === field.name) activeField = '';
+                                  if (field.name === 'doc_id' || field.name === 'staff_id') {
+                                    void lookupEditedField(field.name, value);
+                                  }
                                 }}
                               />
                             {:else}
@@ -1313,23 +1494,16 @@
                               {confidence(field.confidence)}
                             </span>
                           </div>
-                          {#if field.name === 'doc_id' && swpNotes.docName}
-                            <p class="mt-1 text-xs leading-4" data-swp-name>
-                              <span class="text-zinc-500">SWP name</span>
-                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.docName}</span>
-                            </p>
-                          {/if}
-                          {#if field.name === 'staff_id' && swpNotes.employeeName}
-                            <p class="mt-1 text-xs leading-4" data-swp-employee>
-                              <span class="text-zinc-500">Employee name</span>
-                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.employeeName}</span>
-                            </p>
-                          {/if}
-                          {#if field.name === 'staff_id' && swpNotes.workArea}
-                            <p class="mt-1 text-xs leading-4" data-swp-work-area>
-                              <span class="text-zinc-500">Work area</span>
-                              <span class="ml-1 text-zinc-800 dark:text-zinc-200" dir="auto">{swpNotes.workArea}</span>
-                            </p>
+                          {#if lookupBusy[field.name]}
+                            <span class="mt-1 flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400" aria-live="polite">
+                              <span
+                                class="inline-block h-3 w-3 animate-spin rounded-full border border-zinc-300 border-t-zinc-500 dark:border-zinc-600 dark:border-t-zinc-300"
+                                aria-hidden="true"
+                              ></span>
+                              looking up…
+                            </span>
+                          {:else if lookupError[field.name]}
+                            <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status">{lookupError[field.name]}</span>
                           {/if}
                         </div>
                       </label>

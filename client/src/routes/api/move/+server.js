@@ -1,5 +1,6 @@
 import { error, json } from '@sveltejs/kit';
-import { ShareError, moveDocuments, shareRoot } from '$lib/server/share.js';
+import { activeShare } from '$lib/server/shareConfig.js';
+import { ShareError, moveDocuments } from '$lib/server/share.js';
 import { userFromCookies } from '$lib/server/users.js';
 
 export async function POST({ request, cookies, url }) {
@@ -27,7 +28,7 @@ export async function POST({ request, cookies, url }) {
 
   try {
     const result = await moveDocuments({
-      root: shareRoot(),
+      root: await activeShare(),
       from,
       to,
       filenames: files,

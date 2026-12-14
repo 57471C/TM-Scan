@@ -8,7 +8,8 @@ import {
   safePdfName,
   tableRow
 } from '$lib/access.js';
-import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace, shareRoot } from '$lib/server/share.js';
+import { activeShare } from '$lib/server/shareConfig.js';
+import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace } from '$lib/server/share.js';
 import { readTemplateFlows } from '$lib/server/templateCatalog.js';
 import { adminStatus } from '$lib/server/admin.js';
 import { rustServerState } from '$lib/serverStatus.js';
@@ -77,7 +78,8 @@ export async function load({ url, cookies }) {
     (text) => ({ text, error: '' }),
     (cause) => ({ text: '', error: cause?.message || 'Could not read service status' })
   );
-  const [workspace, status] = await Promise.all([loadWorkspace(shareRoot(), folder, user), statusPromise]);
+  const share = await activeShare();
+  const [workspace, status] = await Promise.all([loadWorkspace(share, folder, user), statusPromise]);
   const serverState = status.text
     ? rustServerState(status.text)
     : { running: false, detail: status.error || 'Rust server status unknown' };
@@ -129,7 +131,7 @@ export const actions = {
       const user = await userFromCookies(cookies);
       if (!user) return fail(401, { action: 'approve', error: 'Login required', filename: safePdfName(filename) || '', values: edits });
       const result = await approveDocument({
-        root: shareRoot(),
+        root: await activeShare(),
         filename,
         edits,
         user
@@ -164,7 +166,7 @@ export const actions = {
         return fail(401, { action: 'deleteDocument', error: 'Login required', filename: safePdfName(filenames[0] || '') || '' });
       }
       const result = await removeDocuments({
-        root: shareRoot(),
+        root: await activeShare(),
         folder,
         filenames,
         user

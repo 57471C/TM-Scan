@@ -2,6 +2,7 @@ import { appendFile, copyFile, lstat, mkdir, readFile, readdir, realpath, rename
 import path from 'node:path';
 import {
   FOLDERS,
+  SWP_API_FIELDS,
   applyFieldEdits,
   canSeeDocument,
   csvDocument,
@@ -12,7 +13,8 @@ import {
   safePdfName,
   summarizeDocument
 } from '../access.js';
-import { containedJoin, documentGroup, resolveOutputPath, sidecarPath } from '../paths.js';
+import { documentGroup, resolveOutputPath, sidecarPath } from '../paths.js';
+import { shareRootFrom } from '../shareLayout.js';
 
 export class ShareError extends Error {
   /**
@@ -28,9 +30,49 @@ export class ShareError extends Error {
 
 /** Base TM-Scan share. TM_SCAN_REVIEW still works and means its parent directory. */
 export function shareRoot() {
-  if (process.env.TM_SCAN_ROOT) return process.env.TM_SCAN_ROOT;
-  if (process.env.TM_SCAN_REVIEW) return path.dirname(process.env.TM_SCAN_REVIEW);
-  return '/mnt/k_drive/Temp/TM-Scan';
+  return shareRootFrom(process.env);
+}
+
+/** A string root uses folder names under that parent. A share map uses its own directory for each id. */
+function isShareMap(root) {
+  return Boolean(root) && typeof root === 'object';
+}
+
+/**
+ * @param {string | Record<string, string>} root
+ * @param {string} folder
+ */
+function folderDirectory(root, folder) {
+  if (!FOLDERS.includes(folder)) return null;
+  if (isShareMap(root)) {
+    const dir = root[folder];
+    if (typeof dir !== 'string' || dir.trim() === '') return null;
+    return path.resolve(dir);
+  }
+  if (typeof root !== 'string' || root.trim() === '') return null;
+  return path.resolve(root, folder);
+}
+
+/** @param {string | { root?: string }} root */
+function displayRoot(root) {
+  if (typeof root === 'string') return root;
+  if (typeof root?.root === 'string') return root.root;
+  return '';
+}
+
+/**
+ * @param {string | Record<string, string>} root
+ * @param {string} folder
+ * @param {string} filename
+ */
+function containedFile(root, folder, filename) {
+  const dir = folderDirectory(root, folder);
+  if (!dir) return null;
+  const name = safePdfName(filename);
+  if (!name) return null;
+  const full = path.resolve(dir, name);
+  if (path.dirname(full) !== dir) return null;
+  return full;
 }
 
 /**
@@ -39,8 +81,10 @@ export function shareRoot() {
  * @param {{ username: string, templates?: string[] }} user
  */
 export async function loadWorkspace(root, folder, user) {
-  const shareMissing = !(await directoryExists(root));
-  const templates = await loadTemplateIndex(path.join(root, 'templates'));
+  const shareMissing = isShareMap(root)
+    ? !(await directoryExists(displayRoot(root)))
+    : !(await directoryExists(root));
+  const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
   const listed = await Promise.all(
     FOLDERS.map(async (id) => {
       const result = await listDocuments(root, id);
@@ -58,7 +102,7 @@ export async function loadWorkspace(root, folder, user) {
   );
   const active = listed.find((item) => item.id === folder);
   return {
-    root,
+    root: displayRoot(root),
     shareMissing,
     folders: listed.map(({ id, missing, error, count }) => ({ id, missing, error, count })),
     documents: active?.documents || []
@@ -74,8 +118,8 @@ export async function approveDocument({ root, filename, edits, user, now = new D
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
 
-  const srcPdf = containedJoin(root, 'review', name);
-  const destPdf = containedJoin(root, 'processed', name);
+  const srcPdf = containedFile(root, 'review', name);
+  const destPdf = containedFile(root, 'processed', name);
   if (!srcPdf || !destPdf) throw new ShareError('Document not found', 404);
 
   const srcInfo = await realFileInside(srcPdf);
@@ -94,7 +138,8 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     throw new ShareError(`${name} is already in processed`);
   }
 
-  const templates = await loadTemplateIndex(path.join(root, 'templates'));
+  const templatesDir = folderDirectory(root, 'templates') || '';
+  const templates = await loadTemplateIndex(templatesDir);
   const template = summary.template_id ? templates.get(summary.template_id) : null;
   if (summary.template_id && !template) {
     throw new ShareError(`Template ${summary.template_id} was not found`);
@@ -104,6 +149,9 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     ...summary.fieldList.map((field) => field.name),
     ...(template?.fields || []).map((field) => field.name)
   ]);
+  if (String(summary.template_id || '').toLowerCase() === 'swp') {
+    for (const name of SWP_API_FIELDS) allowed.add(name);
+  }
   /** @type {Record<string, string>} */
   const cleanEdits = {};
   for (const [key, value] of Object.entries(edits || {})) {
@@ -125,7 +173,7 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     if (template.output.type.toLowerCase() !== 'csv') {
       throw new ShareError(`Template ${template.id} does not write a CSV`);
     }
-    const csvPath = resolveOutputPath(template.output.path, path.join(root, 'templates'));
+    const csvPath = resolveOutputPath(template.output.path, templatesDir);
     if (!csvPath) throw new ShareError(`Template ${template.id} has an empty CSV path`);
   }
 
@@ -149,7 +197,7 @@ export async function approveDocument({ root, filename, edits, user, now = new D
   }
 
   try {
-    await appendTemplateCsv(template, path.join(root, 'templates'), updated);
+    await appendTemplateCsv(template, templatesDir, updated);
   } catch (error) {
     try {
       await rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw });
@@ -173,7 +221,7 @@ export async function approveDocument({ root, filename, edits, user, now = new D
  */
 export async function openPdf(root, folder, filename, user) {
   if (!FOLDERS.includes(folder)) return null;
-  const full = containedJoin(root, folder, filename);
+  const full = containedFile(root, folder, filename);
   if (!full) return null;
   const info = await realFileInside(full);
   if (!info) return null;
@@ -192,7 +240,7 @@ export async function openPdf(root, folder, filename, user) {
  */
 export async function visibleDocument(root, folder, filename, user) {
   if (!FOLDERS.includes(folder)) return null;
-  const full = containedJoin(root, folder, filename);
+  const full = containedFile(root, folder, filename);
   if (!full) return null;
   const info = await realFileInside(full);
   if (!info) return null;
@@ -211,7 +259,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
   if (!FOLDERS.includes(folder)) throw new ShareError('Document not found', 404);
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
-  const pdfPath = containedJoin(root, folder, name);
+  const pdfPath = containedFile(root, folder, name);
   const group = pdfPath ? documentGroup(pdfPath) : null;
   if (!group) throw new ShareError('Document not found', 404);
 
@@ -221,7 +269,8 @@ export async function deleteDocument({ root, folder, filename, user }) {
   const summary = summarizeDocument(name, read.sidecar, read.state);
   if (!canSeeDocument(user, summary, folder)) throw new ShareError('Document not found', 404);
 
-  const folderDir = path.resolve(root, folder);
+  const folderDir = folderDirectory(root, folder);
+  if (!folderDir) throw new ShareError('Document not found', 404);
   /** @type {string[]} */
   const removed = [];
   for (const target of [group.csv, group.json, group.pdf]) {
@@ -273,13 +322,14 @@ export async function deleteDocuments({ root, folder, filenames, user }) {
 export async function moveDocument({ root, filename, user }) {
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
-  const srcPdf = containedJoin(root, 'review', name);
-  const destPdf = containedJoin(root, 'processed', name);
+  const srcPdf = containedFile(root, 'review', name);
+  const destPdf = containedFile(root, 'processed', name);
   const srcGroup = srcPdf ? documentGroup(srcPdf) : null;
   const destGroup = destPdf ? documentGroup(destPdf) : null;
   if (!srcGroup || !destGroup) throw new ShareError('Document not found', 404);
 
-  const reviewDir = path.resolve(root, 'review');
+  const reviewDir = folderDirectory(root, 'review');
+  if (!reviewDir) throw new ShareError('Document not found', 404);
   if ((await folderEntryKind(srcGroup.pdf, reviewDir)) !== 'file') {
     throw new ShareError('Document not found', 404);
   }
@@ -381,7 +431,8 @@ export async function moveDocuments({ root, from, to, filenames, user }) {
  * @param {string} folder
  */
 async function listDocuments(root, folder) {
-  const dir = path.resolve(root, folder);
+  const dir = folderDirectory(root, folder);
+  if (!dir) return { missing: true, error: null, documents: [] };
   let names;
   try {
     names = await readdir(dir);
@@ -422,7 +473,7 @@ function withTemplate(doc, templates) {
 
 /** Template ids from the share templates directory. */
 export async function listTemplateIds(root) {
-  const index = await loadTemplateIndex(path.join(root, 'templates'));
+  const index = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
   return [...index.keys()].sort((a, b) => a.localeCompare(b));
 }
 

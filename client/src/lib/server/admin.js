@@ -1,24 +1,8 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { access, appendFile, constants, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const ADMIN_PASSWORD = 'admin';
-export const ADMIN_COOKIE = 'tm_scan_admin';
-export const ADMIN_COOKIE_VALUE = 'granted';
-
-export function adminCookieOptions() {
-  // The review app is served over plain HTTP, including the VPN hostname
-  // `marker`. A Secure cookie would be dropped on that host.
-  return {
-    path: '/',
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: false,
-    maxAge: 60 * 60 * 12
-  };
-}
 export const FORBIDDEN_PORT = 8080;
 export const PREFERRED_CLIENT_PORT = 5173;
 
@@ -32,12 +16,6 @@ export const ADMIN_OPS = [
 ];
 
 const DETACHED = new Set(['stop-client', 'restart-client']);
-
-export function passwordMatches(input) {
-  const given = createHash('sha256').update(String(input)).digest();
-  const expected = createHash('sha256').update(ADMIN_PASSWORD).digest();
-  return timingSafeEqual(given, expected);
-}
 
 export function repoRoot() {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');

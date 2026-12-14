@@ -1,6 +1,7 @@
 import { redirect } from '@sveltejs/kit';
 import { isAdmin } from '$lib/access.js';
-import { listTemplateIds, shareRoot } from '$lib/server/share.js';
+import { activeShare } from '$lib/server/shareConfig.js';
+import { listTemplateIds } from '$lib/server/share.js';
 import { listUsers, userFromCookies } from '$lib/server/users.js';
 
 export async function load({ cookies }) {
@@ -12,7 +13,7 @@ export async function load({ cookies }) {
   const users = await listUsers();
   let onDisk = [];
   try {
-    onDisk = await listTemplateIds(shareRoot());
+    onDisk = await listTemplateIds(await activeShare());
   } catch {
     onDisk = [];
   }

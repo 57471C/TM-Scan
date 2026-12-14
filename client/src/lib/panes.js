@@ -23,6 +23,7 @@ export const OCR_DEFAULT = 160;
 export const OCR_MIN = 72;
 export const QUEUE_DEFAULT = 220;
 export const QUEUE_MIN = 120;
+export const QUEUE_ROW_HEIGHT = 36;
 export const FIELDS_DEFAULT = 380;
 export const FIELDS_MIN = 260;
 export const FIELDS_MAX = 640;
@@ -130,4 +131,16 @@ export function fieldsLimit(workspaceWidth) {
 /** Drag the splitter on the right edge of the fields pane. */
 export function resizeFields(start, delta, workspaceWidth) {
   return clamp(start + delta, FIELDS_MIN, fieldsLimit(workspaceWidth));
+}
+
+/** Snap queue height to whole visible rows after fixed chrome (header, thead, horizontal scrollbar). */
+export function snapQueueHeight(height, min, max, chromeHeight, rowHeight = QUEUE_ROW_HEIGHT) {
+  const upper = Math.max(min, max);
+  if (!Number.isFinite(rowHeight) || rowHeight <= 0) return clamp(height, min, upper);
+  const chrome = Number.isFinite(chromeHeight) && chromeHeight > 0 ? chromeHeight : 0;
+  const minRows = Math.max(1, Math.ceil((min - chrome) / rowHeight));
+  if (chrome + minRows * rowHeight > upper) return clamp(height, min, upper);
+  const maxRows = Math.max(minRows, Math.floor((upper - chrome) / rowHeight));
+  const rows = clamp(Math.round((height - chrome) / rowHeight), minRows, maxRows);
+  return chrome + rows * rowHeight;
 }

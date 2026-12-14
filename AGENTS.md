@@ -16,7 +16,7 @@
 
 ## Settings
 
-Admin accounts (`templates: ["*"]`) open `/settings` from the header. The page asks for the hard-coded password `admin` before it shows controls. It can:
+Admin accounts (`templates: ["*"]`) open `/settings` from the header. That session is the only admin gate. The page can:
 
 - Stop / build / restart the Rust server
 - Stop / build / restart the Vite client (with hostname support)

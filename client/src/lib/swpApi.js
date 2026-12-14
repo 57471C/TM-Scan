@@ -25,7 +25,7 @@ export function isSwpReview(folder, templateId) {
 }
 
 /**
- * A sidecar id that is safe to send as a query value.
+ * A sidecar id that is safe to send in the lookup body.
  * Empty means there is nothing to look up. Invalid means show a quiet error and do not call.
  * @param {unknown} value
  */
@@ -147,33 +147,81 @@ export function endpointUrl(baseUrl, endpoint) {
 }
 
 /**
- * GET {base}/{GetSWPDocName}?DocID= with Authorization: Bearer.
- * The token stays in the header so it is not written into a URL.
+ * Call the API only after doc_id or staff_id changes. An unchanged blur does not call.
+ * @param {unknown} field
+ * @param {unknown} before
+ * @param {unknown} after
+ */
+export function lookupPlan(field, before, after) {
+  if (field !== 'doc_id' && field !== 'staff_id') return { call: false, invalid: false, value: '' };
+  const previous = String(before ?? '').trim();
+  const next = String(after ?? '').trim();
+  if (next === previous) return { call: false, invalid: false, value: '' };
+  const key = lookupKey(next);
+  if (!key.call) return { call: false, invalid: key.invalid, value: '' };
+  return { call: true, invalid: false, value: key.value };
+}
+
+/**
+ * Copy looked-up names into the draft. A missing or blank name keeps the previous value.
+ * A failed payload leaves the draft unchanged.
+ * @param {Record<string, string>} draft
+ * @param {unknown} field
+ * @param {unknown} payload
+ */
+export function applyLookupNames(draft, field, payload) {
+  const next = { ...(draft || {}) };
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return next;
+  const record = /** @type {Record<string, unknown>} */ (payload);
+  if (record.ok !== true) return next;
+  const text = (value) => (typeof value === 'string' ? value.trim() : '');
+  if (field === 'doc_id') {
+    const docName = text(record.DocName);
+    if (docName) next.DocName = docName;
+  } else if (field === 'staff_id') {
+    const employee = text(record.EmployeeName);
+    const area = text(record.WorkArea);
+    if (employee) next.EmployeeName = employee;
+    if (area) next.WorkArea = area;
+  }
+  return next;
+}
+
+/**
+ * POST {base}/GetSWPDocName with JSON {DocID} and X-API-Key.
+ * The token stays in the header so it is not written into a URL or body.
  * @param {{ baseUrl: string, docEndpoint: string, token: string }} config
  * @param {string} docId
  */
 export function docRequest(config, docId) {
-  const url = endpointUrl(config.baseUrl, config.docEndpoint);
-  url.searchParams.set('DocID', docId);
-  return { url: url.toString(), headers: bearerHeaders(config.token) };
+  return postRequest(config.baseUrl, config.docEndpoint, config.token, { DocID: docId });
 }
 
 /**
- * GET {base}/{ListEmployeeDetail}?EmployeeNumber= with Authorization: Bearer.
+ * POST {base}/ListEmployeeDetail with JSON {EmployeeNumber} and X-API-Key.
  * @param {{ baseUrl: string, staffEndpoint: string, token: string }} config
  * @param {string} employeeNumber
  */
 export function staffRequest(config, employeeNumber) {
-  const url = endpointUrl(config.baseUrl, config.staffEndpoint);
-  url.searchParams.set('EmployeeNumber', employeeNumber);
-  return { url: url.toString(), headers: bearerHeaders(config.token) };
+  return postRequest(config.baseUrl, config.staffEndpoint, config.token, { EmployeeNumber: employeeNumber });
 }
 
-/** @param {string} token */
-function bearerHeaders(token) {
+/**
+ * @param {string} baseUrl
+ * @param {string} endpoint
+ * @param {string} token
+ * @param {Record<string, string>} body
+ */
+function postRequest(baseUrl, endpoint, token, body) {
   return {
-    accept: 'application/json',
-    authorization: `Bearer ${token}`
+    url: endpointUrl(baseUrl, endpoint).toString(),
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'x-api-key': token
+    },
+    body: JSON.stringify(body)
   };
 }
 

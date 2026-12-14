@@ -5,10 +5,15 @@ import {
   SWP_API_DEFAULTS,
   SwpConfigError,
   applyEnvToken,
+  docRequest,
   echoSetting,
+  lookupKey,
+  parseDocPayload,
+  parseStaffPayload,
   parseStoredSwpConfig,
   publicSwpConfig,
-  normalizeSwpConfig
+  normalizeSwpConfig,
+  staffRequest
 } from '../swpApi.js';
 
 /** @type {Map<string, Promise<unknown>>} */
@@ -115,6 +120,59 @@ export async function echoSwpField(value, typedSecret, fallback, file = swpApiFi
     // A missing or unreadable file has no token to hide.
   }
   return echoSetting(value, secrets, fallback);
+}
+
+/**
+ * Server-side Vision lookup. The token never leaves this process.
+ * A failure returns a fixed message and does not include the response body.
+ * @param {unknown} field
+ * @param {unknown} value
+ * @param {{ file?: string, env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch }} [options]
+ */
+export async function lookupSwpValue(field, value, options = {}) {
+  const failed = { ok: false, error: 'Lookup failed' };
+  if (field !== 'doc_id' && field !== 'staff_id') return failed;
+  const key = lookupKey(value);
+  if (!key.call) return failed;
+  const file = options.file || swpApiFilePath();
+  const env = options.env || process.env;
+  const fetchImpl = options.fetchImpl || fetch;
+  let config;
+  try {
+    config = applyEnvToken(await readStored(file), env);
+  } catch {
+    return failed;
+  }
+  if (!config.token) return failed;
+  const request = field === 'doc_id' ? docRequest(config, key.value) : staffRequest(config, key.value);
+  if (request.url.includes(config.token) || request.body.includes(config.token)) return failed;
+  let response;
+  try {
+    response = await fetchImpl(request.url, {
+      method: 'POST',
+      headers: request.headers,
+      body: request.body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch {
+    return failed;
+  }
+  if (!response || response.status !== 200) return failed;
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return failed;
+  }
+  if (field === 'doc_id') {
+    const parsed = parseDocPayload(payload);
+    if (!parsed.ok) return failed;
+    return { ok: true, DocName: parsed.swpName };
+  }
+  const parsed = parseStaffPayload(payload);
+  if (!parsed.ok) return failed;
+  return { ok: true, EmployeeName: parsed.employeeName, WorkArea: parsed.workArea };
 }
 
 export function saveSwpConfig(input, file = swpApiFilePath(), env = process.env) {

@@ -34,17 +34,18 @@ fn ocr_preview(text: &str) -> String {
 
 fn log_match_path(path: &Path, match_path: &str, hit: Option<&template::Classified>) {
     tracing::info!(
-        "Match path for {:?}: {} template={} keyword={}",
+        "Match path for {:?}: {} template={} keyword={} via={}",
         path,
         match_path,
         hit.map(|hit| hit.template.id.as_str()).unwrap_or("none"),
-        hit.map(|hit| hit.keyword.as_str()).unwrap_or("none")
+        hit.map(|hit| hit.keyword.as_str()).unwrap_or("none"),
+        hit.map(|hit| hit.via).unwrap_or("none")
     );
 }
 
 fn sidecar_for(
     template: Option<&template::Template>,
-    extracted: &ocr::ExtractedText,
+    extracted: ocr::ExtractedText,
     source_file: &str,
 ) -> template::ReviewSidecar {
     let preview = ocr_preview(&extracted.text);
@@ -55,26 +56,46 @@ fn sidecar_for(
             preview,
             source_file,
             extracted.method,
-            extracted.boxes.clone(),
+            extracted.boxes,
         ),
         None => template::ReviewSidecar::unmatched(
             preview,
             source_file,
             extracted.method,
-            extracted.boxes.clone(),
+            extracted.boxes,
         ),
     }
 }
 
+async fn read_intake_dir(dir: &Path) -> Option<tokio::fs::ReadDir> {
+    match tokio::fs::read_dir(dir).await {
+        Ok(entries) => Some(entries),
+        Err(err) => {
+            tracing::error!("Could not read intake {}: {}", dir.display(), err);
+            None
+        }
+    }
+}
+
 fn page_count(path: &Path) -> usize {
-    let output = Command::new("pdfinfo").arg(path).output();
-    let Ok(out) = output else {
-        return 1;
+    let output = match Command::new("pdfinfo").arg(path).output() {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::error!("pdfinfo failed for {:?}: {}", path, err);
+            return 1;
+        }
     };
-    if !out.status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::error!(
+            "pdfinfo failed for {:?} (status {}): {}",
+            path,
+            output.status,
+            stderr.trim()
+        );
         return 1;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pages:") {
             if let Ok(n) = rest.trim().parse::<usize>() {
@@ -82,6 +103,7 @@ fn page_count(path: &Path) -> usize {
             }
         }
     }
+    tracing::error!("pdfinfo returned no page count for {:?}", path);
     1
 }
 
@@ -187,10 +209,19 @@ async fn maybe_rename(
             tracing::info!("Renamed {:?} -> {:?}", dest, new_path);
             let old_json = dest.with_extension("json");
             let new_json = new_path.with_extension("json");
-            let _ = tokio::fs::rename(&old_json, &new_json).await;
+            if let Err(err) = tokio::fs::rename(&old_json, &new_json).await {
+                tracing::error!(
+                    "JSON rename failed {:?} -> {:?}: {}",
+                    old_json,
+                    new_json,
+                    err
+                );
+            }
             let old_csv = dest.with_extension("csv");
             let new_csv = new_path.with_extension("csv");
-            let _ = tokio::fs::rename(&old_csv, &new_csv).await;
+            if let Err(err) = tokio::fs::rename(&old_csv, &new_csv).await {
+                tracing::error!("CSV rename failed {:?} -> {:?}: {}", old_csv, new_csv, err);
+            }
             new_path
         }
         Err(e) => {
@@ -215,66 +246,85 @@ async fn process_pdf(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let (mut sidecar, matched) = match ocr::ocr_pdf(path).await {
+    let mut extracted = match ocr::ocr_pdf(path).await {
         Ok(extracted) => {
             tracing::info!(
                 "Extracted text ({} chars) for {:?}",
                 extracted.text.len(),
                 path
             );
-            let text_layer = extracted.method == ocr::METHOD_TEXT_LAYER;
-            let text_hit = template::classify(templates, &extracted.text);
-            if text_layer && text_hit.is_none() {
-                tracing::info!(
-                    "Text layer for {:?} matched no template; trying ocr-fallback",
-                    path
-                );
-                match ocr::ocr_pdf_force_ocr(path).await {
-                    Ok(ocr) => {
-                        tracing::info!(
-                            "Extracted text ({} chars) for {:?} via ocr-fallback",
-                            ocr.text.len(),
-                            path
-                        );
-                        let hit = template::classify(templates, &ocr.text);
-                        log_match_path(path, "ocr-fallback", hit.as_ref());
-                        (
-                            sidecar_for(hit.as_ref().map(|hit| hit.template), &ocr, &source_file),
-                            hit.map(|hit| hit.template),
-                        )
-                    }
-                    Err(e) => {
-                        tracing::error!("OCR fallback failed for {:?}: {:#}", path, e);
-                        log_match_path(path, "text-layer", None);
-                        (sidecar_for(None, &extracted, &source_file), None)
-                    }
-                }
-            } else {
-                let match_path = if text_layer { "text-layer" } else { "ocr" };
-                log_match_path(path, match_path, text_hit.as_ref());
-                (
-                    sidecar_for(
-                        text_hit.as_ref().map(|hit| hit.template),
-                        &extracted,
-                        &source_file,
-                    ),
-                    text_hit.map(|hit| hit.template),
-                )
-            }
+            extracted
         }
         Err(e) => {
             tracing::error!("OCR failed for {:?}: {:#}", path, e);
-            (
-                template::ReviewSidecar::unmatched(
-                    String::new(),
-                    &source_file,
-                    ocr::METHOD_OCR,
-                    Vec::new(),
-                ),
-                None,
-            )
+            ocr::ExtractedText {
+                text: String::new(),
+                method: ocr::METHOD_OCR,
+                boxes: Vec::new(),
+            }
         }
     };
+
+    let text_layer = extracted.method == ocr::METHOD_TEXT_LAYER;
+    let mut hit = template::classify(templates, &extracted.text, &extracted.boxes);
+    if text_layer && hit.is_none() {
+        tracing::info!(
+            "Text layer for {:?} matched no template; trying ocr-fallback",
+            path
+        );
+        match ocr::ocr_pdf_force_ocr(path).await {
+            Ok(ocr) => {
+                tracing::info!(
+                    "Extracted text ({} chars) for {:?} via ocr-fallback",
+                    ocr.text.len(),
+                    path
+                );
+                hit = template::classify(templates, &ocr.text, &ocr.boxes);
+                log_match_path(path, "ocr-fallback", hit.as_ref());
+                extracted = ocr;
+            }
+            Err(e) => {
+                tracing::error!("OCR fallback failed for {:?}: {:#}", path, e);
+                log_match_path(path, "text-layer", None);
+            }
+        }
+    } else if text_layer || !extracted.text.is_empty() || !extracted.boxes.is_empty() {
+        let match_path = if text_layer { "text-layer" } else { "ocr" };
+        log_match_path(path, match_path, hit.as_ref());
+    }
+
+    if hit.is_none() {
+        match ocr::ocr_top_right_retries(path).await {
+            Ok(attempts) => {
+                for attempt in attempts {
+                    let retry_hit = template::classify(
+                        templates,
+                        &attempt.extracted.text,
+                        &attempt.extracted.boxes,
+                    );
+                    log_match_path(path, attempt.label, retry_hit.as_ref());
+                    if retry_hit.is_some() {
+                        if !extracted.text.is_empty() && !attempt.extracted.text.is_empty() {
+                            extracted.text.push('\n');
+                        }
+                        extracted.text.push_str(&attempt.extracted.text);
+                        extracted.boxes.extend(attempt.extracted.boxes);
+                        if extracted.method == ocr::METHOD_TEXT_LAYER {
+                            extracted.method = ocr::METHOD_OCR;
+                        }
+                        hit = retry_hit;
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("Top-right sticker retry failed for {:?}: {:#}", path, e);
+            }
+        }
+    }
+
+    let matched = hit.as_ref().map(|hit| hit.template);
+    let mut sidecar = sidecar_for(matched, extracted, &source_file);
 
     if let Some(template) = matched {
         match split_for_template(path, template).await {
@@ -368,13 +418,16 @@ async fn main() -> Result<()> {
     let cfg = config::Config::load()?;
     let templates = template::load_templates(&cfg.templates)?;
 
+    let base = cfg.base_directory.trim();
+    let base_label = if base.is_empty() { "(unset)" } else { base };
     tracing::info!(
-        "Config paths: intake={} review={} processed={} exceptions={} templates={}",
+        "Config paths: intake={} review={} processed={} exceptions={} templates={} base={}",
         cfg.intake.display(),
         cfg.review.display(),
         cfg.processed.display(),
         cfg.exceptions.display(),
-        cfg.templates.display()
+        cfg.templates.display(),
+        base_label
     );
     tracing::info!(
         "{} templates loaded; poll interval {}s",
@@ -387,7 +440,7 @@ async fn main() -> Result<()> {
     tracing::info!("Ready");
 
     tracing::info!("Checking for existing PDFs in intake...");
-    if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
+    if let Some(mut entries) = read_intake_dir(&cfg.intake).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             if is_pdf(&path) {
@@ -410,11 +463,9 @@ async fn main() -> Result<()> {
         sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
 
         let mut current = HashSet::new();
-        if let Ok(mut entries) = tokio::fs::read_dir(&cfg.intake).await {
+        if let Some(mut entries) = read_intake_dir(&cfg.intake).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let path = entry.path();
-                current.insert(path.clone());
-
                 if is_pdf(&path) && !seen.contains(&path) {
                     process_pdf(
                         &path,
@@ -426,6 +477,7 @@ async fn main() -> Result<()> {
                     )
                     .await;
                 }
+                current.insert(path);
             }
         }
 

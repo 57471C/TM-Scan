@@ -10,9 +10,8 @@ import {
   isAdminOnly,
   normalizeTemplates,
   fieldLabel,
-  isSwpDisplayedNote,
   orderFields,
-  swpSidecarNotes,
+  reviewFormFields,
   parseTemplate,
   parseUsers,
   safePdfName,
@@ -35,24 +34,25 @@ test('an SWP sticker date is labeled File Date', () => {
   assert.equal(fieldLabel('AccountsAP', 'swpd'), 'swpd');
 });
 
-test('SWP review notes come from the sidecar and stay blank when missing', () => {
+test('SWP API values stay in the review form and keep the sidecar text', () => {
+  const fields = reviewFormFields('SWP', [
+    { name: 'swpd', value: '20261207', confidence: 1, required: true },
+    { name: 'doc_id', value: '469', confidence: 1, required: true },
+    { name: 'staff_id', value: '4130', confidence: 1, required: true },
+    { name: 'DocName', value: 'SWP-PRO - Shuz Tung Mandrel Benders', confidence: 1, required: false },
+    { name: 'EmployeeName', value: 'Alistar Tovio', confidence: 1, required: false }
+  ]);
   assert.deepEqual(
-    swpSidecarNotes([
-      { name: 'DocName', value: ' SWP-PRO - Shuz Tung Mandrel Benders ' },
-      { name: 'EmployeeName', value: 'Alistar Tovio' },
-      { name: 'WorkArea', value: '' },
-      { name: 'staff_id', value: '4130' }
-    ]),
-    {
-      docName: 'SWP-PRO - Shuz Tung Mandrel Benders',
-      employeeName: 'Alistar Tovio',
-      workArea: ''
-    }
+    fields.map((field) => field.name),
+    ['swpd', 'doc_id', 'DocName', 'staff_id', 'EmployeeName', 'WorkArea']
   );
-  assert.deepEqual(swpSidecarNotes(undefined), { docName: '', employeeName: '', workArea: '' });
-  assert.equal(isSwpDisplayedNote('swp', 'DocName'), true);
-  assert.equal(isSwpDisplayedNote('swp', 'staff_id'), false);
-  assert.equal(isSwpDisplayedNote('AccountsAP', 'DocName'), false);
+  assert.equal(fields.find((field) => field.name === 'DocName').value, 'SWP-PRO - Shuz Tung Mandrel Benders');
+  assert.equal(fields.find((field) => field.name === 'EmployeeName').value, 'Alistar Tovio');
+  assert.equal(fields.find((field) => field.name === 'WorkArea').value, null);
+  assert.deepEqual(
+    reviewFormFields('AccountsAP', [{ name: 'vendor', value: 'Coles' }]).map((field) => field.name),
+    ['vendor']
+  );
 });
 
 test('pdf names stay inside one folder', () => {
@@ -84,6 +84,24 @@ test('a star grant sees unmatched and exception documents', () => {
   assert.equal(canSeeDocument(staff, swpDoc), false);
   assert.equal(canSeeDocument(null, swpDoc), false);
   assert.equal(canSeeDocument(swp, { template_id: 'swp', status: 'unmatched' }), false);
+});
+
+test('a template grant stays visible outside the exceptions folder', () => {
+  const swpDoc = { template_id: 'swp', status: 'matched' };
+  const staffDoc = { template_id: 'staff-form', status: 'matched' };
+  const both = { username: 'both', templates: ['swp', 'staff-form'] };
+  const none = { username: 'none', templates: [] };
+
+  assert.equal(canSeeDocument(swp, swpDoc, 'review'), true);
+  assert.equal(canSeeDocument(swp, swpDoc, 'processed'), true);
+  assert.equal(canSeeDocument(swp, swpDoc, 'intake'), true);
+  assert.equal(canSeeDocument(both, swpDoc), true);
+  assert.equal(canSeeDocument(both, staffDoc), true);
+  assert.equal(canSeeDocument(both, { template_id: 'AccountsAP', status: 'matched' }), false);
+  assert.equal(canSeeDocument(none, swpDoc), false);
+  assert.equal(canSeeDocument(none, swpDoc, 'processed'), false);
+  assert.equal(isAdminOnly({ template_id: '  ', status: 'matched' }), true);
+  assert.equal(canSeeDocument(swp, { template_id: '  ', status: 'matched' }), false);
 });
 
 test('users.json is an array of hashed users', () => {
@@ -184,6 +202,22 @@ test('summarize reads the sidecar columns and approval confirms edited fields', 
   assert.equal(updated.overall_confidence, 1);
   assert.deepEqual(updated.ocr_boxes, [{ text: '20260820', x: 738, y: 2523, w: 292, h: 48, page: 1 }]);
   assert.deepEqual(parseOcrBoxes(null), []);
+
+  const withApi = applyFieldEdits(
+    {
+      template_id: 'swp',
+      fields: {
+        staff_id: { value: '1426', confidence: 1 },
+        DocName: { value: 'Old name', confidence: 1 }
+      }
+    },
+    { DocName: ' New name ', EmployeeName: 'Ada', WorkArea: '  ' },
+    '2026-12-13T00:00:00.000Z'
+  );
+  assert.equal(withApi.fields.DocName.value, 'New name');
+  assert.equal(withApi.fields.EmployeeName.value, 'Ada');
+  assert.equal(withApi.fields.WorkArea, undefined);
+  assert.equal(withApi.fields.staff_id.value, '1426');
 });
 
 test('workspace links keep the folder and document', () => {

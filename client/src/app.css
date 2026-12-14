@@ -362,6 +362,15 @@ dialog.admin-dialog[open]::backdrop {
   }
 }
 
+.queue-scroll {
+  scroll-snap-type: y mandatory;
+  scroll-padding-top: var(--queue-thead-h, 32px);
+}
+
+.queue-scroll tbody tr[data-doc] {
+  scroll-snap-align: start;
+}
+
 .is-active-match {
   outline-width: 2px !important;
   box-shadow: 0 0 0 3px rgb(14 165 233 / 0.35);

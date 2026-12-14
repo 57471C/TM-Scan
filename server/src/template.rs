@@ -1,9 +1,13 @@
 //! Document templates loaded from the configured templates directory.
 //!
-//! A template matches when the OCR text contains every classification
-//! keyword. Whitespace and case are ignored. If several templates match,
-//! the one with the most keywords wins. If nothing matches, the SWP template
-//! still matches a bare `SWPD` token, without the colon in its listed keyword.
+//! AccountsAP matches a `VENDOR-NUMBER` barcode first (letters, one hyphen,
+//! digits). A leading or trailing punctuation mark on that token is ignored.
+//! Only when no barcode is present does the `AccountsAP` keyword match.
+//! Other templates match when the OCR text contains every classification
+//! keyword. Whitespace and case are ignored. If several of those templates
+//! match, the one with the most keywords wins. If nothing matches, the SWP
+//! template still matches a bare `SWPD` token, without the colon in its
+//! listed keyword.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -112,7 +116,10 @@ impl ReviewSidecar {
         extraction_method: &str,
         ocr_boxes: Vec<crate::ocr::OcrBox>,
     ) -> Self {
-        let fields = extract_fields(template, text, &ocr_boxes);
+        let mut fields = extract_fields(template, text, &ocr_boxes);
+        if let Some(token) = first_word_numbers(text, &ocr_boxes) {
+            apply_word_numbers_fields(template, &mut fields, &token);
+        }
         let incomplete = template.fields.iter().any(|field| {
             field.required
                 && fields
@@ -230,20 +237,72 @@ fn extract_label_order(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -
         .unwrap_or_default()
 }
 
+/// Vendor and order come from the barcode even when the AccountsAP anchor
+/// text was not read. Other extracts are left as they are.
+fn apply_word_numbers_fields(
+    template: &Template,
+    fields: &mut BTreeMap<String, ExtractedField>,
+    token: &str,
+) {
+    let vendor = token.split('-').next().unwrap_or("").to_string();
+    let order = token.split('-').nth(1).unwrap_or("").to_string();
+    for field in &template.fields {
+        let value = match field.extract.as_str() {
+            "label_vendor" => vendor.clone(),
+            "label_order" => order.clone(),
+            _ => continue,
+        };
+        let confidence = if value.is_empty() { 0.0 } else { 1.0 };
+        fields.insert(
+            field.name.clone(),
+            ExtractedField {
+                value: if value.is_empty() { None } else { Some(value) },
+                confidence,
+            },
+        );
+    }
+}
+
 fn find_label_token(text: &str, after: usize, boxes: &[crate::ocr::OcrBox]) -> Option<String> {
     for b in boxes {
-        let t = b.text.trim();
-        if is_word_numbers(t) {
-            return Some(t.to_string());
+        if let Some(token) = word_numbers_token(&b.text) {
+            return Some(token);
         }
     }
     let rest = &text[after..];
     for word in rest.split_whitespace() {
-        if is_word_numbers(word) {
-            return Some(word.to_string());
+        if let Some(token) = word_numbers_token(word) {
+            return Some(token);
         }
     }
     None
+}
+
+/// First barcode in the OCR boxes, otherwise the first barcode token in the text.
+pub fn first_word_numbers(text: &str, boxes: &[crate::ocr::OcrBox]) -> Option<String> {
+    for b in boxes {
+        if let Some(token) = word_numbers_token(&b.text) {
+            return Some(token);
+        }
+    }
+    for word in text.split_whitespace() {
+        if let Some(token) = word_numbers_token(word) {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// `VENDOR-NUMBER`, ignoring punctuation glued to either end by OCR.
+fn word_numbers_token(raw: &str) -> Option<String> {
+    let core = raw
+        .trim()
+        .trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if is_word_numbers(core) {
+        Some(core.to_string())
+    } else {
+        None
+    }
 }
 
 fn is_word_numbers(s: &str) -> bool {
@@ -1011,18 +1070,34 @@ fn read_template(path: &Path) -> Result<Template> {
         .with_context(|| format!("Failed to parse template {}", path.display()))
 }
 
-/// Listed keywords win first. `keyword` is that listed text, or `SWPD` for the bare fallback.
+/// How [`classify`] chose the template. `barcode` is the AccountsAP
+/// `VENDOR-NUMBER` token. `text` is a listed keyword or the bare SWPD fallback.
+pub const VIA_BARCODE: &str = "barcode";
+pub const VIA_TEXT: &str = "text";
+
+/// Listed keywords win after a barcode has been ruled out.
+/// `keyword` is the barcode token, the listed keyword text, or `SWPD` for the bare fallback.
+/// `via` is [`VIA_BARCODE`] or [`VIA_TEXT`].
 #[derive(Debug)]
 pub struct Classified<'a> {
     pub template: &'a Template,
     pub keyword: String,
+    pub via: &'static str,
 }
 
-pub fn classify<'a>(templates: &'a [Template], text: &str) -> Option<Classified<'a>> {
+pub fn classify<'a>(
+    templates: &'a [Template],
+    text: &str,
+    boxes: &[crate::ocr::OcrBox],
+) -> Option<Classified<'a>> {
+    if let Some(hit) = barcode_hit(templates, text, boxes) {
+        return Some(hit);
+    }
     if let Some(template) = find_match(templates, text) {
         return Some(Classified {
             template,
             keyword: template.classification.keywords.join(" "),
+            via: VIA_TEXT,
         });
     }
     let template = templates.iter().find(|template| template.id == "swp")?;
@@ -1032,6 +1107,21 @@ pub fn classify<'a>(templates: &'a [Template], text: &str) -> Option<Classified<
     Some(Classified {
         template,
         keyword: "SWPD".to_string(),
+        via: VIA_TEXT,
+    })
+}
+
+fn barcode_hit<'a>(
+    templates: &'a [Template],
+    text: &str,
+    boxes: &[crate::ocr::OcrBox],
+) -> Option<Classified<'a>> {
+    let template = templates.iter().find(|template| template.id == "AccountsAP")?;
+    let token = first_word_numbers(text, boxes)?;
+    Some(Classified {
+        template,
+        keyword: token,
+        via: VIA_BARCODE,
     })
 }
 
@@ -1108,6 +1198,56 @@ mod tests {
         let after = text.find("AccountsAP").unwrap() + "AccountsAP".len();
         assert_eq!(extract_label_vendor(text, after, &[]), "COLES");
         assert_eq!(extract_label_order(text, after, &[]), "284326056");
+    }
+
+    fn ocr_box(text: &str) -> crate::ocr::OcrBox {
+        crate::ocr::OcrBox {
+            text: text.into(),
+            x: 10,
+            y: 20,
+            w: 80,
+            h: 12,
+            page: 1,
+        }
+    }
+
+    #[test]
+    fn label_reads_the_barcode_from_an_ocr_box() {
+        let text = "AccountsAP\ninvoice only";
+        let after = text.find("AccountsAP").unwrap() + "AccountsAP".len();
+        let boxes = vec![ocr_box("not-a-label"), ocr_box("(COLES-284326056)")];
+        assert_eq!(extract_label_vendor(text, after, &boxes), "COLES");
+        assert_eq!(extract_label_order(text, after, &boxes), "284326056");
+
+        let earlier = "COLES-111 AccountsAP\ninvoice";
+        let after_earlier = earlier.find("AccountsAP").unwrap() + "AccountsAP".len();
+        assert_eq!(extract_label_vendor(earlier, after_earlier, &[]), "");
+        assert_eq!(extract_label_order(earlier, after_earlier, &[]), "");
+
+        let mixed = "AccountsAP\nBAYFORD-500560";
+        let after_mixed = mixed.find("AccountsAP").unwrap() + "AccountsAP".len();
+        assert_eq!(
+            extract_label_vendor(mixed, after_mixed, &[ocr_box("TREEHO-20261210")]),
+            "TREEHO"
+        );
+        assert_eq!(
+            extract_label_order(mixed, after_mixed, &[ocr_box("TREEHO-20261210")]),
+            "20261210"
+        );
+
+        let template = accounts_fields_template();
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            "invoice body",
+            String::new(),
+            "invoice.pdf",
+            "ocr",
+            vec![ocr_box("BAYFORD-500560")],
+        );
+        assert_eq!(sidecar.fields["vendor"].value.as_deref(), Some("BAYFORD"));
+        assert_eq!(sidecar.fields["order"].value.as_deref(), Some("500560"));
+        assert_eq!(sidecar.status, "matched");
+        assert!(routes_to_processed(&template, &sidecar));
     }
 
     #[test]
@@ -1256,9 +1396,10 @@ mod tests {
     #[test]
     fn swpd_without_colon_classifies_as_swp_and_stays_in_review() {
         let templates = vec![accounts_template(), swp_template()];
-        let bare = classify(&templates, "SWPD 20261207\n4157 DocID 469").unwrap();
+        let bare = classify(&templates, "SWPD 20261207\n4157 DocID 469", &[]).unwrap();
         assert_eq!(bare.template.id, "swp");
         assert_eq!(bare.keyword, "SWPD");
+        assert_eq!(bare.via, VIA_TEXT);
         let sidecar = ReviewSidecar {
             template_id: Some("swp".into()),
             status: "matched".into(),
@@ -1272,16 +1413,171 @@ mod tests {
         };
         assert!(!routes_to_processed(bare.template, &sidecar));
 
-        let colon = classify(&templates, "SWPD: 20261012\n1426 DocID 32").unwrap();
+        let colon = classify(&templates, "SWPD: 20261012\n1426 DocID 32", &[]).unwrap();
         assert_eq!(colon.template.id, "swp");
         assert_eq!(colon.keyword, "SWPD:");
+        assert_eq!(colon.via, VIA_TEXT);
 
-        let accounts = classify(&templates, "AccountsAP\nSWPD 20261207").unwrap();
+        let accounts = classify(&templates, "AccountsAP\nSWPD 20261207", &[]).unwrap();
         assert_eq!(accounts.template.id, "AccountsAP");
         assert_eq!(accounts.keyword, "AccountsAP");
+        assert_eq!(accounts.via, VIA_TEXT);
 
-        assert!(classify(&templates, "SWP-PRO SAHINLER").is_none());
-        assert!(classify(&[accounts_template()], "SWPD 20261207").is_none());
+        assert!(classify(&templates, "SWP-PRO SAHINLER", &[]).is_none());
+        assert!(classify(&[accounts_template()], "SWPD 20261207", &[]).is_none());
+    }
+
+    #[test]
+    fn more_keywords_win_and_a_tie_keeps_the_earlier_template() {
+        let ranked_templates = [
+            named_template("staff", &["staff form"], vec![], false),
+            named_template("induction", &["staff form", "induction"], vec![], false),
+        ];
+        let ranked = classify(&ranked_templates, "Staff   FORM induction pack", &[]).unwrap();
+        assert_eq!(ranked.template.id, "induction");
+        assert_eq!(ranked.keyword, "staff form induction");
+        assert_eq!(ranked.via, VIA_TEXT);
+
+        let only_staff = classify(&ranked_templates, "Staff FORM", &[]).unwrap();
+        assert_eq!(only_staff.template.id, "staff");
+
+        let tied_templates = [
+            named_template("first", &["invoice"], vec![], false),
+            named_template("second", &["invoice"], vec![], false),
+        ];
+        let tied = classify(&tied_templates, "INVOICE 12", &[]).unwrap();
+        assert_eq!(tied.template.id, "first");
+        assert_eq!(tied.keyword, "invoice");
+        assert_eq!(tied.via, VIA_TEXT);
+    }
+
+    fn label_field(name: &str, extract: &str) -> Field {
+        Field {
+            name: name.into(),
+            anchor: "AccountsAP".into(),
+            extract: extract.into(),
+            direction: "below".into(),
+            required: true,
+            min_digits: None,
+            max_digits: None,
+        }
+    }
+
+    fn accounts_fields_template() -> Template {
+        named_template(
+            "AccountsAP",
+            &["AccountsAP"],
+            vec![
+                label_field("vendor", "label_vendor"),
+                label_field("order", "label_order"),
+            ],
+            false,
+        )
+    }
+
+    #[test]
+    fn barcode_classifies_accountsap_before_the_keyword() {
+        let templates = vec![swp_template(), accounts_fields_template()];
+        let text = "RecountsAP\nTHOWAR-4318251174";
+        let hit = classify(&templates, text, &[]).unwrap();
+        assert_eq!(hit.template.id, "AccountsAP");
+        assert_eq!(hit.via, VIA_BARCODE);
+        assert_eq!(hit.keyword, "THOWAR-4318251174");
+        let sidecar = ReviewSidecar::from_template(
+            hit.template,
+            text,
+            String::new(),
+            "THOWAR-4318251174.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(sidecar.fields["vendor"].value.as_deref(), Some("THOWAR"));
+        assert_eq!(sidecar.fields["order"].value.as_deref(), Some("4318251174"));
+        assert_eq!(sidecar.status, "matched");
+        assert!(routes_to_processed(hit.template, &sidecar));
+
+        let wrapped = classify(&templates, "sticker -BAYFORD-500560 end", &[]).unwrap();
+        assert_eq!(wrapped.via, VIA_BARCODE);
+        assert_eq!(wrapped.keyword, "BAYFORD-500560");
+        let bayford = ReviewSidecar::from_template(
+            wrapped.template,
+            "sticker -BAYFORD-500560 end",
+            String::new(),
+            "BAYFORD-500560.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(bayford.fields["vendor"].value.as_deref(), Some("BAYFORD"));
+        assert_eq!(bayford.fields["order"].value.as_deref(), Some("500560"));
+        assert!(routes_to_processed(wrapped.template, &bayford));
+
+        let from_box = classify(
+            &templates,
+            "ACCOURISAT",
+            &[crate::ocr::OcrBox {
+                text: "TREEHO-20261210".into(),
+                x: 875,
+                y: 214,
+                w: 400,
+                h: 40,
+                page: 1,
+            }],
+        )
+        .unwrap();
+        assert_eq!(from_box.via, VIA_BARCODE);
+        assert_eq!(from_box.keyword, "TREEHO-20261210");
+
+        let beats_swp = classify(&templates, "SWPD: 20261207\nTREEHO-20261210", &[]).unwrap();
+        assert_eq!(beats_swp.template.id, "AccountsAP");
+        assert_eq!(beats_swp.via, VIA_BARCODE);
+        assert!(swp_template().require_review);
+
+        assert!(classify(
+            &templates,
+            "ACCOURISAT «BAYFORD-500560s—i«w",
+            &[]
+        )
+        .is_none());
+        assert_eq!(
+            classify(&templates, "AccountsAP\ninvoice only", &[])
+                .unwrap()
+                .via,
+            VIA_TEXT
+        );
+    }
+
+    #[tokio::test]
+    async fn bayford_top_right_retry_reads_the_barcode() {
+        let path = Path::new("/mnt/k_drive/Temp/TM-Scan/exceptions/BAYFORD-500560.pdf");
+        if !path.is_file() {
+            return;
+        }
+        let attempts = crate::ocr::ocr_top_right_retries(path).await.unwrap();
+        let templates = vec![accounts_fields_template(), swp_template()];
+        for attempt in &attempts {
+            let Some(hit) = classify(&templates, &attempt.extracted.text, &attempt.extracted.boxes)
+            else {
+                continue;
+            };
+            assert_eq!(hit.template.id, "AccountsAP");
+            assert_eq!(hit.via, VIA_BARCODE);
+            assert_eq!(hit.keyword, "BAYFORD-500560");
+            let sidecar = ReviewSidecar::from_template(
+                hit.template,
+                &attempt.extracted.text,
+                String::new(),
+                "BAYFORD-500560.pdf",
+                "ocr",
+                attempt.extracted.boxes.clone(),
+            );
+            assert_eq!(sidecar.fields["vendor"].value.as_deref(), Some("BAYFORD"));
+            assert_eq!(sidecar.fields["order"].value.as_deref(), Some("500560"));
+            assert_eq!(sidecar.status, "matched");
+            assert!(routes_to_processed(hit.template, &sidecar));
+            assert!(!hit.template.require_review);
+            return;
+        }
+        panic!("top-right retry did not classify {}", path.display());
     }
 
     #[test]
@@ -1377,6 +1673,47 @@ mod tests {
         assert!(!routes_to_processed(&template, &sidecar));
     }
 
+    fn route_sidecar(status: &str, confidence: f64) -> ReviewSidecar {
+        ReviewSidecar {
+            template_id: Some("AccountsAP".into()),
+            status: status.into(),
+            ocr_preview: String::new(),
+            fields: BTreeMap::new(),
+            overall_confidence: confidence,
+            source_file: "invoice.pdf".into(),
+            processed_at: String::new(),
+            extraction_method: "ocr".into(),
+            ocr_boxes: vec![],
+        }
+    }
+
+    #[test]
+    fn auto_route_needs_a_full_match_above_the_threshold() {
+        let template = accounts_template();
+        assert!(!template.require_review);
+        let threshold = template.confidence_threshold;
+        assert!(routes_to_processed(
+            &template,
+            &route_sidecar("matched", threshold + 0.1)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("matched", threshold)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("matched", threshold - 0.1)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("matched_incomplete", 1.0)
+        ));
+        assert!(!routes_to_processed(
+            &template,
+            &route_sidecar("unmatched", 1.0)
+        ));
+    }
+
     fn note_sidecar(pairs: &[(&str, &str)]) -> ReviewSidecar {
         let mut fields = BTreeMap::new();
         for (name, value) in pairs {
@@ -1416,6 +1753,18 @@ mod tests {
         assert_eq!(sticker_file_dates("20261200"), None);
         assert_eq!(sticker_file_dates("2026127"), None);
         assert_eq!(sticker_file_dates(""), None);
+        assert_eq!(
+            sticker_file_dates(" 20261207 "),
+            Some(("07122026".into(), "07/12/2026".into()))
+        );
+        assert_eq!(sticker_file_dates("18991231"), None);
+        assert_eq!(sticker_file_dates("21010101"), None);
+        assert_eq!(sticker_file_dates("20260431"), None);
+        assert_eq!(sticker_file_dates("19000229"), None);
+        assert_eq!(
+            sticker_file_dates("20000229"),
+            Some(("29022000".into(), "29/02/2000".into()))
+        );
     }
 
     #[test]
@@ -1495,6 +1844,35 @@ Document,{import},HR-WHS,WHS Training,{stem},{stem},4130,Alistar Tovio,Steel Pro
             expand_output_value(&file_date.value, &sidecar),
             today_ddmmyyyy()
         );
+    }
+
+    #[test]
+    fn custom_csv_quotes_a_comma_and_blanks_a_bad_sticker_date() {
+        let mut template = accounts_template();
+        template.output.csv_columns = vec![
+            CsvColumn {
+                header: "Document Description".into(),
+                value: "{DocName}".into(),
+            },
+            CsvColumn {
+                header: "FileDate".into(),
+                value: "{dd/mm/yyyy}".into(),
+            },
+            CsvColumn {
+                header: "Import".into(),
+                value: "keep {PDFfilename}".into(),
+            },
+        ];
+        let sidecar = note_sidecar(&[("swpd", "20260229"), ("DocName", "Bend, \"press\"")]);
+        assert_eq!(
+            build_custom_csv(&template, &sidecar),
+            "Document Description,FileDate,Import\n\"Bend, \"\"press\"\"\",,keep {PDFfilename}\n"
+        );
+        assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
+
+        let padded = note_sidecar(&[("swpd", " 20261207 ")]);
+        assert_eq!(expand_output_value("{dd/mm/yyyy}", &padded), "07/12/2026");
+        assert_eq!(expand_output_value("{ddmmyyyy}", &padded), "07122026");
     }
 
     #[test]
