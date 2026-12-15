@@ -22,6 +22,14 @@ function keepSvelteInlineStyleQuery() {
 
 export default defineConfig({
   plugins: [keepSvelteInlineStyleQuery(), sveltekit()],
+  resolve: {
+    // vite-plugin-svelte sets resolve.conditions to ['svelte']. Vite 6
+    // replaces the default client conditions with that list, so `browser`
+    // is dropped and `svelte` resolves to its SSR entry. Kit then treats
+    // Svelte 4 as Svelte 5 and throws `$state is not defined`, which stops
+    // hydration. These are Vite's client defaults; the plugin appends `svelte`.
+    conditions: ['browser', 'module', 'development|production']
+  },
   optimizeDeps: {
     exclude: ['pdfjs-dist']
   },
