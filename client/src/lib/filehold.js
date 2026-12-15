@@ -244,13 +244,14 @@ function usableSchema(value) {
 /**
  * Template metadata fields only, in template order. A trailing space in a key is kept.
  * `{filename}` is the document name, which is the archive filename without its extension.
+ * Employee Number is a JSON integer. Every other value stays a string.
  * @param {any} template
  * @param {any} sidecar
  * @param {Date} now
  * @param {string} documentName
  */
 function metadataJson(template, sidecar, now, documentName) {
-  /** @type {Record<string, string>} */
+  /** @type {Record<string, string | number>} */
   const pairs = {};
   const raw = template?.filehold?.metadataFields;
   if (!Array.isArray(raw)) return null;
@@ -259,10 +260,25 @@ function metadataJson(template, sidecar, now, documentName) {
     const name = field.name;
     if (!name.trim() || /[\u0000-\u001f]/.test(name) || Object.prototype.hasOwnProperty.call(pairs, name)) continue;
     const value = typeof field.value === 'string' ? field.value : '';
-    pairs[name] = value.trim() === '{filename}' ? documentName : expandOutputValue(value, sidecar, now);
+    const expanded = value.trim() === '{filename}' ? documentName : expandOutputValue(value, sidecar, now);
+    if (name === 'Employee Number') {
+      const number = employeeNumber(expanded);
+      if (number !== undefined) pairs[name] = number;
+      continue;
+    }
+    pairs[name] = expanded;
   }
   if (Object.keys(pairs).length === 0) return null;
   return JSON.stringify(pairs);
+}
+
+/** @param {string} value */
+function employeeNumber(value) {
+  const text = String(value ?? '').trim();
+  if (!/^\d+$/.test(text)) return undefined;
+  const number = Number(text);
+  if (!Number.isSafeInteger(number)) return undefined;
+  return number;
 }
 
 /** @param {string} body */

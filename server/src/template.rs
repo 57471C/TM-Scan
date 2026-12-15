@@ -689,12 +689,26 @@ fn usable_schema(value: &str) -> bool {
         && !value.chars().any(|ch| ch.is_control())
 }
 
+enum MetaJsonValue {
+    Text(String),
+    Number(u64),
+}
+
+/// Whole-digit staff ids become a JSON integer. Leading zeros are not kept.
+fn employee_number(value: &str) -> Option<u64> {
+    let text = value.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 fn metadata_json(
     template: &Template,
     sidecar: &ReviewSidecar,
     document_name: &str,
 ) -> Option<String> {
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut pairs: Vec<(String, MetaJsonValue)> = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for field in &template.filehold.metadata_fields {
         let name = field.name.as_str();
@@ -707,7 +721,13 @@ fn metadata_json(
             expand_output_value(&field.value, sidecar)
         };
         seen.insert(name.to_string(), ());
-        pairs.push((name.to_string(), value));
+        if name == "Employee Number" {
+            if let Some(number) = employee_number(&value) {
+                pairs.push((name.to_string(), MetaJsonValue::Number(number)));
+            }
+            continue;
+        }
+        pairs.push((name.to_string(), MetaJsonValue::Text(value)));
     }
     if pairs.is_empty() {
         return None;
@@ -719,7 +739,10 @@ fn metadata_json(
         }
         body.push_str(&serde_json::to_string(name).ok()?);
         body.push(':');
-        body.push_str(&serde_json::to_string(value).ok()?);
+        match value {
+            MetaJsonValue::Text(text) => body.push_str(&serde_json::to_string(text).ok()?),
+            MetaJsonValue::Number(number) => body.push_str(&number.to_string()),
+        }
     }
     body.push('}');
     Some(body)
@@ -1815,7 +1838,7 @@ mod tests {
             "Human Resources/Scanned Personnel Records/4130"
         );
         let metadata = format!(
-            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Number\":\"4130\",\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"FileDate\":\"07-12-2026\"}}"
+            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Number\":4130,\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"FileDate\":\"07-12-2026\"}}"
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("2026-12-07"));
@@ -1906,6 +1929,31 @@ mod tests {
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &padded), "07/12/2026");
         assert_eq!(expand_output_value("{dd-mm-yyyy}", &padded), "07-12-2026");
         assert_eq!(expand_output_value("{ddmmyyyy}", &padded), "07122026");
+
+        template.filehold.metadata_fields.insert(
+            1,
+            FileHoldField {
+                name: "Employee Number".into(),
+                value: "{staff_id}".into(),
+            },
+        );
+        let numbered = note_sidecar(&[
+            ("vendor", "BAYFORD"),
+            ("order", "500560"),
+            ("DocName", "Bend, \"press\""),
+            ("staff_id", " 04130 "),
+        ]);
+        let parts = prepare_filehold(&template, &numbered).unwrap();
+        assert_eq!(
+            parts.metadata.as_deref(),
+            Some("{\"Document Description\":\"Bend, \\\"press\\\"\",\"Employee Number\":4130,\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
+        );
+        template.filehold.metadata_fields[1].value = "41-30".into();
+        let parts = prepare_filehold(&template, &numbered).unwrap();
+        assert_eq!(
+            parts.metadata.as_deref(),
+            Some("{\"Document Description\":\"Bend, \\\"press\\\"\",\"FileDate\":\"\",\"Import\":\"keep {PDFfilename}\"}")
+        );
     }
 
     #[test]

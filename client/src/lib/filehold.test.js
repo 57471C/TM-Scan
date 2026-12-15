@@ -48,8 +48,13 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   assert.equal(request.folderPath, 'Human Resources/Scanned Personnel Records/4130');
   assert.equal(
     request.metadata,
-    `{"Document Description":"SWP-PRO - Shuz Tung Mandrel Benders","Employee Number":"4130","Employee Name":"Alistar Tovio","Work Area ":"Steel Proc (PRO)","Document Group":"WHS Training","Key Word Search":"${stem}","FileDate":"07-12-2026"}`
+    `{"Document Description":"SWP-PRO - Shuz Tung Mandrel Benders","Employee Number":4130,"Employee Name":"Alistar Tovio","Work Area ":"Steel Proc (PRO)","Document Group":"WHS Training","Key Word Search":"${stem}","FileDate":"07-12-2026"}`
   );
+  const parsed = JSON.parse(request.metadata);
+  assert.equal(typeof parsed['Employee Number'], 'number');
+  assert.equal(Array.isArray(parsed['Employee Number']), false);
+  assert.equal(parsed['Employee Number'], 4130);
+  assert.equal(typeof parsed['Employee Name'], 'string');
   for (const key of ['DocName', 'EmployeeName', 'WorkArea', 'doc_id', 'staff_id', 'swpd']) {
     assert.equal(request.metadata.includes(`"${key}"`), false);
   }
@@ -114,17 +119,41 @@ test('metadata JSON escapes quotes and a bad sticker date is blank', () => {
         schemaName: 'ScanAccounts',
         metadataFields: [
           { name: 'Document Description', value: '{DocName}' },
+          { name: 'Employee Number', value: '{staff_id}' },
           { name: 'FileDate', value: '{dd/mm/yyyy}' },
           { name: 'Import', value: 'keep {PDFfilename}' }
         ]
       }
     },
-    sidecar({ vendor: 'BAYFORD', order: '500560', swpd: '20260229', DocName: 'Bend, "press"' })
+    sidecar({
+      vendor: 'BAYFORD',
+      order: '500560',
+      swpd: '20260229',
+      DocName: 'Bend, "press"',
+      staff_id: ' 04130 '
+    })
   );
   assert.equal(
     request.metadata,
-    '{"Document Description":"Bend, \\"press\\"","FileDate":"","Import":"keep {PDFfilename}"}'
+    '{"Document Description":"Bend, \\"press\\"","Employee Number":4130,"FileDate":"","Import":"keep {PDFfilename}"}'
   );
+  const skipped = fileholdRequest(
+    {
+      id: 'AccountsAP',
+      output: { rename: '{vendor}-{order}.PDF' },
+      filehold: {
+        folderPath: 'A Triple M/Scanned Files/Accounts',
+        schemaName: 'ScanAccounts',
+        metadataFields: [
+          { name: 'Document Description', value: '{DocName}' },
+          { name: 'Employee Number', value: '41-30' },
+          { name: 'FileDate', value: '{dd/mm/yyyy}' }
+        ]
+      }
+    },
+    sidecar({ vendor: 'BAYFORD', order: '500560', DocName: 'Bend' })
+  );
+  assert.equal(skipped.metadata, '{"Document Description":"Bend","FileDate":""}');
 });
 
 test('FileHold errors hide the API token', () => {
