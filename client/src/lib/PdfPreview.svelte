@@ -327,12 +327,12 @@
 
   <div class="pointer-events-none absolute inset-x-3 bottom-3 flex justify-end">
     <div
-      class="floating-pill pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-zinc-200/80 bg-white/85 px-1.5 py-1 text-xs shadow-sm dark:border-zinc-700/80 dark:bg-zinc-900/85"
+      class="floating-pill pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-zinc-300/80 bg-white/90 px-1.5 py-1 text-xs shadow-md dark:border-zinc-700 dark:bg-zinc-800/90"
       role="group"
       aria-label="PDF zoom controls"
     >
       <button
-        class="motion-btn rounded-md px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
+        class="motion-btn rounded-md px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
         type="button"
         aria-label="Zoom out"
         data-zoom-out
@@ -342,7 +342,7 @@
         −
       </button>
       <button
-        class="motion-btn min-w-[3.25rem] rounded-md px-1.5 py-0.5 text-center font-mono tabular-nums text-zinc-700 hover:bg-zinc-200/70 dark:text-zinc-300 dark:hover:bg-zinc-800"
+        class="motion-btn min-w-[3.25rem] rounded-md px-1.5 py-0.5 text-center font-mono tabular-nums text-zinc-700 hover:bg-zinc-200/70 dark:text-zinc-300 dark:hover:bg-zinc-700"
         type="button"
         title="Reset zoom to fit width"
         data-zoom-reset
@@ -351,7 +351,7 @@
         {Math.round(zoom * 100)}%
       </button>
       <button
-        class="motion-btn rounded-md px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
+        class="motion-btn rounded-md px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-200/70 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
         type="button"
         aria-label="Zoom in"
         data-zoom-in
@@ -361,7 +361,7 @@
         +
       </button>
       <button
-        class="motion-btn rounded-md px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white"
+        class="motion-btn rounded-md px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-200/70 hover:text-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-white"
         type="button"
         data-zoom-fit
         on:click={resetZoom}

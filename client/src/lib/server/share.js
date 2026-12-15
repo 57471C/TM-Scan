@@ -6,12 +6,14 @@ import {
   applyFieldEdits,
   canSeeDocument,
   fieldText,
+  isAdmin,
   orderFields,
   parseTemplate,
   safeFieldName,
   safePdfName,
   summarizeDocument
 } from '../access.js';
+import { assignTemplateSidecar } from '../validation.js';
 import { fileholdConfigured, fileholdRequest } from '../filehold.js';
 import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
@@ -197,6 +199,66 @@ export async function approveDocument({ root, filename, edits, user, now = new D
   }
 
   return { filename: archiveName, queued: Boolean(prepared?.ok) };
+}
+
+/**
+ * Assign a template to an exceptions PDF and move it and its sidecar into review.
+ * @param {{ root: string | Record<string, string>, filename: string, templateId: string, user: { username: string, templates?: string[] }, now?: Date }} input
+ */
+export async function assignTemplateDocument({ root, filename, templateId, user, now = new Date() }) {
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+
+  const srcPdf = containedFile(root, 'exceptions', name);
+  if (!srcPdf) throw new ShareError('Document not found', 404);
+
+  const srcInfo = await realFileInside(srcPdf);
+  if (!srcInfo) throw new ShareError('Document not found', 404);
+
+  const srcJson = sidecarPath(srcPdf);
+  const read = await readSidecar(srcJson);
+  if (read.state === 'invalid' || read.state === 'unreadable') {
+    throw new ShareError('Sidecar JSON could not be read');
+  }
+
+  const summary = summarizeDocument(name, read.sidecar, read.state);
+  if (!canSeeDocument(user, summary, 'exceptions')) throw new ShareError('Document not found', 404);
+
+  const templatesDir = folderDirectory(root, 'templates') || '';
+  const templates = await loadTemplateIndex(templatesDir);
+  const template = templates.get(String(templateId || '').trim());
+  if (!template) {
+    throw new ShareError('Select a valid template', 400);
+  }
+  if (!isAdmin(user) && !(user.templates || []).includes(template.id)) {
+    throw new ShareError('Template access denied', 403);
+  }
+
+  const updated = assignTemplateSidecar(read.sidecar, template, name, now.toISOString());
+
+  const destPdf = containedFile(root, 'review', name);
+  const destJson = destPdf ? sidecarPath(destPdf) : null;
+  if (!destPdf || !destJson) throw new ShareError('Document not found', 404);
+  if (await exists(destPdf) || await exists(destJson)) {
+    throw new ShareError(`${name} is already in review`);
+  }
+
+  const originalRaw = read.raw;
+  await mkdir(path.dirname(destPdf), { recursive: true });
+  try {
+    await moveFile(srcPdf, destPdf);
+    await writeFile(destJson, `${JSON.stringify(updated, null, 2)}\n`);
+    if (originalRaw != null && srcJson !== destJson) await unlink(srcJson);
+  } catch (error) {
+    try {
+      await rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw });
+    } catch (rollbackError) {
+      console.error(rollbackError);
+    }
+    throw error;
+  }
+
+  return { filename: name, templateId: template.id, templateName: template.name };
 }
 
 /** @param {string} jsonPath @param {string} message */

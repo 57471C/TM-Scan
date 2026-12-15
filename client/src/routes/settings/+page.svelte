@@ -109,7 +109,7 @@
         </div>
         <div class="grid gap-3 sm:grid-cols-2">
           {#each services as service}
-            <section class="flex flex-col rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+            <section class="flex flex-col rounded-lg border border-zinc-200 bg-white p-3 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
               <h3 class="type-card-title">{service.label}</h3>
               <p class="mt-1 text-xs leading-5 text-zinc-600 dark:text-zinc-400">{service.detail}</p>
               <div class="mt-auto flex flex-wrap gap-2 pt-3">
@@ -117,7 +117,7 @@
                   <form method="POST" action="?/adminControl" use:enhance={() => track(op.id)}>
                     <input type="hidden" name="op" value={op.id} />
                     <button
-                      class="motion-btn rounded-md border border-zinc-300 px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:border-sky-500 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-100"
+                      class="motion-btn rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:border-sky-500 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-100 dark:hover:bg-zinc-800"
                       type="submit"
                       data-admin-op={op.id}
                       disabled={pending === op.id}
@@ -150,7 +150,7 @@
       </section>
 
       <form
-        class="space-y-4 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
+        class="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
         method="POST"
         action="?/saveShare"
         data-share-base
@@ -186,10 +186,10 @@
             data-share-base-directory
           />
         </label>
-        <p class="text-xs leading-5 text-zinc-500">
+        <p class="text-xs leading-5 text-zinc-600 dark:text-zinc-400">
           When this directory is set and input, review, exceptions, and output exist inside it, intake uses input and processed uses output. Templates stay on the configured path unless this directory also contains templates. The review app picks this up on refresh. The scanner uses it after the next release build and restart.
         </p>
-        <p class="text-xs leading-5 text-zinc-500" data-share-base-state>{shareState}</p>
+        <p class="text-xs leading-5 text-zinc-600 dark:text-zinc-400" data-share-base-state>{shareState}</p>
         <button
           class="motion-btn btn-tactile rounded-md bg-sky-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-60"
           type="submit"
@@ -201,7 +201,7 @@
       </form>
 
       <form
-        class="space-y-4 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
+        class="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
         method="POST"
         action="?/saveSwp"
         data-swp-api
@@ -220,7 +220,7 @@
           </p>
         </div>
         {#if data.swpError}
-          <p class="text-sm text-zinc-500" data-swp-config-error>{data.swpError}</p>
+          <p class="text-sm text-zinc-600 dark:text-zinc-400" data-swp-config-error>{data.swpError}</p>
         {/if}
         {#if swpMessage}
           <p class="motion-banner text-sm {swpMessageBad ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-800 dark:text-emerald-300'}" role="status" data-swp-save>
@@ -253,7 +253,7 @@
             placeholder="Leave blank to keep the saved token"
           />
         </label>
-        <p class="text-xs leading-5 text-zinc-500" data-swp-token-state>
+        <p class="text-xs leading-5 text-zinc-600 dark:text-zinc-400" data-swp-token-state>
           {#if data.swp?.tokenSource === 'env'}
             TM_SCAN_SWP_API_TOKEN is set on the server and is used for lookups. It is not shown. A token saved here is kept but not used while that variable is set.
           {:else if data.swp?.tokenSet}
@@ -274,7 +274,7 @@
               required
               value={docEndpoint}
             />
-            <span class="mt-1 block font-normal leading-5 text-zinc-500">
+            <span class="mt-1 block font-normal leading-5 text-zinc-600 dark:text-zinc-400">
               POST this name with DocID. Expects status ok and data.SWPName.
             </span>
           </label>
@@ -289,7 +289,7 @@
               required
               value={staffEndpoint}
             />
-            <span class="mt-1 block font-normal leading-5 text-zinc-500">
+            <span class="mt-1 block font-normal leading-5 text-zinc-600 dark:text-zinc-400">
               POST this name with EmployeeNumber. Expects status ok and data.EmployeeName and data.WorkArea.
             </span>
           </label>

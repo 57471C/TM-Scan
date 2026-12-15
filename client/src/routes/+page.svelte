@@ -4,6 +4,7 @@
   import { onMount, tick } from 'svelte';
   import { SWP_API_FIELDS, fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import { applyLookupNames, isSwpReview, lookupPlan } from '$lib/swpApi.js';
+  import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
   import LoginForm from '$lib/LoginForm.svelte';
@@ -57,6 +58,8 @@
     approved: 'bg-sky-100 text-sky-800 ring-1 ring-sky-300 dark:bg-sky-950 dark:text-sky-300 dark:ring-sky-800',
     matched_incomplete:
       'bg-amber-100 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-950 dark:text-amber-200 dark:ring-amber-800',
+    lookup_failed:
+      'bg-rose-100 text-rose-800 ring-1 ring-rose-300 dark:bg-rose-950 dark:text-rose-300 dark:ring-rose-800',
     unmatched: 'bg-rose-100 text-rose-800 ring-1 ring-rose-300 dark:bg-rose-950 dark:text-rose-300 dark:ring-rose-800',
     'no sidecar': 'bg-zinc-200 text-zinc-600 ring-1 ring-zinc-300 dark:bg-zinc-800 dark:text-zinc-400 dark:ring-zinc-700',
     'invalid sidecar':
@@ -70,6 +73,7 @@
     matched: 'Matched',
     approved: 'Approved',
     matched_incomplete: 'Needs fields',
+    lookup_failed: 'Lookup failed',
     unmatched: 'Unmatched',
     'no sidecar': 'No sidecar',
     'invalid sidecar': 'Invalid sidecar',
@@ -93,6 +97,8 @@
   const RIGHT_ALIGN_COLUMNS = new Set(['staff_id', 'doc_id', 'swpd', 'processed_at']);
 
   let submitting = false;
+  let assigning = false;
+  let selectedAssignTemplate = '';
   let moving = false;
   let moveError = '';
   let theme = 'dark';
@@ -143,6 +149,8 @@
   /** @type {HTMLElement | null} */
   let queueTheadEl = null;
   let queueTheadHeight = 32;
+  /** @type {HTMLElement | null} */
+  let fieldsPanelEl = null;
   /** @type {HTMLFormElement | null} */
   let approveFormEl = null;
   /** @type {HTMLDialogElement | null} */
@@ -158,6 +166,11 @@
 
   function statusLabel(status) {
     return STATUS_LABELS[status] || status || 'Unknown';
+  }
+
+  function rowStatus(doc) {
+    if (doc?.lookup_failed && doc?.status === 'matched') return 'lookup_failed';
+    return doc?.status;
   }
 
   function formatTimestamp(value) {
@@ -203,7 +216,10 @@
     return 'text-zinc-700 dark:text-zinc-300';
   }
 
-  function fieldInputClass(field, currentValue) {
+  function fieldInputClass(field, currentValue, flag) {
+    if (flag?.kind === 'lookup') {
+      return 'border-rose-400 bg-rose-50/60 text-rose-950 dark:border-rose-600 dark:bg-rose-950/30 dark:text-rose-100';
+    }
     const emptyRequired = field?.required && !String(currentValue ?? '').trim();
     const score = field?.confidence;
     if (emptyRequired || (typeof score === 'number' && !Number.isNaN(score) && score < 0.5)) {
@@ -426,15 +442,16 @@
 
   /** @param {string} fieldName */
   function focusFieldInput(fieldName) {
-    if (!approveFormEl || !fieldName) return;
+    const scope = fieldsPanelEl || approveFormEl;
+    if (!scope || !fieldName) return;
     const safe = typeof CSS !== 'undefined' ? CSS.escape(fieldName) : fieldName;
-    const input = approveFormEl.querySelector(`[name="field__${safe}"]`);
+    const input = scope.querySelector(`[name="field__${safe}"]`);
     if (input instanceof HTMLInputElement) {
       input.focus();
       input.select();
       return;
     }
-    const btn = approveFormEl.querySelector(`[data-readonly-field="${safe}"]`);
+    const btn = scope.querySelector(`[data-readonly-field="${safe}"]`);
     if (btn instanceof HTMLElement) btn.focus();
   }
 
@@ -686,7 +703,7 @@
   function onWorkspaceKey(event) {
     if (!data.authenticated || deleteDialog?.open) return;
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-      if (data.folder === 'review' && data.selected && !submitting && !shortcutsDialog?.open) {
+      if (data.folder === 'review' && data.selected && !submitting && !validation.blocking && !lookupInFlight && !shortcutsDialog?.open) {
         event.preventDefault();
         approveFormEl?.requestSubmit();
       }
@@ -736,6 +753,28 @@
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
   $: reviewFields = reviewFormFields(data.selected?.template_id, data.selected?.fields);
+  $: validation =
+    data.folder === 'review' && data.selected
+      ? validateReviewFields({
+          templateId: data.selected.template_id,
+          fields: reviewFields,
+          values: fieldDraft,
+          lookupErrors: lookupError
+        })
+      : { issues: [], fieldFlags: {}, blocking: false };
+  $: lookupInFlight = Object.values(lookupBusy).some(Boolean);
+  $: selectedStatus =
+    data.folder === 'review' && data.selected?.status === 'matched' && validation.issues.some((issue) => issue.kind === 'lookup')
+      ? 'lookup_failed'
+      : rowStatus(data.selected);
+  $: assignableTemplates = data.assignableTemplates || [];
+  $: if (
+    assignableTemplates.length > 0 &&
+    !assignableTemplates.some((template) => template.id === selectedAssignTemplate)
+  ) {
+    selectedAssignTemplate = assignableTemplates[0].id;
+  }
+  $: assignError = form?.action === 'assignTemplate' && form.filename === data.selected?.filename ? form.error : '';
   $: listKey = data.folder;
   $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
@@ -866,14 +905,14 @@
         {#if data.user.admin}
           <a
             href="/users"
-            class="motion-btn rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+            class="motion-btn rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
             data-users-link
           >
             Users
           </a>
           <a
             href="/settings"
-            class="motion-btn rounded-md border border-zinc-300 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+            class="motion-btn rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
             data-settings-link
           >
             Settings
@@ -972,7 +1011,7 @@
           <p class="type-meta mt-0.5 truncate text-zinc-600 lg:mt-1 dark:text-zinc-400">{data.user.accessLabel}</p>
         </div>
         <button
-          class="motion-btn shrink-0 rounded-md border border-zinc-300 px-2.5 py-1 text-xs text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 lg:mt-3 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+          class="motion-btn shrink-0 rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 lg:mt-3 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
           type="button"
           data-logout
           on:click={logout}
@@ -1066,7 +1105,7 @@
                 {formatCount(pageIndex * PAGE_SIZE + 1)}–{formatCount(Math.min((pageIndex + 1) * PAGE_SIZE, data.documents.length))} of {formatCount(data.documents.length)}
               </span>
               <button
-                class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300"
+                class="motion-btn rounded-md border border-zinc-300 bg-white px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:bg-zinc-800"
                 type="button"
                 data-page-prev
                 disabled={pageIndex === 0}
@@ -1075,7 +1114,7 @@
                 Prev
               </button>
               <button
-                class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300"
+                class="motion-btn rounded-md border border-zinc-300 bg-white px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:bg-zinc-800"
                 type="button"
                 data-page-next
                 disabled={pageIndex >= totalPages - 1}
@@ -1198,6 +1237,7 @@
               {#each pagedDocuments as doc (doc.filename)}
                 {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
+                {@const docStatus = rowStatus(doc)}
                 <tr
                   data-doc={doc.filename}
                   data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
@@ -1237,10 +1277,10 @@
                   </td>
                   <td class="overflow-hidden px-2 py-1">
                     <span
-                      class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(doc.status)}"
-                      data-status={doc.status}
-                      title={doc.status}
-                    >{statusLabel(doc.status)}</span>
+                      class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(docStatus)}"
+                      data-status={docStatus}
+                      title={docStatus}
+                    >{statusLabel(docStatus)}</span>
                   </td>
                   <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.staff_id)}</span>
@@ -1303,7 +1343,7 @@
             <div class="flex min-w-0 flex-wrap items-center gap-2.5">
               <div class="flex items-center gap-1" role="group" aria-label="Document navigation">
                 <button
-                  class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+                  class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
                   type="button"
                   title="Previous document (Alt+Up)"
                   data-prev-doc
@@ -1316,7 +1356,7 @@
                   <span>Prev</span>
                 </button>
                 <button
-                  class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+                  class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
                   type="button"
                   title="Next document (Alt+Down)"
                   data-next-doc
@@ -1344,11 +1384,11 @@
                 {/if}
               </span>
               <span
-                class="type-chip inline-flex rounded-full px-2 py-0.5 {statusClass(data.selected.status)}"
-                data-status={data.selected.status}
-                title={data.selected.status}
+                class="type-chip inline-flex rounded-full px-2 py-0.5 {statusClass(selectedStatus)}"
+                data-status={selectedStatus}
+                title={selectedStatus}
               >
-                {statusLabel(data.selected.status)}
+                {statusLabel(selectedStatus)}
               </span>
               {#if typeof data.selected.overall_confidence === 'number'}
                 <span class="type-data text-xs {confidenceClass(data.selected.overall_confidence)}">
@@ -1358,7 +1398,7 @@
             </div>
             <div class="flex shrink-0 items-center gap-2">
               <button
-                class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 text-xs font-medium text-zinc-600 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-zinc-500 dark:hover:text-white"
+                class="motion-btn rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-600 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-400 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
                 type="button"
                 aria-label="Keyboard shortcuts"
                 title="Keyboard shortcuts (?)"
@@ -1383,34 +1423,14 @@
 
           <div class="flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
             <div
+              bind:this={fieldsPanelEl}
               class="fields-panel relative flex w-full shrink-0 flex-col overflow-hidden border-b border-zinc-200 lg:border-b-0 lg:border-r dark:border-zinc-800"
               style="--fields-w: {fieldsWidth}px"
               data-fields-panel
               data-fields-width={fieldsWidth}
             >
-              <form
-                bind:this={approveFormEl}
-                method="POST"
-                action="?/approve"
-                class="flex min-h-0 flex-1 flex-col overflow-hidden"
-                use:enhance={() => {
-                  submitting = true;
-                  return async ({ result, update }) => {
-                    try {
-                      if (result.type === 'redirect') {
-                        await goto(result.location, { invalidateAll: true, noScroll: true, keepFocus: false });
-                        return;
-                      }
-                      await update();
-                    } finally {
-                      submitting = false;
-                    }
-                  };
-                }}
-              >
+              <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div class="min-h-0 flex-1 space-y-1 overflow-auto px-4 py-3">
-                  <input type="hidden" name="filename" value={data.selected.filename} />
-                  <input type="hidden" name="next" value={nextDoc?.filename || ''} />
                   {#if reviewFields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
@@ -1419,6 +1439,7 @@
                       {@const readOnlyApi = swpReadOnly(field.name)}
                       {@const isFocused = activeField === field.name}
                       {@const isHovered = hoveredField === field.name}
+                      {@const flag = data.folder === 'review' ? validation.fieldFlags[field.name] : null}
                       <label
                         class="-mx-2 grid grid-cols-[minmax(5.5rem,7.25rem)_minmax(0,1fr)] items-start gap-2 rounded-md px-2 py-1 transition-colors {isFocused
                           ? 'bg-sky-50/80 ring-1 ring-inset ring-sky-500/25 dark:bg-sky-950/45 dark:ring-sky-400/25'
@@ -1434,7 +1455,7 @@
                           class="flex items-start gap-1.5 pt-1.5 text-xs font-medium leading-tight {isFocused || isHovered
                             ? 'text-sky-900 dark:text-sky-100'
                             : 'text-zinc-700 dark:text-zinc-300'}"
-                          title={fieldLabel(data.selected?.template_id, field.name)}
+                          title={flag ? `${fieldLabel(data.selected?.template_id, field.name)} — ${flag.message}` : fieldLabel(data.selected?.template_id, field.name)}
                         >
                           <span
                             class="mt-1 h-2 w-2 shrink-0 rounded-full"
@@ -1444,6 +1465,17 @@
                           <span class="line-clamp-2 break-words">
                             {fieldLabel(data.selected?.template_id, field.name)}{#if field.required}<span class="text-rose-600 dark:text-rose-400" title="Required">*</span>{/if}
                           </span>
+                          {#if flag}
+                            <svg
+                              viewBox="0 0 16 16"
+                              class="mt-0.5 h-3.5 w-3.5 shrink-0 {flag.kind === 'lookup' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}"
+                              fill="currentColor"
+                              aria-label={flag.message}
+                              data-field-flag={field.name}
+                            >
+                              <path d="M3 2.25a.75.75 0 0 1 .75.75v.25h7.9a.6.6 0 0 1 .48.96L10.4 6.5l1.73 2.29a.6.6 0 0 1-.48.96H3.75v3.5a.75.75 0 0 1-1.5 0V3A.75.75 0 0 1 3 2.25Z" />
+                            </svg>
+                          {/if}
                         </span>
                         <div class="min-w-0">
                           <div class="flex min-w-0 items-start gap-2">
@@ -1451,10 +1483,13 @@
                               <input
                                 readonly
                                 tabindex="-1"
+                                form="approve-form"
                                 dir="auto"
                                 maxlength="255"
                                 aria-readonly="true"
-                                class="motion-surface min-w-0 flex-1 cursor-default rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 font-mono text-sm leading-6 tabular-nums text-zinc-700 outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                                class="motion-surface min-w-0 flex-1 cursor-default rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none {flag?.kind === 'lookup'
+                                  ? 'border-rose-400/80 bg-rose-50/40 text-zinc-700 dark:border-rose-700/80 dark:bg-rose-950/20 dark:text-zinc-300'
+                                  : 'border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300'}"
                                 name="field__{field.name}"
                                 value={currentValue}
                                 autocomplete="off"
@@ -1466,9 +1501,10 @@
                               />
                             {:else if data.folder === 'review'}
                               <input
+                                form="approve-form"
                                 dir="auto"
                                 maxlength="255"
-                                class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue)}"
+                                class="motion-surface min-w-0 flex-1 rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none focus:border-sky-500 {fieldInputClass(field, currentValue, flag)}"
                                 name="field__{field.name}"
                                 value={currentValue}
                                 autocomplete="off"
@@ -1494,7 +1530,7 @@
                                 type="button"
                                 dir="auto"
                                 data-readonly-field={field.name}
-                                class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-300"
+                                class="motion-surface min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-left font-mono text-sm leading-6 tabular-nums text-zinc-800 outline-none [overflow-wrap:anywhere] focus:border-sky-500 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300"
                                 on:click={() => (activeField = field.name)}
                                 on:focus={() => (activeField = field.name)}
                                 on:blur={() => {
@@ -1531,24 +1567,137 @@
                   {/if}
                 </div>
 
+                {#if data.folder === 'review' && validation.issues.length > 0}
+                  <div
+                    class="max-h-36 shrink-0 overflow-auto border-t border-zinc-200 bg-rose-50/50 px-4 py-2 dark:border-zinc-800 dark:bg-rose-950/20"
+                    data-validation-log
+                  >
+                    <p class="type-eyebrow text-rose-800 dark:text-rose-300">
+                      {validation.issues.length} {validation.issues.length === 1 ? 'check failed' : 'checks failed'}
+                    </p>
+                    <ul class="mt-1.5 space-y-1">
+                      {#each validation.issues as issue}
+                        <li>
+                          <button
+                            type="button"
+                            class="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-xs transition-colors hover:bg-rose-100/70 dark:hover:bg-rose-950/50"
+                            on:click={() => focusFieldInput(issue.field)}
+                          >
+                            <svg
+                              viewBox="0 0 16 16"
+                              class="mt-0.5 h-3.5 w-3.5 shrink-0 {issue.kind === 'lookup' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}"
+                              fill="currentColor"
+                              aria-hidden="true"
+                            >
+                              <path d="M3 2.25a.75.75 0 0 1 .75.75v.25h7.9a.6.6 0 0 1 .48.96L10.4 6.5l1.73 2.29a.6.6 0 0 1-.48.96H3.75v3.5a.75.75 0 0 1-1.5 0V3A.75.75 0 0 1 3 2.25Z" />
+                            </svg>
+                            <span class="min-w-0">
+                              <span class="font-medium text-zinc-900 dark:text-zinc-100">
+                                {issue.fields.map((name) => fieldLabel(data.selected?.template_id, name)).join(', ')}
+                              </span>
+                              <span class="block text-zinc-700 dark:text-zinc-300">{issue.message}</span>
+                            </span>
+                          </button>
+                        </li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
+
                 <div class="shrink-0 border-t border-zinc-200 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
                   {#if data.folder === 'review'}
-                    <button
-                      class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-wait disabled:opacity-60"
-                      type="submit"
-                      title="Saves the edited fields and moves the PDF and sidecar to processed. FileHold sends it from there. (Ctrl+Enter)"
-                      disabled={submitting}
+                    <form
+                      id="approve-form"
+                      bind:this={approveFormEl}
+                      method="POST"
+                      action="?/approve"
+                      use:enhance={() => {
+                        submitting = true;
+                        return async ({ result, update }) => {
+                          try {
+                            if (result.type === 'redirect') {
+                              await goto(result.location, { invalidateAll: true, noScroll: true, keepFocus: false });
+                              return;
+                            }
+                            await update();
+                          } finally {
+                            submitting = false;
+                          }
+                        };
+                      }}
                     >
-                      <span>{submitting ? 'Approving…' : 'Approve'}</span>
-                      {#if !submitting}
-                        <kbd class="ml-2 rounded bg-white/15 px-1.5 py-0.5 font-mono text-xs font-normal text-emerald-50">Ctrl↵</kbd>
+                      <input type="hidden" name="filename" value={data.selected.filename} />
+                      <input type="hidden" name="next" value={nextDoc?.filename || ''} />
+                      <button
+                        class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-60 {submitting ? 'disabled:cursor-wait' : 'disabled:cursor-not-allowed'}"
+                        type="submit"
+                        title={validation.blocking
+                          ? 'Resolve flagged fields before approving.'
+                          : 'Saves the edited fields and moves the PDF and sidecar to processed. FileHold sends it from there. (Ctrl+Enter)'}
+                        disabled={submitting || validation.blocking || lookupInFlight}
+                      >
+                        <span>{submitting ? 'Approving…' : 'Approve'}</span>
+                        {#if !submitting}
+                          <kbd class="ml-2 rounded bg-white/15 px-1.5 py-0.5 font-mono text-xs font-normal text-emerald-50">Ctrl↵</kbd>
+                        {/if}
+                      </button>
+                      {#if validation.blocking}
+                        <p class="mt-1.5 text-center text-xs text-rose-700 dark:text-rose-300">Resolve flagged checks above to approve.</p>
                       {/if}
-                    </button>
+                    </form>
+                  {:else if data.folder === 'exceptions' && assignableTemplates.length > 0}
+                    <form
+                      method="POST"
+                      action="?/assignTemplate"
+                      class="space-y-2"
+                      data-assign-form
+                      use:enhance={() => {
+                        assigning = true;
+                        return async ({ result, update }) => {
+                          try {
+                            if (result.type === 'redirect') {
+                              await goto(result.location, { invalidateAll: true, noScroll: true, keepFocus: false });
+                              return;
+                            }
+                            await update();
+                          } finally {
+                            assigning = false;
+                          }
+                        };
+                      }}
+                    >
+                      <input type="hidden" name="filename" value={data.selected.filename} />
+                      <label class="block text-xs font-medium text-zinc-700 dark:text-zinc-300" for="assign-template-select">
+                        Match document template
+                        <select
+                          id="assign-template-select"
+                          name="templateId"
+                          data-assign-template
+                          bind:value={selectedAssignTemplate}
+                          class="motion-surface mt-1 block w-full rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-sm font-normal text-zinc-900 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                        >
+                          {#each assignableTemplates as tpl}
+                            <option value={tpl.id}>{tpl.name} ({tpl.id})</option>
+                          {/each}
+                        </select>
+                      </label>
+                      {#if assignError}
+                        <p class="text-xs text-rose-700 dark:text-rose-300" role="alert">{assignError}</p>
+                      {/if}
+                      <button
+                        class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:cursor-wait disabled:opacity-60"
+                        type="submit"
+                        data-assign-submit
+                        disabled={assigning || !selectedAssignTemplate}
+                      >
+                        {assigning ? 'Moving to review…' : 'Assign & move to review'}
+                      </button>
+                    </form>
                   {:else}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">Approve is available for documents in the review folder.</p>
                   {/if}
                 </div>
-              </form>
+              </div>
 
               <details class="group shrink-0 border-t border-zinc-200 dark:border-zinc-800" data-ocr-drawer>
                 <summary class="flex cursor-pointer select-none items-center justify-between px-4 py-2 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200">
@@ -1601,7 +1750,7 @@
 
     {#if data.folder === 'templates'}
     <aside
-      class="preview-panel relative flex w-full shrink-0 flex-col border-t border-zinc-200 bg-white lg:min-h-0 lg:overflow-auto lg:border-l lg:border-t-0 dark:border-zinc-800 dark:bg-zinc-900"
+      class="preview-panel relative flex w-full shrink-0 flex-col border-t border-zinc-200 bg-zinc-100 lg:min-h-0 lg:overflow-auto lg:border-l lg:border-t-0 dark:border-zinc-800 dark:bg-zinc-950"
       style="--panel-w: {panelWidth}px"
       data-panel-width={panelWidth}
     >
@@ -1642,7 +1791,7 @@
 
   <dialog
     bind:this={deleteDialog}
-    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-2xl dark:border-zinc-600/80 dark:bg-zinc-800 dark:text-zinc-100"
     aria-labelledby="delete-title"
     data-delete-dialog
     on:close={() => (pendingNames = [])}
@@ -1686,7 +1835,7 @@
       {/if}
       <div class="mt-4 flex justify-end gap-2">
         <button
-          class="motion-btn rounded-md border border-zinc-300 px-3 py-1.5 text-sm text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+          class="motion-btn rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-700/50 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-700 dark:hover:text-white"
           type="button"
           data-delete-cancel
           on:click={closeDelete}
@@ -1707,14 +1856,14 @@
 
   <dialog
     bind:this={shortcutsDialog}
-    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+    class="admin-dialog w-[min(24rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-2xl dark:border-zinc-600/80 dark:bg-zinc-800 dark:text-zinc-100"
     aria-labelledby="shortcuts-title"
     data-shortcuts-dialog
   >
-    <div class="flex items-center justify-between gap-3 border-b border-zinc-200 pb-2.5 dark:border-zinc-800">
+    <div class="flex items-center justify-between gap-3 border-b border-zinc-200 pb-2.5 dark:border-zinc-700">
       <h2 id="shortcuts-title" class="type-section-title">Keyboard shortcuts</h2>
       <button
-        class="motion-btn rounded-md border border-zinc-300 px-2 py-0.5 text-xs text-zinc-600 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+        class="motion-btn rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs text-zinc-600 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-700/50 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-700 dark:hover:text-white"
         type="button"
         on:click={() => shortcutsDialog?.close()}
       >
@@ -1724,34 +1873,34 @@
     <dl class="mt-3 space-y-2 text-sm">
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Approve document</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Ctrl + Enter</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Ctrl + Enter</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Previous / Next document</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Alt + ↑ / ↓</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Alt + ↑ / ↓</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Zoom PDF preview</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Ctrl + Scroll</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Ctrl + Scroll</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Jump to field input</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Click highlight</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Click highlight</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Reset pane size</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">Double-click divider</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Double-click divider</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Toggle shortcuts</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-200">?</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">?</kbd></dd>
       </div>
     </dl>
   </dialog>
 
   {#if visibleNotice}
     <div
-      class="floating-pill motion-banner fixed bottom-4 left-4 z-40 flex max-w-md items-center gap-2.5 rounded-lg border border-emerald-200/90 bg-white/95 px-3.5 py-2.5 text-sm text-emerald-900 shadow-lg dark:border-emerald-800/80 dark:bg-zinc-900/95 dark:text-emerald-200"
+      class="floating-pill motion-banner fixed bottom-4 left-4 z-40 flex max-w-md items-center gap-2.5 rounded-lg border border-emerald-200/90 bg-white/95 px-3.5 py-2.5 text-sm text-emerald-900 shadow-lg dark:border-emerald-700/75 dark:bg-zinc-800/95 dark:text-emerald-200"
       role="status"
       data-notice-toast
       on:mouseenter={pauseNoticeTimer}

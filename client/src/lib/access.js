@@ -1,3 +1,5 @@
+import { hasLookupFailure } from './validation.js';
+
 /** Share folders the review UI is allowed to open. */
 export const FOLDERS = ['intake', 'review', 'exceptions', 'processed', 'templates'];
 
@@ -340,6 +342,7 @@ export function summarizeDocument(filename, sidecar, sidecarState) {
     template_id: templateId,
     template: templateId || '',
     status,
+    lookup_failed: hasLookupFailure({ template_id: templateId, status, fieldList }),
     staff_id: textFromList(fieldList, 'staff_id'),
     doc_id: textFromList(fieldList, 'doc_id'),
     swpd: textFromList(fieldList, 'swpd'),
@@ -472,6 +475,7 @@ export function tableRow(doc) {
     filename: doc.filename,
     template: doc.template,
     status: doc.status,
+    lookup_failed: Boolean(doc.lookup_failed),
     staff_id: doc.staff_id,
     doc_id: doc.doc_id,
     swpd: doc.swpd,
