@@ -749,3 +749,89 @@ test('a routed template lists its exceptions and sends accepted files to its out
     await rm(outbound, { recursive: true, force: true });
   }
 });
+
+test('processed lists OutPut folders for the templates a user can see', async () => {
+  const root = await makeShare();
+  const output = await mkdtemp(path.join(tmpdir(), 'tm-scan-output-'));
+  const accountsDir = path.join(output, 'Accounts');
+  const whsDir = path.join(output, 'WHS');
+  const hrDir = path.join(output, 'HR');
+  const payrollDir = path.join(output, 'Payroll');
+  const archiveDir = path.join(output, '-Archive');
+  const accountsUser = { username: 'accounts', templates: ['AccountsAP'], admin: false };
+  const whsUser = { username: 'whs', templates: ['swp'], admin: false };
+  try {
+    for (const dir of [accountsDir, whsDir, hrDir, payrollDir, archiveDir]) await mkdir(dir);
+    await writeFile(
+      path.join(root, 'templates', 'swp.json'),
+      `${JSON.stringify({ ...swpTemplate, paths: { outbound: whsDir } }, null, 2)}\n`
+    );
+    await writeFile(
+      path.join(root, 'templates', 'AccountsAP.json'),
+      `${JSON.stringify({ id: 'AccountsAP', name: 'Accounts AP Invoice', fields: [], paths: { outbound: accountsDir } })}\n`
+    );
+    await writeFile(
+      path.join(root, 'templates', 'HR_TrainingPlan.json'),
+      `${JSON.stringify({ id: 'hr-trainingplan', name: 'HR Training Plan', fields: [], paths: { outbound: hrDir } })}\n`
+    );
+    await writeFile(path.join(accountsDir, 'invoice.pdf'), '%PDF-1.4 invoice\n');
+    await writeFile(
+      path.join(accountsDir, 'invoice.json'),
+      `${JSON.stringify(sidecar({ template_id: 'AccountsAP', source_file: 'invoice.pdf', fields: {} }))}\n`
+    );
+    await writeFile(path.join(accountsDir, 'bare.pdf'), '%PDF-1.4 bare\n');
+    await writeFile(path.join(whsDir, 'procedure.pdf'), '%PDF-1.4 procedure\n');
+    await writeFile(
+      path.join(whsDir, 'procedure.json'),
+      `${JSON.stringify(sidecar({ source_file: 'procedure.pdf' }))}\n`
+    );
+    await writeFile(path.join(hrDir, 'plan.pdf'), '%PDF-1.4 plan\n');
+    await writeFile(path.join(payrollDir, 'pay.pdf'), '%PDF-1.4 pay\n');
+    await writeFile(path.join(archiveDir, 'old.pdf'), '%PDF-1.4 old\n');
+    await putReview(root, 'queue.pdf', sidecar({ source_file: 'queue.pdf' }));
+    await writeFile(path.join(root, 'processed', 'local.pdf'), '%PDF-1.4 local\n');
+    await writeFile(
+      path.join(root, 'processed', 'local.json'),
+      `${JSON.stringify(sidecar({ source_file: 'local.pdf' }))}\n`
+    );
+
+    const share = {
+      root,
+      intake: path.join(root, 'intake'),
+      review: path.join(root, 'review'),
+      exceptions: path.join(root, 'exceptions'),
+      processed: path.join(root, 'processed'),
+      templates: path.join(root, 'templates'),
+      outputRoot: output
+    };
+
+    const accounts = await loadWorkspace(share, 'processed', accountsUser);
+    assert.deepEqual(accounts.documents.map((doc) => doc.filename), ['bare.pdf', 'invoice.pdf']);
+    const whs = await loadWorkspace(share, 'processed', whsUser);
+    assert.deepEqual(whs.documents.map((doc) => doc.filename), ['local.pdf', 'procedure.pdf']);
+    const asAdmin = await loadWorkspace(share, 'processed', admin);
+    assert.deepEqual(asAdmin.documents.map((doc) => doc.filename), [
+      'bare.pdf',
+      'invoice.pdf',
+      'local.pdf',
+      'pay.pdf',
+      'plan.pdf',
+      'procedure.pdf'
+    ]);
+
+    const review = await loadWorkspace(share, 'review', admin);
+    assert.deepEqual(review.documents.map((doc) => doc.filename), ['queue.pdf']);
+    assert.equal(review.folders.find((folder) => folder.id === 'processed').count, 6);
+
+    const opened = await openPdf(share, 'processed', 'bare.pdf', accountsUser);
+    assert.equal(opened.filename, 'bare.pdf');
+    assert.equal(await readFile(opened.path, 'utf8'), '%PDF-1.4 bare\n');
+    assert.equal(await openPdf(share, 'processed', 'procedure.pdf', accountsUser), null);
+    const detail = await visibleDocument(share, 'processed', 'invoice.pdf', accountsUser);
+    assert.equal(detail.template_id, 'AccountsAP');
+    assert.equal(await openPdf(share, 'review', 'invoice.pdf', accountsUser), null);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(output, { recursive: true, force: true });
+  }
+});

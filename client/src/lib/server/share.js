@@ -93,6 +93,70 @@ function extraDirectories(templates, field, primaryDir) {
   return dirs;
 }
 
+/** Department folders under the FileHold output share. Names starting with `-` are archive buckets. */
+const OUTPUT_ROOT = '/mnt/fh/OutPut';
+
+/**
+ * OutPut directories shown in Processed.
+ * A user sees the outbound folder of each template they can open.
+ * An admin also sees every other department folder under that output root.
+ * @param {Map<string, { id?: string, outboundDir?: string }>} templates
+ * @param {{ templates?: string[] } | null | undefined} user
+ * @param {string | null} primaryDir
+ * @param {string} [outputRoot]
+ */
+async function processedDirectories(templates, user, primaryDir, outputRoot = OUTPUT_ROOT) {
+  /** @type {string[]} */
+  const dirs = [];
+  const primary = primaryDir ? path.resolve(primaryDir) : '';
+  const root = path.resolve(outputRoot);
+  /** @type {Set<string>} */
+  const parents = new Set();
+  for (const template of templates.values()) {
+    if (!template?.id || !canSeeTemplate(user, template.id)) continue;
+    const dir = template.outboundDir;
+    if (typeof dir !== 'string' || !dir) continue;
+    addUniqueDir(dirs, dir, primary);
+    if (isAdmin(user)) parents.add(path.dirname(path.resolve(dir)));
+  }
+  if (isAdmin(user) && parents.has(root)) {
+    let names = [];
+    try {
+      names = await readdir(root);
+    } catch {
+      names = [];
+    }
+    for (const name of names.sort()) {
+      if (!name || name.startsWith('.') || name.startsWith('-')) continue;
+      if (name.includes('/') || name.includes('\\') || name.includes('..')) continue;
+      const child = path.join(root, name);
+      if (await directoryExists(child)) addUniqueDir(dirs, child, primary);
+    }
+  }
+  return dirs;
+}
+
+/** @param {{ templates?: string[] } | null | undefined} user @param {string} templateId */
+function canSeeTemplate(user, templateId) {
+  if (isAdmin(user)) return true;
+  return (user?.templates || []).includes(templateId);
+}
+
+/** @param {string[]} dirs @param {string} dir @param {string} primary */
+function addUniqueDir(dirs, dir, primary) {
+  const resolved = path.resolve(dir);
+  if (!resolved || resolved === primary || dirs.includes(resolved)) return;
+  dirs.push(resolved);
+}
+
+/** @param {string | Record<string, string>} root */
+function outputRootOf(root) {
+  if (isShareMap(root) && typeof root.outputRoot === 'string' && root.outputRoot.trim()) {
+    return path.resolve(root.outputRoot);
+  }
+  return OUTPUT_ROOT;
+}
+
 /** A PDF name inside an absolute directory. `..` and a non-directory parent are rejected. */
 function fileInDirectory(dir, filename) {
   if (typeof dir !== 'string' || !dir.trim()) return null;
@@ -105,28 +169,34 @@ function fileInDirectory(dir, filename) {
 }
 
 /**
- * The PDF in the share folder, or in a template review folder when `folder` is review.
+ * The PDF in the share folder, or in a template folder for review, exceptions, or processed.
  * The share folder wins when the same filename is in both.
  * @param {string | Record<string, string>} root
  * @param {string} folder
  * @param {string} filename
- * @param {Map<string, { reviewDir?: string, exceptionsDir?: string }>} templates
+ * @param {Map<string, { id?: string, reviewDir?: string, exceptionsDir?: string, outboundDir?: string }>} templates
+ * @param {{ templates?: string[] } | null} [user]
  */
-async function findFolderFile(root, folder, filename, templates) {
+async function findFolderFile(root, folder, filename, templates, user = null) {
   const name = safePdfName(filename);
   if (!name) return null;
   /** @type {string[]} */
   const dirs = [];
   const primaryDir = folderDirectory(root, folder);
   if (primaryDir) dirs.push(path.resolve(primaryDir));
+  /** @type {string[]} */
+  let outboundDirs = [];
   if (folder === 'review' || folder === 'exceptions') {
     const field = folder === 'review' ? 'reviewDir' : 'exceptionsDir';
     dirs.push(...extraDirectories(templates, field, primaryDir));
+  } else if (folder === 'processed') {
+    outboundDirs = await processedDirectories(templates, user, primaryDir, outputRootOf(root));
+    dirs.push(...outboundDirs);
   }
   for (const dir of dirs) {
     const full = path.resolve(dir, name);
     if (path.dirname(full) !== dir) continue;
-    if (await pathExists(full)) return { path: full, dir };
+    if (await pathExists(full)) return { path: full, dir, outbound: outboundDirs.includes(dir) };
   }
   return null;
 }
@@ -143,12 +213,19 @@ export async function loadWorkspace(root, folder, user) {
   const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
   const extraReview = extraDirectories(templates, 'reviewDir', folderDirectory(root, 'review'));
   const extraExceptions = extraDirectories(templates, 'exceptionsDir', folderDirectory(root, 'exceptions'));
+  const extraProcessed = await processedDirectories(
+    templates,
+    user,
+    folderDirectory(root, 'processed'),
+    outputRootOf(root)
+  );
   const listed = await Promise.all(
     FOLDERS.map(async (id) => {
-      const extras = id === 'review' ? extraReview : id === 'exceptions' ? extraExceptions : [];
+      const extras =
+        id === 'review' ? extraReview : id === 'exceptions' ? extraExceptions : id === 'processed' ? extraProcessed : [];
       const result = await listDocuments(root, id, extras);
       const visible = result.documents
-        .filter((doc) => canSeeDocument(user, doc, id))
+        .filter((doc) => canSeeDocument(user, doc, id) || (id === 'processed' && doc.outbound))
         .map((doc) => withTemplate(doc, templates));
       return {
         id,
@@ -343,14 +420,14 @@ async function rememberFileHoldError(jsonPath, message) {
 export async function openPdf(root, folder, filename, user) {
   if (!FOLDERS.includes(folder)) return null;
   const templates = await templatesForFolder(root, folder);
-  const located = await findFolderFile(root, folder, filename, templates);
+  const located = await findFolderFile(root, folder, filename, templates, user);
   const full = located?.path;
   if (!full) return null;
   const info = await realFileInside(full);
   if (!info) return null;
   const read = await readSidecar(sidecarPath(full));
   const summary = summarizeDocument(path.basename(full), read.sidecar, read.state);
-  if (!canSeeDocument(user, summary, folder)) return null;
+  if (!canSeeDocument(user, summary, folder) && !located.outbound) return null;
   return { path: info.path, size: info.size, filename: path.basename(full) };
 }
 
@@ -364,14 +441,14 @@ export async function openPdf(root, folder, filename, user) {
 export async function visibleDocument(root, folder, filename, user) {
   if (!FOLDERS.includes(folder)) return null;
   const templates = await templatesForFolder(root, folder);
-  const located = await findFolderFile(root, folder, filename, templates);
+  const located = await findFolderFile(root, folder, filename, templates, user);
   const full = located?.path;
   if (!full) return null;
   const info = await realFileInside(full);
   if (!info) return null;
   const read = await readSidecar(sidecarPath(full));
   const summary = summarizeDocument(path.basename(full), read.sidecar, read.state);
-  if (!canSeeDocument(user, summary, folder)) return null;
+  if (!canSeeDocument(user, summary, folder) && !located.outbound) return null;
   return summary;
 }
 
@@ -385,7 +462,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
   const templates = await templatesForFolder(root, folder);
-  const located = await findFolderFile(root, folder, name, templates);
+  const located = await findFolderFile(root, folder, name, templates, user);
   const group = located ? documentGroup(located.path) : null;
   if (!group || !located) throw new ShareError('Document not found', 404);
 
@@ -393,7 +470,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
   if (!info) throw new ShareError('Document not found', 404);
   const read = await readSidecar(group.json);
   const summary = summarizeDocument(name, read.sidecar, read.state);
-  if (!canSeeDocument(user, summary, folder)) throw new ShareError('Document not found', 404);
+  if (!canSeeDocument(user, summary, folder) && !located.outbound) throw new ShareError('Document not found', 404);
 
   const folderDir = located.dir;
   /** @type {string[]} */
@@ -574,7 +651,7 @@ async function listDocuments(root, folder, extraDirs = []) {
     for (const doc of extra.documents) {
       if (seen.has(doc.filename)) continue;
       seen.add(doc.filename);
-      primary.documents.push(doc);
+      primary.documents.push(folder === 'processed' ? { ...doc, outbound: true } : doc);
     }
   }
   primary.documents.sort((a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true }));
@@ -628,9 +705,9 @@ export async function listTemplateIds(root) {
   return [...index.keys()].sort((a, b) => a.localeCompare(b));
 }
 
-/** Review and exceptions look in each template's private folder as well as the share folder. */
+/** Review, exceptions, and processed look in each template's private folder as well as the share folder. */
 async function templatesForFolder(root, folder) {
-  if (folder !== 'review' && folder !== 'exceptions') return new Map();
+  if (folder !== 'review' && folder !== 'exceptions' && folder !== 'processed') return new Map();
   return loadTemplateIndex(folderDirectory(root, 'templates') || '');
 }
 
