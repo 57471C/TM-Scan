@@ -48,6 +48,8 @@ fn sidecar_for(
     extracted: ocr::ExtractedText,
     source_file: &str,
 ) -> template::ReviewSidecar {
+    // The preview is only the review snippet. Field extraction uses the full
+    // page text, because a training-plan staff id can sit past the first 2000 characters.
     let preview = ocr_preview(&extracted.text);
     match template {
         Some(template) => template::ReviewSidecar::from_template(
@@ -744,6 +746,36 @@ mod tests {
     #[test]
     fn preview_keeps_short_text() {
         assert_eq!(ocr_preview("invoice"), "invoice");
+    }
+
+    #[test]
+    fn training_plan_extraction_uses_the_full_page_text() {
+        let template: super::template::Template = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../templates/hr-trainingplan.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut text = "NUMBER 41 82\n".to_string();
+        text.push_str(&"x\n".repeat(1200));
+        text.push_str("Employee Label\n3710\n");
+        assert!(text.chars().count() > super::OCR_PREVIEW_CHARS);
+        let preview = super::ocr_preview(&text);
+        assert_eq!(preview.chars().count(), super::OCR_PREVIEW_CHARS);
+        assert!(!preview.contains("Employee Label"));
+        assert!(!preview.contains("3710"));
+        let sidecar = super::sidecar_for(
+            Some(&template),
+            super::ocr::ExtractedText {
+                text,
+                method: super::ocr::METHOD_OCR,
+                boxes: Vec::new(),
+            },
+            "plan.pdf",
+        );
+        assert_eq!(sidecar.fields["staff_id"].value.as_deref(), Some("3710"));
     }
 
     #[test]

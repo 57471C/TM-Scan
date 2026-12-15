@@ -1047,49 +1047,139 @@ fn extract_doc_id_number(
     String::new()
 }
 
-/// Staff id printed in the Employee Label box, or after the header fallback.
-/// The label line is searched first, including a number that sits before the words.
-/// The header is used only when the label line and the line after it have no match.
+/// Staff id printed in the Employee Label box, or after the header number.
+/// The label is preferred: the same line, the next line, then the line before it.
+/// The header is used only when the label has no in-range number. Its anchor is the
+/// last word of the fallback (NUMBER). Digit groups split by spaces, such as "41 82",
+/// are joined and kept only when the result is still inside the digit limits.
 fn extract_employee_label(field: &Field, text: &str) -> String {
-    if let Some(number) = number_near_anchor(
+    if let Some(number) = number_near_label(
         text,
         &field.anchor,
         field.min_digits,
         field.max_digits,
-        true,
     ) {
         return number;
     }
-    let Some(fallback) = field.fallback.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    let Some(fallback) = field
+        .fallback
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     else {
         return String::new();
     };
-    number_near_anchor(text, fallback, field.min_digits, field.max_digits, false)
-        .unwrap_or_default()
+    let anchor = fallback.split_whitespace().last().unwrap_or(fallback);
+    number_after_header(text, anchor, field.min_digits, field.max_digits).unwrap_or_default()
 }
 
-/// A bounded digit run on the anchor line or the line immediately after it.
-/// `whole_line` includes digits that precede the anchor. Otherwise only the text after it is used.
-fn number_near_anchor(
+/// A bounded digit run on the label line, the next line, or the line immediately before it.
+/// The same line includes a number printed before the words.
+fn number_near_label(
     text: &str,
     anchor: &str,
     min_digits: Option<usize>,
     max_digits: Option<usize>,
-    whole_line: bool,
 ) -> Option<String> {
     let after = find_anchor_end(text, anchor)?;
-    let start = if whole_line {
-        text[..after].rfind('\n').map(|index| index + 1).unwrap_or(0)
-    } else {
-        after
-    };
-    let mut lines = text[start..].lines();
+    let line_start = text[..after].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let mut lines = text[line_start..].lines();
     let same = lines.next().unwrap_or("");
     if let Some(number) = first_bounded_number(same, min_digits, max_digits) {
         return Some(number);
     }
     let next = lines.next().unwrap_or("");
-    first_bounded_number(next, min_digits, max_digits)
+    if let Some(number) = first_bounded_number(next, min_digits, max_digits) {
+        return Some(number);
+    }
+    if line_start == 0 {
+        return None;
+    }
+    let previous_end = line_start - 1;
+    let previous_start = text[..previous_end]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    first_bounded_number(&text[previous_start..previous_end], min_digits, max_digits)
+}
+
+/// Digits after a whole-word header anchor, on that line or the next line.
+/// A run split by spaces is one number. A joined length outside the limits is rejected,
+/// including each of its pieces.
+fn number_after_header(
+    text: &str,
+    anchor: &str,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> Option<String> {
+    let after = find_word_end(text, anchor)?;
+    let mut lines = text[after..].lines();
+    let same = lines.next().unwrap_or("");
+    if let Some(number) = header_line_number(same, min_digits, max_digits) {
+        return Some(number);
+    }
+    let next = lines.next().unwrap_or("");
+    header_line_number(next, min_digits, max_digits)
+}
+
+fn find_word_end(text: &str, word: &str) -> Option<usize> {
+    let pattern = anchor_pattern(word);
+    if pattern.is_empty() || pattern.contains(&' ') {
+        return None;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    (0..chars.len()).find_map(|start| {
+        let end = match_anchor_at(&chars, start, &pattern, false)?;
+        let starts_ok = start == 0 || !chars[start - 1].1.is_ascii_alphanumeric();
+        let ends_ok = match text[end..].chars().next() {
+            Some(ch) if ch.is_ascii_alphanumeric() => false,
+            _ => true,
+        };
+        if starts_ok && ends_ok {
+            Some(end)
+        } else {
+            None
+        }
+    })
+}
+
+/// The first in-range number on a header line. Space-separated digit groups are one number.
+fn header_line_number(
+    line: &str,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if !chars[index].is_ascii_digit() {
+            index += 1;
+            continue;
+        }
+        let mut joined = String::new();
+        loop {
+            while index < chars.len() && chars[index].is_ascii_digit() {
+                joined.push(chars[index]);
+                index += 1;
+            }
+            let mut look = index;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look > index && look < chars.len() && chars[look].is_ascii_digit() {
+                index = look;
+                continue;
+            }
+            break;
+        }
+        let len = joined.chars().count();
+        let long_enough = min_digits.map(|min| len >= min).unwrap_or(true);
+        let short_enough = max_digits.map(|max| len <= max).unwrap_or(true);
+        if long_enough && short_enough {
+            return Some(joined);
+        }
+    }
+    None
 }
 
 /// After SWPD:, skip the 8-digit date line, then take the next 3–4 digit number.
@@ -1579,6 +1669,7 @@ mod tests {
             field_value("SWPD:\n20260820 o)\n97 4130 DocID", &field).as_deref(),
             Some("4130")
         );
+        assert_eq!(field_value("SWPD:\n20260820\n41 82", &field), None);
     }
 
     #[test]
@@ -1618,6 +1709,35 @@ mod tests {
             field_value("employee number 12\nEmployee Label\n12345", &field),
             None
         );
+        assert_eq!(
+            field_value("4182\nEmployee Label\nName", &field).as_deref(),
+            Some("4182")
+        );
+        assert_eq!(
+            field_value("NAME Tyson Eve rett NUMBER 41 82\nEmployee Label", &field).as_deref(),
+            Some("4182")
+        );
+        assert_eq!(
+            field_value("NUMBER: 41 82", &field).as_deref(),
+            Some("4182")
+        );
+        assert_eq!(
+            field_value("NUMBER 41 82\nEmployee Label 3710", &field).as_deref(),
+            Some("3710")
+        );
+        assert_eq!(field_value("NUMBER 12 3", &field).as_deref(), Some("123"));
+        assert_eq!(field_value("NUMBER 4 1", &field), None);
+        assert_eq!(field_value("NUMBER 123 45", &field), None);
+        assert_eq!(field_value("NUMBER 41 82 7", &field), None);
+        assert_eq!(field_value("NUMBERING 4182", &field), None);
+        assert_eq!(
+            field_value("Date 2026 NUMBER 41 82", &field).as_deref(),
+            Some("4182")
+        );
+        let mut past_preview = "x\n".repeat(1500);
+        past_preview.push_str("NUMBER 22 22\nEmployee Label\n3710\n");
+        assert!(past_preview.chars().count() > 2000);
+        assert_eq!(field_value(&past_preview, &field).as_deref(), Some("3710"));
     }
 
     #[test]
@@ -2284,7 +2404,7 @@ mod tests {
             )],
             true,
         );
-        template.fields[0].fallback = Some("EMPLOYEE NUMBER".into());
+        template.fields[0].fallback = Some("NUMBER".into());
         template.classification.position = Some("top".into());
         template.output.rename = Some("{StaffID} - TP - {ddmmyy}.pdf".into());
         template.paths = Some(TemplatePaths {

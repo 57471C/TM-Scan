@@ -15,7 +15,7 @@
     {
       "name": "staff_id",
       "anchor": "Employee Label",
-      "fallback": "EMPLOYEE NUMBER",
+      "fallback": "NUMBER",
       "extract": "employee_label",
       "min_digits": 3,
       "max_digits": 4,
