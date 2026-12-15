@@ -9,7 +9,8 @@
   "paths": {
     "intake": "/mnt/fh/InPut/HR",
     "review": "/mnt/fh/InPut/HR/Review",
-    "exceptions": "/mnt/fh/InPut/HR/Exceptions"
+    "exceptions": "/mnt/fh/InPut/HR/Exceptions",
+    "outbound": "/mnt/fh/OutPut/HR"
   },
   "fields": [
     {

@@ -10,13 +10,17 @@
 //! with the most keywords wins. If nothing matches, the SWP template still
 //! matches a bare `SWPD` token, without the colon in its listed keyword.
 //! Templates with their own intake, review, and exceptions paths are left
-//! out of the share intake.
+//! out of the share intake. An absolute outbound path is where that route's
+//! accepted PDFs wait for FileHold.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Every `*.json` file in this directory is a template. It is not a config path.
+pub const TEMPLATE_DIR: &str = "/mnt/fh/InPut/-Template";
 
 #[derive(Debug, Deserialize, Clone)]
 #[allow(dead_code)]
@@ -35,7 +39,7 @@ pub struct Template {
     /// Human verification is required before the document can be processed.
     #[serde(default)]
     pub require_review: bool,
-    /// Private intake, review, and exceptions. Absent templates use the share folders.
+    /// Private intake, review, exceptions, and outbound. Absent templates use the share folders.
     #[serde(default)]
     pub paths: Option<TemplatePaths>,
 }
@@ -56,6 +60,9 @@ pub struct TemplatePaths {
     pub review: String,
     #[serde(default)]
     pub exceptions: String,
+    /// Accepted PDFs wait here for FileHold. Empty uses the share processed folder.
+    #[serde(default)]
+    pub outbound: String,
 }
 
 /// Absolute folders for a template that does not use the share intake.
@@ -64,16 +71,18 @@ pub struct RoutedDirs {
     pub intake: PathBuf,
     pub review: PathBuf,
     pub exceptions: PathBuf,
+    pub outbound: Option<PathBuf>,
 }
 
 impl Template {
-    /// All three paths must be absolute. A partial paths object stays on the share folders.
+    /// Intake, review, and exceptions must be absolute. A partial paths object stays on the share folders.
     pub fn routed_dirs(&self) -> Option<RoutedDirs> {
         let paths = self.paths.as_ref()?;
         Some(RoutedDirs {
             intake: absolute_dir(&paths.intake)?,
             review: absolute_dir(&paths.review)?,
             exceptions: absolute_dir(&paths.exceptions)?,
+            outbound: absolute_dir(&paths.outbound),
         })
     }
 }
@@ -1326,16 +1335,20 @@ pub struct IntakeRoute {
     pub intake: PathBuf,
     pub review: PathBuf,
     pub exceptions: PathBuf,
+    pub outbound: PathBuf,
     pub template_indexes: Vec<usize>,
 }
 
 /// Share intake templates are those without a private intake.
 /// A private intake is classified only against the templates that name it.
+/// `processed` is the outbound folder for the share route and for a private
+/// route whose template does not name an absolute outbound path.
 pub fn intake_routes(
     templates: &[Template],
     intake: &Path,
     review: &Path,
     exceptions: &Path,
+    processed: &Path,
 ) -> Vec<IntakeRoute> {
     let shared = templates
         .iter()
@@ -1347,6 +1360,7 @@ pub fn intake_routes(
         intake: intake.to_path_buf(),
         review: review.to_path_buf(),
         exceptions: exceptions.to_path_buf(),
+        outbound: processed.to_path_buf(),
         template_indexes: shared,
     }];
     let mut seen = std::collections::BTreeSet::new();
@@ -1371,6 +1385,7 @@ pub fn intake_routes(
             intake: dirs.intake,
             review: dirs.review,
             exceptions: dirs.exceptions,
+            outbound: dirs.outbound.unwrap_or_else(|| processed.to_path_buf()),
             template_indexes,
         });
     }
@@ -2199,7 +2214,7 @@ mod tests {
 
     #[test]
     fn swp_output_uses_the_sticker_date_not_today() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/swp.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/WHS_SWP.json");
         let template: Template =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert!(template.require_review);
@@ -2254,7 +2269,7 @@ mod tests {
     #[test]
     fn accounts_ap_placeholders_ignore_the_swp_sticker() {
         let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/AccountsAP.json");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/Accounts_AccountsAP.json");
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("\"rename\": \"{vendor}-{order}.PDF\""));
         assert!(text.contains("{today}"));
@@ -2411,6 +2426,7 @@ mod tests {
             intake: "/mnt/fh/InPut/HR".into(),
             review: "/mnt/fh/InPut/HR/Review".into(),
             exceptions: "/mnt/fh/InPut/HR/Exceptions".into(),
+            outbound: "/mnt/fh/OutPut/HR".into(),
         });
         template.filehold = FileHold {
             folder_path: "Human Resources/Scanned Personnel Records/{StaffID}".into(),
@@ -2467,7 +2483,14 @@ mod tests {
         let share_review = Path::new("/mnt/k_drive/Temp/TM-Scan/review");
         let share_exceptions = Path::new("/mnt/k_drive/Temp/TM-Scan/exceptions");
         let templates = vec![accounts_template(), training.clone(), swp_template()];
-        let routes = intake_routes(&templates, share_intake, share_review, share_exceptions);
+        let routes = intake_routes(
+            &templates,
+            share_intake,
+            share_review,
+            share_exceptions,
+            Path::new("/mnt/k_drive/Temp/TM-Scan/processed"),
+        );
+        assert_eq!(routes[1].outbound, Path::new("/mnt/fh/OutPut/HR"));
         assert_eq!(routes.len(), 2);
         let shared = select_templates(&templates, &routes[0].template_indexes);
         assert_eq!(

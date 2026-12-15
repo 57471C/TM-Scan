@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { TEMPLATE_DIR } from '../shareLayout.js';
 import { ShareConfigError, activeShare, loadShareSettings, normalizeBaseDirectory, saveBaseDirectory } from './shareConfig.js';
 
 const configured = {
@@ -71,7 +72,7 @@ test('the review share follows a FileHold base whose subfolders exist', async ()
     assert.equal(share.review, path.join(base, 'review'));
     assert.equal(share.exceptions, path.join(base, 'exceptions'));
     assert.equal(share.processed, path.join(base, 'output'));
-    assert.equal(share.templates, configured.templates);
+    assert.equal(share.templates, TEMPLATE_DIR);
     assert.equal(share.root, base);
 
     const settings = await loadShareSettings(file, {});
@@ -94,7 +95,7 @@ test('a base directory with a missing output folder keeps config.json paths', as
     assert.equal(share.source, 'config');
     assert.equal(share.intake, configured.intake);
     assert.equal(share.processed, configured.processed);
-    assert.equal(share.templates, configured.templates);
+    assert.equal(share.templates, TEMPLATE_DIR);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

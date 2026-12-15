@@ -684,3 +684,68 @@ test('a training plan in its own review folder is listed and approved into proce
     await rm(extra, { recursive: true, force: true });
   }
 });
+
+test('a routed template lists its exceptions and sends accepted files to its outbound folder', async () => {
+  const root = await makeShare();
+  const review = await mkdtemp(path.join(tmpdir(), 'tm-scan-route-review-'));
+  const exceptions = await mkdtemp(path.join(tmpdir(), 'tm-scan-route-exceptions-'));
+  const outbound = await mkdtemp(path.join(tmpdir(), 'tm-scan-route-outbound-'));
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'swp.json'),
+      `${JSON.stringify({ ...swpTemplate, paths: { review, exceptions, outbound } }, null, 2)}\n`
+    );
+    await writeFile(path.join(exceptions, 'lost.pdf'), '%PDF-1.4 lost\n');
+    await writeFile(
+      path.join(exceptions, 'lost.json'),
+      `${JSON.stringify(
+        sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'lost.pdf' }),
+        null,
+        2
+      )}\n`
+    );
+    await writeFile(path.join(review, 'scan.pdf'), '%PDF-1.4\n');
+    await writeFile(
+      path.join(review, 'scan.json'),
+      `${JSON.stringify(sidecar({ source_file: 'scan.pdf' }), null, 2)}\n`
+    );
+
+    const listed = await loadWorkspace(root, 'exceptions', admin);
+    assert.deepEqual(listed.documents.map((doc) => doc.filename), ['lost.pdf']);
+    const opened = await openPdf(root, 'exceptions', 'lost.pdf', admin);
+    assert.equal(opened.filename, 'lost.pdf');
+
+    const assigned = await assignTemplateDocument({
+      root,
+      filename: 'lost.pdf',
+      templateId: 'swp',
+      user: admin,
+      now: new Date('2026-12-15T01:00:00.000Z')
+    });
+    assert.equal(assigned.templateId, 'swp');
+    assert.equal(await readFile(path.join(review, 'lost.pdf'), 'utf8'), '%PDF-1.4 lost\n');
+    await assert.rejects(readFile(path.join(exceptions, 'lost.pdf')));
+    await assert.rejects(readFile(path.join(root, 'review', 'lost.pdf')));
+
+    const approved = await approveDocument({
+      root,
+      filename: 'scan.pdf',
+      edits: { swpd: '20261012', doc_id: '469', staff_id: '1426' },
+      user: admin,
+      now: new Date('2026-12-15T02:00:00.000Z')
+    });
+    assert.equal(approved.filename, '1426-Procedure-20261012.pdf');
+    assert.equal(await readFile(path.join(outbound, '1426-Procedure-20261012.pdf'), 'utf8'), '%PDF-1.4\n');
+    await assert.rejects(readFile(path.join(root, 'processed', approved.filename)));
+
+    const moved = await moveDocument({ root, filename: 'lost.pdf', user: admin });
+    assert.equal(moved.filename, 'lost.pdf');
+    assert.equal(await readFile(path.join(outbound, 'lost.pdf'), 'utf8'), '%PDF-1.4 lost\n');
+    await assert.rejects(readFile(path.join(root, 'processed', 'lost.pdf')));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(review, { recursive: true, force: true });
+    await rm(exceptions, { recursive: true, force: true });
+    await rm(outbound, { recursive: true, force: true });
+  }
+});

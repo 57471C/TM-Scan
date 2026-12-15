@@ -18,8 +18,8 @@ function line(flow, kind, label, field) {
 }
 
 test('SWP and AccountsAP JSON become vertical flows', async () => {
-  const swp = templateFlow(JSON.parse(await readFile(path.join(repoTemplates, 'swp.json'), 'utf8')));
-  const accounts = templateFlow(JSON.parse(await readFile(path.join(repoTemplates, 'AccountsAP.json'), 'utf8')));
+  const swp = templateFlow(JSON.parse(await readFile(path.join(repoTemplates, 'WHS_SWP.json'), 'utf8')));
+  const accounts = templateFlow(JSON.parse(await readFile(path.join(repoTemplates, 'Accounts_AccountsAP.json'), 'utf8')));
   assert.ok(swp);
   assert.ok(accounts);
 
@@ -71,14 +71,18 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
 test('the catalog reads template files and skips junk', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-flows-'));
   try {
-    await writeFile(path.join(dir, 'swp.json'), await readFile(path.join(repoTemplates, 'swp.json')));
-    await writeFile(path.join(dir, 'AccountsAP.json'), await readFile(path.join(repoTemplates, 'AccountsAP.json')));
+    await writeFile(path.join(dir, 'WHS_SWP.json'), await readFile(path.join(repoTemplates, 'WHS_SWP.json')));
+    await writeFile(path.join(dir, 'Accounts_AccountsAP.json'), await readFile(path.join(repoTemplates, 'Accounts_AccountsAP.json')));
     await writeFile(path.join(dir, 'notes.txt'), 'nope');
     await writeFile(path.join(dir, 'broken.json'), '{');
     const flows = await readTemplateFlows(dir);
     assert.deepEqual(
       flows.map((flow) => flow.id),
       ['AccountsAP', 'swp']
+    );
+    assert.deepEqual(
+      flows.map((flow) => flow.name),
+      ['Accounts_AccountsAP', 'WHS_SWP']
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

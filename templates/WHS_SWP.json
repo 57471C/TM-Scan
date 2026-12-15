@@ -6,6 +6,12 @@
   },
   "split": "page",
   "require_review": true,
+  "paths": {
+    "intake": "/mnt/fh/InPut/WHS",
+    "review": "/mnt/fh/InPut/WHS/Review",
+    "exceptions": "/mnt/fh/InPut/WHS/Exceptions",
+    "outbound": "/mnt/fh/OutPut/WHS"
+  },
   "fields": [
     {
       "name": "swpd",

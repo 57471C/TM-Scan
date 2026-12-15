@@ -2,6 +2,9 @@ import path from 'node:path';
 
 export const DEFAULT_SHARE_ROOT = '/mnt/k_drive/Temp/TM-Scan';
 
+/** Template JSON files. The left menu and template list always read this directory. */
+export const TEMPLATE_DIR = '/mnt/fh/InPut/-Template';
+
 /** Disk names under a FileHold base. Logical folder ids stay intake and processed. */
 export const FILEHOLD_DIR_NAMES = {
   intake: 'input',
@@ -27,7 +30,7 @@ export function legacySharePaths(root) {
     review: path.join(root, 'review'),
     exceptions: path.join(root, 'exceptions'),
     processed: path.join(root, 'processed'),
-    templates: path.join(root, 'templates')
+    templates: TEMPLATE_DIR
   };
 }
 
@@ -41,17 +44,15 @@ export function configuredPaths(json) {
   const intake = asPath(record.intake);
   const review = asPath(record.review);
   const processed = asPath(record.processed);
-  const templates = asPath(record.templates);
-  if (!intake || !review || !processed || !templates) return null;
+  if (!intake || !review || !processed) return null;
   const exceptions = asPath(record.exceptions) || path.join(path.dirname(intake), 'exceptions');
   const baseDirectory = typeof record.base_directory === 'string' ? record.base_directory : '';
-  return { intake, review, processed, exceptions, templates, baseDirectory };
+  return { intake, review, processed, exceptions, templates: TEMPLATE_DIR, baseDirectory };
 }
 
 /**
  * Use `{base}/input`, `review`, `exceptions`, and `output` only when the base is an
- * absolute path and those four directories exist. Templates stay on the configured
- * path unless `{base}/templates` is also a directory.
+ * absolute path and those four directories exist. Templates always stay in TEMPLATE_DIR.
  * @param {{ intake: string, review: string, processed: string, exceptions: string, templates: string }} configured
  * @param {unknown} baseDirectory
  * @param {(dir: string) => boolean} isDirectory
@@ -63,7 +64,7 @@ export function applyBaseDirectory(configured, baseDirectory, isDirectory) {
     review: configured.review,
     exceptions: configured.exceptions,
     processed: configured.processed,
-    templates: configured.templates,
+    templates: TEMPLATE_DIR,
     baseDirectory: stored,
     usingBase: false,
     templatesFromBase: false,
@@ -76,20 +77,19 @@ export function applyBaseDirectory(configured, baseDirectory, isDirectory) {
     review: path.join(root, FILEHOLD_DIR_NAMES.review),
     exceptions: path.join(root, FILEHOLD_DIR_NAMES.exceptions),
     processed: path.join(root, FILEHOLD_DIR_NAMES.processed),
-    templates: path.join(root, FILEHOLD_DIR_NAMES.templates)
+    templates: TEMPLATE_DIR
   };
   const ready = ['intake', 'review', 'exceptions', 'processed'].every((key) => isDirectory(derived[key]));
   if (!ready) return kept;
-  const templatesFromBase = isDirectory(derived.templates);
   return {
     intake: derived.intake,
     review: derived.review,
     exceptions: derived.exceptions,
     processed: derived.processed,
-    templates: templatesFromBase ? derived.templates : configured.templates,
+    templates: TEMPLATE_DIR,
     baseDirectory: stored,
     usingBase: true,
-    templatesFromBase,
+    templatesFromBase: false,
     baseAbsolute: true
   };
 }
@@ -102,8 +102,7 @@ export function shareDisplayRoot(paths) {
     intake: 'intake',
     review: 'review',
     exceptions: 'exceptions',
-    processed: 'processed',
-    templates: 'templates'
+    processed: 'processed'
   };
   const aligned = Object.entries(expected).every(
     ([key, name]) => path.resolve(paths[key]) === path.resolve(parent, name)

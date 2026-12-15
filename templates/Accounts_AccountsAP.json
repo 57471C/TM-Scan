@@ -4,6 +4,12 @@
   "classification": {
     "keywords": ["AccountsAP"]
   },
+  "paths": {
+    "intake": "/mnt/fh/InPut/Accounts",
+    "review": "/mnt/fh/InPut/Accounts/Review",
+    "exceptions": "/mnt/fh/InPut/Accounts/Exceptions",
+    "outbound": "/mnt/fh/OutPut/Accounts"
+  },
   "fields": [
     {
       "name": "vendor",

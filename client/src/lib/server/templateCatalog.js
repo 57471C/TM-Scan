@@ -27,6 +27,8 @@ export async function readTemplateFlows(dir) {
       const parsed = JSON.parse(await readFile(path.join(folder, name), 'utf8'));
       const flow = templateFlow(parsed);
       if (!flow || seen.has(flow.id)) continue;
+      const stem = name.slice(0, -'.json'.length);
+      if (stem.trim()) flow.name = stem;
       seen.add(flow.id);
       flows.push(flow);
     } catch (error) {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
-import { applyBaseDirectory, configuredPaths, shareDisplayRoot } from './shareLayout.js';
+import { TEMPLATE_DIR, applyBaseDirectory, configuredPaths, shareDisplayRoot } from './shareLayout.js';
 
 const configured = {
   intake: '/mnt/k_drive/Temp/TM-Scan/intake',
@@ -16,7 +16,7 @@ test('an empty base directory keeps the config.json paths', () => {
   assert.equal(applied.usingBase, false);
   assert.equal(applied.intake, configured.intake);
   assert.equal(applied.processed, configured.processed);
-  assert.equal(applied.templates, configured.templates);
+  assert.equal(applied.templates, TEMPLATE_DIR);
   assert.equal(applied.baseDirectory, '');
 });
 
@@ -38,10 +38,10 @@ test('a base directory with a missing subfolder keeps the config.json paths', ()
   assert.equal(applied.usingBase, false);
   assert.equal(applied.intake, configured.intake);
   assert.equal(applied.processed, configured.processed);
-  assert.equal(applied.templates, configured.templates);
+  assert.equal(applied.templates, TEMPLATE_DIR);
 });
 
-test('a complete FileHold base maps input and output and leaves templates local', () => {
+test('a complete FileHold base maps input and output and leaves templates on the FileHold template folder', () => {
   const base = '/mnt/filehold/TM-Scan';
   const present = new Set(['input', 'review', 'exceptions', 'output'].map((name) => path.join(base, name)));
   const applied = applyBaseDirectory(configured, `${base}/`, (dir) => present.has(dir));
@@ -51,18 +51,18 @@ test('a complete FileHold base maps input and output and leaves templates local'
   assert.equal(applied.review, path.join(base, 'review'));
   assert.equal(applied.exceptions, path.join(base, 'exceptions'));
   assert.equal(applied.processed, path.join(base, 'output'));
-  assert.equal(applied.templates, configured.templates);
+  assert.equal(applied.templates, TEMPLATE_DIR);
   assert.equal(shareDisplayRoot(applied), base);
 });
 
-test('templates come from the base only when that directory is present', () => {
+test('a base templates directory does not replace the FileHold template folder', () => {
   const base = '/mnt/filehold/TM-Scan';
   const present = new Set(
     ['input', 'review', 'exceptions', 'output', 'templates'].map((name) => path.join(base, name))
   );
   const applied = applyBaseDirectory(configured, base, (dir) => present.has(dir));
-  assert.equal(applied.templatesFromBase, true);
-  assert.equal(applied.templates, path.join(base, 'templates'));
+  assert.equal(applied.templatesFromBase, false);
+  assert.equal(applied.templates, TEMPLATE_DIR);
   assert.equal(applied.processed, path.join(base, 'output'));
 });
 
@@ -74,5 +74,6 @@ test('config.json paths fill an empty exceptions directory from the intake paren
     templates: configured.templates
   });
   assert.equal(parsed.exceptions, configured.exceptions);
+  assert.equal(parsed.templates, TEMPLATE_DIR);
   assert.equal(parsed.baseDirectory, '');
 });

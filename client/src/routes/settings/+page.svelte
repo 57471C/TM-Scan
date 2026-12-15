@@ -60,11 +60,8 @@
     if (share.baseAbsolute === false) {
       return 'Base directory must be an absolute path, so the config.json paths stay in use.';
     }
-    if (share.usingBase && share.templatesFromBase) {
-      return 'input, review, exceptions, output, and templates are present, so those folders are used.';
-    }
     if (share.usingBase) {
-      return 'input, review, exceptions, and output are present. Templates stay on the configured path.';
+      return 'input, review, exceptions, and output are present. Templates stay in /mnt/fh/InPut/-Template.';
     }
     return 'Saved, but input, review, exceptions, or output is missing, so the config.json paths stay in use.';
   }
@@ -165,7 +162,7 @@
         <div>
           <h2 class="type-section-title">FileHold</h2>
           <p class="mt-1 text-sm leading-relaxed text-zinc-600 dark:text-zinc-300">
-            Base directory for the FileHold share. Leave this blank to keep the intake, review, exceptions, processed, archive, and templates paths in config.json.
+            Base directory for the FileHold share. Leave this blank to keep the intake, review, exceptions, processed, and archive paths in config.json. Templates are always read from /mnt/fh/InPut/-Template.
           </p>
         </div>
         {#if shareMessage}
@@ -187,7 +184,7 @@
           />
         </label>
         <p class="text-xs leading-5 text-zinc-600 dark:text-zinc-400">
-          When this directory is set and input, review, exceptions, and output exist inside it, intake uses input and processed uses output. Templates stay on the configured path unless this directory also contains templates. The review app picks this up on refresh. The scanner uses it after the next release build and restart.
+          When this directory is set and input, review, exceptions, and output exist inside it, intake uses input and processed uses output. Templates stay in /mnt/fh/InPut/-Template. The review app picks this up on refresh. The scanner uses the base directory after the next release build and restart.
         </p>
         <p class="text-xs leading-5 text-zinc-600 dark:text-zinc-400" data-share-base-state>{shareState}</p>
         <button

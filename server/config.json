@@ -2,9 +2,8 @@
   "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
   "review": "/mnt/k_drive/Temp/TM-Scan/review",
   "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
-  "archive": "/mnt/k_drive/Temp/TM-Scan/archive",
+  "archive": "/mnt/fh/OutPut/-Archive",
   "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
-  "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
   "base_directory": "",
   "poll_interval_secs": 30
 }

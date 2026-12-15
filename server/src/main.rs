@@ -635,7 +635,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let cfg = config::Config::load()?;
-    let templates = template::load_templates(&cfg.templates)?;
+    let template_dir = PathBuf::from(template::TEMPLATE_DIR);
+    let templates = template::load_templates(&template_dir)?;
 
     let base = cfg.base_directory.trim();
     let base_label = if base.is_empty() { "(unset)" } else { base };
@@ -646,7 +647,7 @@ async fn main() -> Result<()> {
         cfg.processed.display(),
         cfg.archive.display(),
         cfg.exceptions.display(),
-        cfg.templates.display(),
+        template_dir.display(),
         base_label
     );
     tracing::info!(
@@ -659,7 +660,13 @@ async fn main() -> Result<()> {
     }
     tracing::info!("Ready");
 
-    let routes = template::intake_routes(&templates, &cfg.intake, &cfg.review, &cfg.exceptions);
+    let routes = template::intake_routes(
+        &templates,
+        &cfg.intake,
+        &cfg.review,
+        &cfg.exceptions,
+        &cfg.processed,
+    );
     for route in &routes {
         let ids: Vec<&str> = route
             .template_indexes
@@ -667,10 +674,11 @@ async fn main() -> Result<()> {
             .filter_map(|index| templates.get(*index).map(|item| item.id.as_str()))
             .collect();
         tracing::info!(
-            "Intake {} -> review {} exceptions {} templates {}",
+            "Intake {} -> review {} exceptions {} outbound {} templates {}",
             route.intake.display(),
             route.review.display(),
             route.exceptions.display(),
+            route.outbound.display(),
             if ids.is_empty() {
                 "none".to_string()
             } else {
@@ -683,9 +691,9 @@ async fn main() -> Result<()> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut current: HashSet<PathBuf> = HashSet::new();
     for route in &routes {
-        scan_intake(route, &templates, &cfg.processed, &seen, &mut current).await;
+        scan_intake(route, &templates, &seen, &mut current).await;
     }
-    send_processed(&cfg.processed, &cfg.archive, &templates).await;
+    send_outbounds(&routes, &cfg.archive, &templates).await;
     purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
 
     seen.clear();
@@ -695,19 +703,34 @@ async fn main() -> Result<()> {
 
         current.clear();
         for route in &routes {
-            scan_intake(route, &templates, &cfg.processed, &seen, &mut current).await;
+            scan_intake(route, &templates, &seen, &mut current).await;
         }
 
         seen = current.clone();
-        send_processed(&cfg.processed, &cfg.archive, &templates).await;
+        send_outbounds(&routes, &cfg.archive, &templates).await;
         purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
+    }
+}
+
+/// Post each distinct outbound folder. Accepted PDFs all move to the shared archive.
+async fn send_outbounds(
+    routes: &[template::IntakeRoute],
+    archive: &Path,
+    templates: &[template::Template],
+) {
+    let mut seen = Vec::new();
+    for route in routes {
+        if seen.iter().any(|dir: &PathBuf| dir == &route.outbound) {
+            continue;
+        }
+        seen.push(route.outbound.clone());
+        send_processed(&route.outbound, archive, templates).await;
     }
 }
 
 async fn scan_intake(
     route: &template::IntakeRoute,
     templates: &[template::Template],
-    processed: &PathBuf,
     seen: &HashSet<PathBuf>,
     current: &mut HashSet<PathBuf>,
 ) {
@@ -721,7 +744,7 @@ async fn scan_intake(
             process_pdf(
                 &path,
                 &route.review,
-                processed,
+                &route.outbound,
                 &route.exceptions,
                 &active,
             )
@@ -753,7 +776,7 @@ mod tests {
         let template: super::template::Template = serde_json::from_str(
             &std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../templates/hr-trainingplan.json"),
+                    .join("../templates/HR_TrainingPlan.json"),
             )
             .unwrap(),
         )
@@ -791,7 +814,7 @@ mod tests {
 
         let swp: super::template::Template = serde_json::from_str(
             &std::fs::read_to_string(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/swp.json"),
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/WHS_SWP.json"),
             )
             .unwrap(),
         )
@@ -799,7 +822,7 @@ mod tests {
         let accounts: super::template::Template = serde_json::from_str(
             &std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../templates/AccountsAP.json"),
+                    .join("../templates/Accounts_AccountsAP.json"),
             )
             .unwrap(),
         )
@@ -954,7 +977,7 @@ mod tests {
             results: std::sync::Mutex::new(vec![Ok(())]),
             calls: std::sync::Mutex::new(0),
         };
-        super::send_processed_with(&processed, &archive, &[load_template("AccountsAP.json")], &upload).await;
+        super::send_processed_with(&processed, &archive, &[load_template("Accounts_AccountsAP.json")], &upload).await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         assert!(!processed.join("BAYFORD-500560.PDF").exists());
         assert!(!processed.join("BAYFORD-500560.json").exists());
@@ -980,7 +1003,7 @@ mod tests {
             ]),
             calls: std::sync::Mutex::new(0),
         };
-        let templates = [load_template("AccountsAP.json")];
+        let templates = [load_template("Accounts_AccountsAP.json")];
         super::send_processed_with(&processed, &archive, &templates, &upload).await;
         super::send_processed_with(&processed, &archive, &templates, &upload).await;
         assert_eq!(*upload.calls.lock().unwrap(), 2);
@@ -1003,7 +1026,7 @@ mod tests {
             results: std::sync::Mutex::new(vec![Err("should not post".into())]),
             calls: std::sync::Mutex::new(0),
         };
-        super::send_processed_with(&processed, &archive, &[load_template("AccountsAP.json")], &upload).await;
+        super::send_processed_with(&processed, &archive, &[load_template("Accounts_AccountsAP.json")], &upload).await;
         assert_eq!(*upload.calls.lock().unwrap(), 0);
         assert!(archive.join("BAYFORD-500560.PDF").exists());
         assert!(archive.join("BAYFORD-500560.json").exists());

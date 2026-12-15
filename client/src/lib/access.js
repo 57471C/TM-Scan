@@ -351,17 +351,19 @@ export function parseTemplate(data) {
       schemaName: typeof filehold.schemaName === 'string' ? filehold.schemaName : '',
       metadataFields
     },
-    reviewDir: reviewDirectory(record)
+    reviewDir: absoluteDirectory(record, 'review'),
+    exceptionsDir: absoluteDirectory(record, 'exceptions'),
+    outboundDir: absoluteDirectory(record, 'outbound')
   };
 }
 
-/** Absolute review folder from a template. Relative paths and `..` are ignored. */
-function reviewDirectory(record) {
+/** Absolute folder from a template path. Relative paths and `..` are ignored. */
+function absoluteDirectory(record, key) {
   const paths = record.paths;
   if (!paths || typeof paths !== 'object' || Array.isArray(paths)) return '';
-  const review = paths.review;
-  if (typeof review !== 'string') return '';
-  const text = review.trim();
+  const value = paths[key];
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
   if (!text.startsWith('/') || text.length > 300) return '';
   if (text.includes('\0') || text.includes('\\') || text.split('/').includes('..')) return '';
   return text;

@@ -16,7 +16,6 @@ pub struct Config {
     /// Omitted or empty, with no base, means `<processed parent>/archive`.
     #[serde(default)]
     pub archive: PathBuf,
-    pub templates: PathBuf,
     /// Unmatched PDFs land here. Omitted or empty means `<intake parent>/exceptions`.
     #[serde(default)]
     pub exceptions: PathBuf,
@@ -24,8 +23,8 @@ pub struct Config {
     pub poll_interval_secs: u64,
     /// Optional FileHold share. When this is an absolute path and `input`,
     /// `review`, `exceptions`, and `output` exist under it, those replace
-    /// intake, review, exceptions, and processed. Templates stay as configured
-    /// unless `{base}/templates` is also a directory. Empty keeps the JSON paths.
+    /// intake, review, exceptions, and processed. Empty keeps the JSON paths.
+    /// Templates are always loaded from [`crate::template::TEMPLATE_DIR`].
     #[serde(default)]
     pub base_directory: String,
 }
@@ -95,10 +94,6 @@ impl Config {
                 err
             );
         }
-        let templates = base.join("templates");
-        if is_directory(&templates) {
-            self.templates = templates;
-        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -108,7 +103,6 @@ impl Config {
             ("processed", &self.processed),
             ("archive", &self.archive),
             ("exceptions", &self.exceptions),
-            ("templates", &self.templates),
         ] {
             ensure_dir_writable(name, path)?;
         }
@@ -233,8 +227,7 @@ mod tests {
             r#"{
                 "intake": "/intake",
                 "review": "/review",
-                "processed": "/processed",
-                "templates": "/templates"
+                "processed": "/processed"
             }"#,
         )
         .unwrap();
@@ -248,7 +241,6 @@ mod tests {
                 "intake": "/intake",
                 "review": "/review",
                 "processed": "/processed",
-                "templates": "/templates",
                 "poll_interval_secs": 12
             }"#,
         )
@@ -262,8 +254,7 @@ mod tests {
             r#"{
                 "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
                 "review": "/mnt/k_drive/Temp/TM-Scan/review",
-                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
-                "templates": "/mnt/k_drive/Temp/TM-Scan/templates"
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed"
             }"#,
         )
         .unwrap();
@@ -286,7 +277,6 @@ mod tests {
                 "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
                 "review": "/mnt/k_drive/Temp/TM-Scan/review",
                 "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
-                "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
                 "exceptions": "/custom/exceptions"
             }"#,
         )
@@ -369,7 +359,6 @@ mod tests {
             "review": "/mnt/k_drive/Temp/TM-Scan/review",
             "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
             "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
-            "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
             "base_directory": base.display().to_string()
         }))
         .unwrap()
@@ -381,8 +370,7 @@ mod tests {
             r#"{
                 "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
                 "review": "/mnt/k_drive/Temp/TM-Scan/review",
-                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
-                "templates": "/mnt/k_drive/Temp/TM-Scan/templates"
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed"
             }"#,
         )
         .unwrap();
@@ -396,10 +384,6 @@ mod tests {
             cfg.processed,
             PathBuf::from("/mnt/k_drive/Temp/TM-Scan/processed")
         );
-        assert_eq!(
-            cfg.templates,
-            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
-        );
     }
 
     #[test]
@@ -409,7 +393,6 @@ mod tests {
                 "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
                 "review": "/mnt/k_drive/Temp/TM-Scan/review",
                 "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
-                "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
                 "base_directory": base
             }))
             .unwrap();
@@ -454,15 +437,11 @@ mod tests {
             cfg.exceptions,
             PathBuf::from("/mnt/k_drive/Temp/TM-Scan/exceptions")
         );
-        assert_eq!(
-            cfg.templates,
-            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
-        );
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn base_directory_maps_input_and_output_and_keeps_local_templates() {
+    fn base_directory_maps_input_and_output() {
         let base = scratch_dir();
         for name in ["input", "review", "exceptions", "output"] {
             fs::create_dir(base.join(name)).unwrap();
@@ -475,10 +454,6 @@ mod tests {
         assert_eq!(cfg.processed, base.join("output"));
         assert_eq!(cfg.archive, base.join("archive"));
         assert!(cfg.archive.is_dir());
-        assert_eq!(
-            cfg.templates,
-            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/templates")
-        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -494,7 +469,6 @@ mod tests {
             "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
             "archive": "/custom/archive",
             "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
-            "templates": "/mnt/k_drive/Temp/TM-Scan/templates",
             "base_directory": base.display().to_string()
         }))
         .unwrap();
@@ -505,16 +479,4 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn base_directory_uses_templates_when_that_folder_is_present() {
-        let base = scratch_dir();
-        for name in ["input", "review", "exceptions", "output", "templates"] {
-            fs::create_dir(base.join(name)).unwrap();
-        }
-        let mut cfg = config_with_base(&base);
-        cfg.apply_defaults();
-        assert_eq!(cfg.templates, base.join("templates"));
-        assert_eq!(cfg.processed, base.join("output"));
-        let _ = fs::remove_dir_all(&base);
-    }
 }
