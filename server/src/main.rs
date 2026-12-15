@@ -10,6 +10,8 @@ use std::process::Command;
 use tokio::time::{sleep, Duration};
 
 const OCR_PREVIEW_CHARS: usize = 2000;
+/// New PDFs OCR'd from one intake folder before FileHold runs. OCR stays one file at a time.
+const PDFS_PER_PASS: usize = 10;
 
 fn is_pdf(path: &Path) -> bool {
     path.extension()
@@ -728,6 +730,27 @@ async fn send_outbounds(
     }
 }
 
+/// New PDFs to OCR this pass, and the directory entries that stay seen.
+/// A new PDF past the limit is left out of `current`, so the next pass still picks it up.
+fn select_intake_batch(
+    paths: &[PathBuf],
+    seen: &HashSet<PathBuf>,
+    limit: usize,
+) -> (Vec<PathBuf>, HashSet<PathBuf>) {
+    let mut batch = Vec::new();
+    let mut current = HashSet::new();
+    for path in paths {
+        if is_pdf(path) && !seen.contains(path) {
+            if batch.len() >= limit {
+                continue;
+            }
+            batch.push(path.clone());
+        }
+        current.insert(path.clone());
+    }
+    (batch, current)
+}
+
 async fn scan_intake(
     route: &template::IntakeRoute,
     templates: &[template::Template],
@@ -738,25 +761,70 @@ async fn scan_intake(
     let Some(mut entries) = read_intake_dir(&route.intake).await else {
         return;
     };
+    let mut paths = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if is_pdf(&path) && !seen.contains(&path) {
-            process_pdf(
-                &path,
-                &route.review,
-                &route.outbound,
-                &route.exceptions,
-                &active,
-            )
-            .await;
-        }
-        current.insert(path);
+        paths.push(entry.path());
     }
+    let (batch, next_seen) = select_intake_batch(&paths, seen, PDFS_PER_PASS);
+    let waiting = paths
+        .iter()
+        .filter(|path| is_pdf(path) && !seen.contains(*path))
+        .count()
+        .saturating_sub(batch.len());
+    if waiting > 0 {
+        tracing::info!(
+            "Intake {} processing {} PDFs; {} wait for the next pass",
+            route.intake.display(),
+            batch.len(),
+            waiting
+        );
+    }
+    for path in &batch {
+        process_pdf(
+            path,
+            &route.review,
+            &route.outbound,
+            &route.exceptions,
+            &active,
+        )
+        .await;
+    }
+    current.extend(next_seen);
 }
 
 #[cfg(test)]
 mod tests {
     use super::ocr_preview;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+
+    #[test]
+    fn intake_pass_takes_ten_new_pdfs_and_leaves_the_rest_unseen() {
+        let paths: Vec<PathBuf> = (0..12).map(|n| PathBuf::from(format!("/in/{n}.pdf"))).collect();
+        let (batch, current) =
+            super::select_intake_batch(&paths, &HashSet::new(), super::PDFS_PER_PASS);
+        assert_eq!(batch.len(), 10);
+        assert_eq!(batch[0], paths[0]);
+        assert_eq!(batch[9], paths[9]);
+        assert!(current.contains(&paths[0]));
+        assert!(!current.contains(&paths[10]));
+        assert!(!current.contains(&paths[11]));
+    }
+
+    #[test]
+    fn intake_pass_keeps_an_already_seen_pdf_and_a_non_pdf() {
+        let seen_pdf = PathBuf::from("/in/old.pdf");
+        let fresh = PathBuf::from("/in/new.PDF");
+        let note = PathBuf::from("/in/note.txt");
+        let mut seen = HashSet::new();
+        seen.insert(seen_pdf.clone());
+        let paths = vec![seen_pdf.clone(), note.clone(), fresh.clone()];
+        let (batch, current) = super::select_intake_batch(&paths, &seen, super::PDFS_PER_PASS);
+        assert_eq!(batch, vec![fresh.clone()]);
+        assert!(current.contains(&seen_pdf));
+        assert!(current.contains(&note));
+        assert!(current.contains(&fresh));
+    }
 
     #[test]
     fn preview_keeps_the_first_2000_characters() {

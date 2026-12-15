@@ -5,5 +5,5 @@
   "archive": "/mnt/fh/OutPut/-Archive",
   "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
   "base_directory": "",
-  "poll_interval_secs": 30
+  "poll_interval_secs": 5
 }

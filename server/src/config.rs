@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn default_poll_interval_secs() -> u64 {
-    30
+    5
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn poll_interval_defaults_to_30_when_omitted() {
+    fn poll_interval_defaults_to_5_when_omitted() {
         let cfg: Config = serde_json::from_str(
             r#"{
                 "intake": "/intake",
@@ -231,7 +231,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(cfg.poll_interval_secs, 30);
+        assert_eq!(cfg.poll_interval_secs, 5);
     }
 
     #[test]
