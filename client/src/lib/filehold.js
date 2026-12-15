@@ -40,7 +40,8 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
 }
 
 /**
- * `{today}` is the UTC date. `{yyyymmdd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
+ * `{today}` is the UTC date. `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
+ * FileHold reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
  * `{PDFfilename}` is left unchanged.
  * @param {string} value
  * @param {any} sidecar
@@ -103,6 +104,7 @@ function replaceSwpTokens(out, sidecar) {
   if (out.includes('{ddmmyyyy}')) out = out.replaceAll('{ddmmyyyy}', dates?.compact || '');
   if (out.includes('{dd/mm/yyyy}')) out = out.replaceAll('{dd/mm/yyyy}', dates?.slashed || '');
   if (out.includes('{dd-mm-yyyy}')) out = out.replaceAll('{dd-mm-yyyy}', dates?.dashed || '');
+  if (out.includes('{yyyy-mm-dd}')) out = out.replaceAll('{yyyy-mm-dd}', dates?.iso || '');
   if (out.includes('{filename}')) out = out.replaceAll('{filename}', swpFilenameStem(sidecar));
   if (out.includes('{StaffID}')) {
     out = out.replaceAll('{StaffID}', fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id'));
@@ -135,7 +137,8 @@ export function stickerFileDates(swpd) {
   return {
     compact: `${dd}${mm}${year}`,
     slashed: `${dd}/${mm}/${year}`,
-    dashed: `${dd}-${mm}-${year}`
+    dashed: `${dd}-${mm}-${year}`,
+    iso: `${year}-${mm}-${dd}`
   };
 }
 

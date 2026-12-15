@@ -407,7 +407,8 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
 }
 
 /// `{today}` stays the UTC date used by AccountsAP.
-/// `{yyyymmdd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker (`swpd`).
+/// `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker (`swpd`).
+/// FileHold's date import reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
     let saved_pdf = "\u{1}PDFfilename\u{1}";
     let mut out = value.replace("{PDFfilename}", saved_pdf);
@@ -443,6 +444,13 @@ fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
     if out.contains("{dd-mm-yyyy}") {
         let dashed = dates.as_ref().map(|pair| pair.2.as_str()).unwrap_or("");
         *out = out.replace("{dd-mm-yyyy}", dashed);
+    }
+    if out.contains("{yyyy-mm-dd}") {
+        let iso = swpd
+            .filter(|_| dates.is_some())
+            .map(|text| format!("{}-{}-{}", &text[0..4], &text[4..6], &text[6..8]))
+            .unwrap_or_default();
+        *out = out.replace("{yyyy-mm-dd}", &iso);
     }
     let stem = swp_filename_stem(sidecar);
     if out.contains("{filename}") {
@@ -1838,10 +1846,10 @@ mod tests {
             "Human Resources/Scanned Personnel Records/4130"
         );
         let metadata = format!(
-            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Number\":4130,\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"FileDate\":\"07-12-2026\"}}"
+            "{{\"Document Description\":\"SWP-PRO - Shuz Tung Mandrel Benders\",\"Employee Number\":4130,\"Employee Name\":\"Alistar Tovio\",\"Work Area \":\"Steel Proc (PRO)\",\"Document Group\":\"WHS Training\",\"Key Word Search\":\"{stem}\",\"FileDate\":\"2026-12-07\"}}"
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
-        assert!(!metadata.contains("2026-12-07"));
+        assert!(!metadata.contains("07-12-2026"));
         assert!(!metadata.contains("07/12/2026"));
         for key in ["DocName", "EmployeeName", "WorkArea", "doc_id", "staff_id", "swpd"] {
             assert!(!metadata.contains(&format!("\"{key}\"")));
@@ -1851,6 +1859,7 @@ mod tests {
         assert_eq!(expand_output_value("{yyyymmdd}", &dated), "19990131");
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &dated), "31/01/1999");
         assert_eq!(expand_output_value("{dd-mm-yyyy}", &dated), "31-01-1999");
+        assert_eq!(expand_output_value("{yyyy-mm-dd}", &dated), "1999-01-31");
         assert_eq!(expand_output_value("{ddmmyyyy}", &dated), "31011999");
         assert_eq!(expand_output_value("{today}", &dated), today_ddmmyyyy());
         assert_eq!(expand_output_value("{filename}", &dated), "");
@@ -1923,11 +1932,13 @@ mod tests {
         assert_eq!(expand_output_value("{yyyymmdd}", &sidecar), "");
         assert_eq!(expand_output_value("{ddmmyyyy}", &sidecar), "");
         assert_eq!(expand_output_value("{dd-mm-yyyy}", &sidecar), "");
+        assert_eq!(expand_output_value("{yyyy-mm-dd}", &sidecar), "");
 
         let padded = note_sidecar(&[("swpd", " 20261207 ")]);
         assert_eq!(expand_output_value("{yyyymmdd}", &padded), "20261207");
         assert_eq!(expand_output_value("{dd/mm/yyyy}", &padded), "07/12/2026");
         assert_eq!(expand_output_value("{dd-mm-yyyy}", &padded), "07-12-2026");
+        assert_eq!(expand_output_value("{yyyy-mm-dd}", &padded), "2026-12-07");
         assert_eq!(expand_output_value("{ddmmyyyy}", &padded), "07122026");
 
         template.filehold.metadata_fields.insert(

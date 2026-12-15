@@ -50,7 +50,7 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(swp.nodes.at(-1).columns[5].header, 'Key Word Search');
   assert.equal(swp.nodes.at(-1).columns[5].value, '{filename}');
   assert.equal(swp.nodes.at(-1).columns[6].header, 'FileDate');
-  assert.equal(swp.nodes.at(-1).columns[6].value, '{dd-mm-yyyy}');
+  assert.equal(swp.nodes.at(-1).columns[6].value, '{yyyy-mm-dd}');
 
   assert.deepEqual(accounts.nodes.map((node) => node.kind), ['trigger', 'field', 'field', 'route', 'output']);
   assert.equal(line(accounts, 'trigger', 'Keywords'), 'AccountsAP');

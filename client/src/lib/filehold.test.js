@@ -19,7 +19,7 @@ const swp = {
       { name: 'Work Area ', value: '{WorkArea}' },
       { name: 'Document Group', value: 'WHS Training' },
       { name: 'Key Word Search', value: '{filename}' },
-      { name: 'FileDate', value: '{dd-mm-yyyy}' }
+      { name: 'FileDate', value: '{yyyy-mm-dd}' }
     ]
   }
 };
@@ -48,7 +48,7 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   assert.equal(request.folderPath, 'Human Resources/Scanned Personnel Records/4130');
   assert.equal(
     request.metadata,
-    `{"Document Description":"SWP-PRO - Shuz Tung Mandrel Benders","Employee Number":4130,"Employee Name":"Alistar Tovio","Work Area ":"Steel Proc (PRO)","Document Group":"WHS Training","Key Word Search":"${stem}","FileDate":"07-12-2026"}`
+    `{"Document Description":"SWP-PRO - Shuz Tung Mandrel Benders","Employee Number":4130,"Employee Name":"Alistar Tovio","Work Area ":"Steel Proc (PRO)","Document Group":"WHS Training","Key Word Search":"${stem}","FileDate":"2026-12-07"}`
   );
   const parsed = JSON.parse(request.metadata);
   assert.equal(typeof parsed['Employee Number'], 'number');
@@ -63,11 +63,14 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   assert.deepEqual(stickerFileDates('20261212'), {
     compact: '12122026',
     slashed: '12/12/2026',
-    dashed: '12-12-2026'
+    dashed: '12-12-2026',
+    iso: '2026-12-12'
   });
   assert.equal(expandOutputValue('{yyyymmdd}', sidecar({ swpd: '20261207' })), '20261207');
+  assert.equal(expandOutputValue('{yyyy-mm-dd}', sidecar({ swpd: '20261207' })), '2026-12-07');
   assert.equal(expandOutputValue('{dd/mm/yyyy}', sidecar({ swpd: '20261207' })), '07/12/2026');
   assert.equal(expandOutputValue('{dd-mm-yyyy}', sidecar({ swpd: '20261207' })), '07-12-2026');
+  assert.equal(expandOutputValue('{yyyy-mm-dd}', sidecar({ swpd: '20260229' })), '');
   assert.equal(expandOutputValue('{dd-mm-yyyy}', sidecar({ swpd: '20260229' })), '');
   assert.equal(expandOutputValue('{today}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '08/12/2026');
   assert.equal(expandOutputValue('keep {PDFfilename}', sidecar({})), 'keep {PDFfilename}');

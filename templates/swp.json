@@ -48,7 +48,7 @@
       {"name": "Work Area ", "value": "{WorkArea}"},
       {"name": "Document Group", "value": "WHS Training"},
       {"name": "Key Word Search", "value": "{filename}"},
-      {"name": "FileDate", "value": "{dd-mm-yyyy}"}
+      {"name": "FileDate", "value": "{yyyy-mm-dd}"}
     ]
   },
   "confidence_threshold": 0.5
