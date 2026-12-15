@@ -108,6 +108,9 @@ pub struct Field {
     pub min_digits: Option<usize>,
     #[serde(default)]
     pub max_digits: Option<usize>,
+    /// Second anchor used when the primary anchor has no in-range number.
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -296,6 +299,9 @@ pub fn extract_fields(
 }
 
 fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> ExtractedField {
+    if field.extract == "employee_label" {
+        return noted_value(extract_employee_label(field, text));
+    }
     let Some(after) = find_anchor_end(text, &field.anchor) else {
         return ExtractedField {
             value: None,
@@ -313,6 +319,10 @@ fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> Ext
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
     };
+    noted_value(value)
+}
+
+fn noted_value(value: String) -> ExtractedField {
     let confidence = if value.trim().is_empty() { 0.0 } else { 1.0 };
     ExtractedField {
         value: if value.is_empty() { None } else { Some(value) },
@@ -1037,6 +1047,51 @@ fn extract_doc_id_number(
     String::new()
 }
 
+/// Staff id printed in the Employee Label box, or after the header fallback.
+/// The label line is searched first, including a number that sits before the words.
+/// The header is used only when the label line and the line after it have no match.
+fn extract_employee_label(field: &Field, text: &str) -> String {
+    if let Some(number) = number_near_anchor(
+        text,
+        &field.anchor,
+        field.min_digits,
+        field.max_digits,
+        true,
+    ) {
+        return number;
+    }
+    let Some(fallback) = field.fallback.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    else {
+        return String::new();
+    };
+    number_near_anchor(text, fallback, field.min_digits, field.max_digits, false)
+        .unwrap_or_default()
+}
+
+/// A bounded digit run on the anchor line or the line immediately after it.
+/// `whole_line` includes digits that precede the anchor. Otherwise only the text after it is used.
+fn number_near_anchor(
+    text: &str,
+    anchor: &str,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+    whole_line: bool,
+) -> Option<String> {
+    let after = find_anchor_end(text, anchor)?;
+    let start = if whole_line {
+        text[..after].rfind('\n').map(|index| index + 1).unwrap_or(0)
+    } else {
+        after
+    };
+    let mut lines = text[start..].lines();
+    let same = lines.next().unwrap_or("");
+    if let Some(number) = first_bounded_number(same, min_digits, max_digits) {
+        return Some(number);
+    }
+    let next = lines.next().unwrap_or("");
+    first_bounded_number(next, min_digits, max_digits)
+}
+
 /// After SWPD:, skip the 8-digit date line, then take the next 3–4 digit number.
 /// An empty or non-matching line still leaves the two lines after that.
 fn extract_staff_id(
@@ -1462,6 +1517,7 @@ mod tests {
             required: true,
             min_digits: Some(min),
             max_digits: Some(max),
+            fallback: None,
         }
     }
 
@@ -1522,6 +1578,45 @@ mod tests {
         assert_eq!(
             field_value("SWPD:\n20260820 o)\n97 4130 DocID", &field).as_deref(),
             Some("4130")
+        );
+    }
+
+    #[test]
+    fn training_plan_staff_id_prefers_the_label_and_falls_back_to_the_header() {
+        let mut field = swp_field("staff_id", "Employee Label", "employee_label", 3, 4);
+        field.fallback = Some("EMPLOYEE NUMBER".into());
+        assert_eq!(
+            field_value("Employee Label 3710", &field).as_deref(),
+            Some("3710")
+        );
+        assert_eq!(
+            field_value("3710 Employee Label", &field).as_deref(),
+            Some("3710")
+        );
+        assert_eq!(
+            field_value("Employee Label\n4130", &field).as_deref(),
+            Some("4130")
+        );
+        assert_eq!(
+            field_value("Employee Label 123456\n3710", &field).as_deref(),
+            Some("3710")
+        );
+        assert_eq!(field_value("Employee Label\n12345\n3710", &field), None);
+        assert_eq!(
+            field_value("EMPLOYEE NUMBER 2222\nEmployee Label 3710", &field).as_deref(),
+            Some("3710")
+        );
+        assert_eq!(
+            field_value("EMPLOYEE NUMBER: 0413\nEmployee Label\nName", &field).as_deref(),
+            Some("0413")
+        );
+        assert_eq!(
+            field_value("Date 2026\nEMPLOYEE NUMBER\n3598\nnotes", &field).as_deref(),
+            Some("3598")
+        );
+        assert_eq!(
+            field_value("employee number 12\nEmployee Label\n12345", &field),
+            None
         );
     }
 
@@ -1660,6 +1755,7 @@ mod tests {
             required: true,
             min_digits: None,
             max_digits: None,
+            fallback: None,
         }
     }
 
@@ -2182,12 +2278,13 @@ mod tests {
             vec![swp_field(
                 "staff_id",
                 "Employee Label",
-                "numerals_next_line",
+                "employee_label",
                 3,
                 4,
             )],
             true,
         );
+        template.fields[0].fallback = Some("EMPLOYEE NUMBER".into());
         template.classification.position = Some("top".into());
         template.output.rename = Some("{StaffID} - TP - {ddmmyy}.pdf".into());
         template.paths = Some(TemplatePaths {
@@ -2227,7 +2324,7 @@ mod tests {
     #[test]
     fn training_plan_matches_only_the_top_and_keeps_its_own_intake() {
         let training = training_template();
-        let text = "TRAINING PLAN\nEmployee Label\n12345\n3710\n";
+        let text = "TRAINING PLAN\nEmployee Label\n3710\n";
         let only = [training.clone()];
         let hit = classify(&only, text, &[]).unwrap();
         assert_eq!(hit.template.id, "hr-trainingplan");
