@@ -49,6 +49,9 @@ export function fieldLabel(templateId, name) {
 /** Sidecar values from the Vision API. The review form shows them read-only. */
 export const SWP_API_FIELDS = ['DocName', 'EmployeeName', 'WorkArea'];
 
+/** Staff lookup values on a training plan. DocName is not one of them. */
+export const HR_API_FIELDS = ['EmployeeName', 'WorkArea'];
+
 /**
  * SWP review fields, with DocName after doc_id and EmployeeName and WorkArea after staff_id.
  * Values already on the sidecar are kept. A missing one is an empty read-only input.
@@ -58,7 +61,9 @@ export const SWP_API_FIELDS = ['DocName', 'EmployeeName', 'WorkArea'];
  */
 export function reviewFormFields(templateId, fields) {
   const list = Array.isArray(fields) ? fields.filter((field) => field && typeof field.name === 'string') : [];
-  if (String(templateId || '').trim().toLowerCase() !== 'swp') return list;
+  const id = String(templateId || '').trim().toLowerCase();
+  if (id === 'hr-trainingplan') return placeApiFields(list, HR_API_FIELDS, { staff_id: HR_API_FIELDS });
+  if (id !== 'swp') return list;
   /** @type {Map<string, (typeof list)[number]>} */
   const api = new Map();
   /** @type {typeof list} */
@@ -92,6 +97,41 @@ export function reviewFormFields(templateId, fields) {
   if (!placedStaff) {
     ordered.push(api.get('EmployeeName'));
     ordered.push(api.get('WorkArea'));
+  }
+  return ordered;
+}
+
+/**
+ * Insert read-only API fields after the named anchors. Missing values stay empty.
+ * @param {{ name?: string, value?: unknown, confidence?: number | null, required?: boolean, anchor?: string }[]} list
+ * @param {string[]} apiNames
+ * @param {Record<string, string[]>} after
+ */
+function placeApiFields(list, apiNames, after) {
+  /** @type {Map<string, (typeof list)[number]>} */
+  const api = new Map();
+  /** @type {typeof list} */
+  const base = [];
+  for (const field of list) {
+    if (apiNames.includes(field.name)) api.set(field.name, field);
+    else base.push(field);
+  }
+  for (const name of apiNames) {
+    if (!api.has(name)) api.set(name, { name, value: null, confidence: null, required: false, anchor: '' });
+  }
+  /** @type {Set<string>} */
+  const placed = new Set();
+  /** @type {typeof list} */
+  const ordered = [];
+  for (const field of base) {
+    ordered.push(field);
+    for (const name of after[field.name] || []) {
+      ordered.push(api.get(name));
+      placed.add(name);
+    }
+  }
+  for (const name of apiNames) {
+    if (!placed.has(name)) ordered.push(api.get(name));
   }
   return ordered;
 }
@@ -310,8 +350,21 @@ export function parseTemplate(data) {
       folderPath: typeof filehold.folderPath === 'string' ? filehold.folderPath : '',
       schemaName: typeof filehold.schemaName === 'string' ? filehold.schemaName : '',
       metadataFields
-    }
+    },
+    reviewDir: reviewDirectory(record)
   };
+}
+
+/** Absolute review folder from a template. Relative paths and `..` are ignored. */
+function reviewDirectory(record) {
+  const paths = record.paths;
+  if (!paths || typeof paths !== 'object' || Array.isArray(paths)) return '';
+  const review = paths.review;
+  if (typeof review !== 'string') return '';
+  const text = review.trim();
+  if (!text.startsWith('/') || text.length > 300) return '';
+  if (text.includes('\0') || text.includes('\\') || text.split('/').includes('..')) return '';
+  return text;
 }
 
 /**

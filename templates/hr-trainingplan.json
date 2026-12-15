@@ -1,0 +1,40 @@
+{
+  "id": "hr-trainingplan",
+  "name": "HR Training Plan",
+  "classification": {
+    "keywords": ["TRAINING PLAN"],
+    "position": "top"
+  },
+  "require_review": true,
+  "paths": {
+    "intake": "/mnt/fh/InPut/HR",
+    "review": "/mnt/fh/InPut/HR/Review",
+    "exceptions": "/mnt/fh/InPut/HR/Exceptions"
+  },
+  "fields": [
+    {
+      "name": "staff_id",
+      "anchor": "Employee Label",
+      "extract": "numerals_next_line",
+      "min_digits": 3,
+      "max_digits": 4,
+      "direction": "below",
+      "required": true
+    }
+  ],
+  "output": {
+    "rename": "{StaffID} - TP - {ddmmyy}.pdf"
+  },
+  "filehold": {
+    "folderPath": "Human Resources/Scanned Personnel Records/{StaffID}",
+    "schemaName": "HR",
+    "metadataFields": [
+      {"name": "Document Description", "value": "Training Plan"},
+      {"name": "Employee Number", "value": "{StaffID}"},
+      {"name": "Employee Name", "value": "{EmployeeName}"},
+      {"name": "Work Area", "value": "{WorkArea}"},
+      {"name": "Key Word Search", "value": "{filename}"}
+    ]
+  },
+  "confidence_threshold": 0.5
+}

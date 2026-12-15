@@ -24,6 +24,23 @@ export function isSwpReview(folder, templateId) {
   return folder === 'review' && String(templateId || '').trim().toLowerCase() === 'swp';
 }
 
+/** Staff lookup for SWP or a training plan open in review. Doc lookup stays SWP-only. */
+export function isStaffLookupReview(folder, templateId) {
+  if (folder !== 'review') return false;
+  const id = String(templateId || '').trim().toLowerCase();
+  return id === 'swp' || id === 'hr-trainingplan';
+}
+
+/** Admins, SWP grants, and training-plan grants may call ListEmployeeDetail. */
+export function canUseStaffLookup(user) {
+  if (!user || !Array.isArray(user.templates)) return false;
+  if (user.templates.includes('*')) return true;
+  return user.templates.some((id) => {
+    const key = String(id).toLowerCase();
+    return key === 'swp' || key === 'hr-trainingplan';
+  });
+}
+
 /**
  * A sidecar id that is safe to send in the lookup body.
  * Empty means there is nothing to look up. Invalid means show a quiet error and do not call.

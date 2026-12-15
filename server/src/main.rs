@@ -168,6 +168,14 @@ async fn maybe_rename(
             tracing::info!(
                 "SWP rename skipped; staff id, document name, or sticker date is missing"
             );
+        } else if template.id == "hr-trainingplan"
+            && template
+                .output
+                .rename
+                .as_deref()
+                .is_some_and(|pattern| !pattern.trim().is_empty())
+        {
+            tracing::info!("Training plan rename skipped; staff id is missing");
         }
         return dest.to_path_buf();
     };
@@ -319,6 +327,8 @@ async fn process_pdf(
         }
         if template.id == "swp" {
             swp_api::enrich_swp_sidecar(&mut sidecar).await;
+        } else if template.id == "hr-trainingplan" {
+            swp_api::enrich_staff_sidecar(&mut sidecar).await;
         }
     }
 
@@ -647,51 +657,75 @@ async fn main() -> Result<()> {
     }
     tracing::info!("Ready");
 
-    tracing::info!("Checking for existing PDFs in intake...");
-    if let Some(mut entries) = read_intake_dir(&cfg.intake).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if is_pdf(&path) {
-                process_pdf(
-                    &path,
-                    &cfg.review,
-                    &cfg.processed,
-                    &cfg.exceptions,
-                    &templates,
-                )
-                .await;
+    let routes = template::intake_routes(&templates, &cfg.intake, &cfg.review, &cfg.exceptions);
+    for route in &routes {
+        let ids: Vec<&str> = route
+            .template_indexes
+            .iter()
+            .filter_map(|index| templates.get(*index).map(|item| item.id.as_str()))
+            .collect();
+        tracing::info!(
+            "Intake {} -> review {} exceptions {} templates {}",
+            route.intake.display(),
+            route.review.display(),
+            route.exceptions.display(),
+            if ids.is_empty() {
+                "none".to_string()
+            } else {
+                ids.join(", ")
             }
-        }
+        );
+    }
+
+    tracing::info!("Checking for existing PDFs in intake...");
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut current: HashSet<PathBuf> = HashSet::new();
+    for route in &routes {
+        scan_intake(route, &templates, &cfg.processed, &seen, &mut current).await;
     }
     send_processed(&cfg.processed, &cfg.archive, &templates).await;
     purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
 
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    seen.clear();
 
     loop {
         sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
 
-        let mut current = HashSet::new();
-        if let Some(mut entries) = read_intake_dir(&cfg.intake).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if is_pdf(&path) && !seen.contains(&path) {
-                    process_pdf(
-                        &path,
-                        &cfg.review,
-                        &cfg.processed,
-                        &cfg.exceptions,
-                        &templates,
-                    )
-                    .await;
-                }
-                current.insert(path);
-            }
+        current.clear();
+        for route in &routes {
+            scan_intake(route, &templates, &cfg.processed, &seen, &mut current).await;
         }
 
-        seen = current;
+        seen = current.clone();
         send_processed(&cfg.processed, &cfg.archive, &templates).await;
         purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
+    }
+}
+
+async fn scan_intake(
+    route: &template::IntakeRoute,
+    templates: &[template::Template],
+    processed: &PathBuf,
+    seen: &HashSet<PathBuf>,
+    current: &mut HashSet<PathBuf>,
+) {
+    let active = template::select_templates(templates, &route.template_indexes);
+    let Some(mut entries) = read_intake_dir(&route.intake).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if is_pdf(&path) && !seen.contains(&path) {
+            process_pdf(
+                &path,
+                &route.review,
+                processed,
+                &route.exceptions,
+                &active,
+            )
+            .await;
+        }
+        current.insert(path);
     }
 }
 

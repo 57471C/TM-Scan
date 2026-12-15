@@ -40,7 +40,8 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
 }
 
 /**
- * `{today}` is the UTC date. `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
+ * `{today}` is the UTC date. `{ddmmyy}` is today's UTC date as six digits.
+ * `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
  * FileHold reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
  * `{PDFfilename}` is left unchanged.
  * @param {string} value
@@ -51,6 +52,7 @@ export function expandOutputValue(value, sidecar, now = new Date()) {
   const saved = '\u0001PDFfilename\u0001';
   let out = String(value ?? '').replaceAll('{PDFfilename}', saved);
   if (out.includes('{today}')) out = out.replaceAll('{today}', todayDdmmyyyy(now));
+  if (out.includes('{ddmmyy}')) out = out.replaceAll('{ddmmyy}', todayDdmmyy(now));
   out = replaceSwpTokens(out, sidecar);
   const fields = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
   for (const [name, field] of Object.entries(fields)) {
@@ -94,6 +96,14 @@ function todayDdmmyyyy(now) {
   const month = String(now.getUTCMonth() + 1).padStart(2, '0');
   const year = String(now.getUTCFullYear());
   return `${day}/${month}/${year}`;
+}
+
+/** @param {Date} now */
+function todayDdmmyy(now) {
+  const day = String(now.getUTCDate()).padStart(2, '0');
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const year = String(now.getUTCFullYear() % 100).padStart(2, '0');
+  return `${day}${month}${year}`;
 }
 
 /** @param {string} out @param {any} sidecar */
@@ -195,6 +205,9 @@ function plannedArchiveName(template, sidecar, now) {
   const pattern = text(template?.output?.rename);
   if (!pattern) return '';
   if (template.id === 'swp' && !swpFilenameStem(sidecar)) return '';
+  if (pattern.includes('{StaffID}') && !(fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id'))) {
+    return '';
+  }
   const name = expandOutputValue(pattern, sidecar, now);
   if (!name || name === pattern || !usablePdfName(name)) return '';
   return name;

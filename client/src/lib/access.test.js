@@ -55,6 +55,16 @@ test('SWP API values stay in the review form and keep the sidecar text', () => {
     reviewFormFields('AccountsAP', [{ name: 'vendor', value: 'Coles' }]).map((field) => field.name),
     ['vendor']
   );
+  const training = reviewFormFields('hr-trainingplan', [
+    { name: 'staff_id', value: '3710', confidence: 1, required: true },
+    { name: 'EmployeeName', value: 'Ada', confidence: 1, required: false }
+  ]);
+  assert.deepEqual(
+    training.map((field) => field.name),
+    ['staff_id', 'EmployeeName', 'WorkArea']
+  );
+  assert.equal(training.find((field) => field.name === 'EmployeeName').value, 'Ada');
+  assert.equal(training.find((field) => field.name === 'WorkArea').value, null);
 });
 
 test('pdf names stay inside one folder', () => {

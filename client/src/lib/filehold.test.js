@@ -73,7 +73,45 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   assert.equal(expandOutputValue('{yyyy-mm-dd}', sidecar({ swpd: '20260229' })), '');
   assert.equal(expandOutputValue('{dd-mm-yyyy}', sidecar({ swpd: '20260229' })), '');
   assert.equal(expandOutputValue('{today}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '08/12/2026');
+  assert.equal(expandOutputValue('{ddmmyy}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '081226');
   assert.equal(expandOutputValue('keep {PDFfilename}', sidecar({})), 'keep {PDFfilename}');
+});
+
+test('a training plan sends HR metadata and skips a missing staff id', () => {
+  const now = new Date('2026-12-15T02:00:00.000Z');
+  const template = {
+    id: 'hr-trainingplan',
+    output: { rename: '{StaffID} - TP - {ddmmyy}.pdf' },
+    filehold: {
+      folderPath: 'Human Resources/Scanned Personnel Records/{StaffID}',
+      schemaName: 'HR',
+      metadataFields: [
+        { name: 'Document Description', value: 'Training Plan' },
+        { name: 'Employee Number', value: '{StaffID}' },
+        { name: 'Employee Name', value: '{EmployeeName}' },
+        { name: 'Work Area', value: '{WorkArea}' },
+        { name: 'Key Word Search', value: '{filename}' }
+      ]
+    }
+  };
+  const request = fileholdRequest(
+    template,
+    sidecar({ staff_id: '0371', EmployeeName: 'Ada Lovelace', WorkArea: 'Workshop' }),
+    now
+  );
+  assert.equal(request.ok, true);
+  assert.equal(request.schemaName, 'HR');
+  assert.equal(request.documentName, '0371 - TP - 151226');
+  assert.equal(request.folderPath, 'Human Resources/Scanned Personnel Records/0371');
+  const metadata = JSON.parse(request.metadata);
+  assert.equal(metadata['Document Description'], 'Training Plan');
+  assert.equal(metadata['Employee Number'], 371);
+  assert.equal(typeof metadata['Employee Number'], 'number');
+  assert.equal(metadata['Employee Name'], 'Ada Lovelace');
+  assert.equal(metadata['Work Area'], 'Workshop');
+  assert.equal(metadata['Work Area '], undefined);
+  assert.equal(metadata['Key Word Search'], '0371 - TP - 151226');
+  assert.equal(fileholdRequest(template, sidecar({}), now).ok, false);
 });
 
 test('AccountsAP metadata omits nothing that is listed and skips an empty list', () => {

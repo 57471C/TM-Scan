@@ -9,6 +9,8 @@ import {
   checkBaseUrl,
   docRequest,
   echoSetting,
+  canUseStaffLookup,
+  isStaffLookupReview,
   isSwpReview,
   applyLookupNames,
   lookupPlan,
@@ -45,6 +47,14 @@ test('SWP lookups are only for the swp template in review', () => {
   assert.equal(isSwpReview('exceptions', 'swp'), false);
   assert.equal(isSwpReview('review', 'AccountsAP'), false);
   assert.equal(isSwpReview('review', 'staff-form'), false);
+  assert.equal(isStaffLookupReview('review', 'hr-trainingplan'), true);
+  assert.equal(isStaffLookupReview('review', 'swp'), true);
+  assert.equal(isStaffLookupReview('processed', 'hr-trainingplan'), false);
+  assert.equal(isStaffLookupReview('review', 'AccountsAP'), false);
+  assert.equal(canUseStaffLookup({ templates: ['hr-trainingplan'] }), true);
+  assert.equal(canUseStaffLookup({ templates: ['swp'] }), true);
+  assert.equal(canUseStaffLookup({ templates: ['*'] }), true);
+  assert.equal(canUseStaffLookup({ templates: ['AccountsAP'] }), false);
 });
 
 test('lookups run only after doc id or staff id changes', () => {

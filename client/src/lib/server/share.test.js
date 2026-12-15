@@ -598,3 +598,89 @@ test('assignTemplateDocument sets template and moves an exceptions pdf to review
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('a training plan in its own review folder is listed and approved into processed', async () => {
+  const root = await makeShare();
+  const extra = await mkdtemp(path.join(tmpdir(), 'tm-scan-hr-review-'));
+  const now = new Date('2026-12-15T00:00:00.000Z');
+  try {
+    const hrTemplate = {
+      id: 'hr-trainingplan',
+      name: 'HR Training Plan',
+      fields: [{ name: 'staff_id', required: true }],
+      output: { rename: '{StaffID} - TP - {ddmmyy}.pdf' },
+      paths: { review: extra },
+      filehold: {
+        folderPath: 'Human Resources/Scanned Personnel Records/{StaffID}',
+        schemaName: 'HR',
+        metadataFields: [
+          { name: 'Document Description', value: 'Training Plan' },
+          { name: 'Employee Number', value: '{StaffID}' },
+          { name: 'Employee Name', value: '{EmployeeName}' },
+          { name: 'Work Area', value: '{WorkArea}' },
+          { name: 'Key Word Search', value: '{filename}' }
+        ]
+      }
+    };
+    await writeFile(path.join(root, 'templates', 'hr-trainingplan.json'), `${JSON.stringify(hrTemplate)}\n`);
+    await putReview(root, 'scan.pdf', sidecar({ source_file: 'scan.pdf' }));
+    await writeFile(path.join(extra, 'scan.pdf'), '%PDF-1.4 extra\n');
+    await writeFile(
+      path.join(extra, 'scan.json'),
+      `${JSON.stringify(
+        sidecar({
+          template_id: 'hr-trainingplan',
+          source_file: 'scan.pdf',
+          fields: { staff_id: { value: '9999', confidence: 1 } }
+        })
+      )}\n`
+    );
+    await writeFile(path.join(extra, 'plan.pdf'), '%PDF-1.4 plan\n');
+    await writeFile(
+      path.join(extra, 'plan.json'),
+      `${JSON.stringify(
+        sidecar({
+          template_id: 'hr-trainingplan',
+          status: 'matched',
+          source_file: 'plan.pdf',
+          fields: {
+            staff_id: { value: '3710', confidence: 1 },
+            EmployeeName: { value: 'Ada', confidence: 1 },
+            WorkArea: { value: 'Yard', confidence: 1 }
+          }
+        })
+      )}\n`
+    );
+
+    const listed = await loadWorkspace(root, 'review', admin);
+    assert.deepEqual(listed.documents.map((doc) => doc.filename), ['plan.pdf', 'scan.pdf']);
+    assert.equal(listed.documents.find((doc) => doc.filename === 'scan.pdf').staff_id, '1426');
+    assert.equal(listed.documents.find((doc) => doc.filename === 'plan.pdf').template_id, 'hr-trainingplan');
+    assert.equal(listed.folders.find((folder) => folder.id === 'review').count, 2);
+    const asSwp = await loadWorkspace(root, 'review', swpUser);
+    assert.deepEqual(asSwp.documents.map((doc) => doc.filename), ['scan.pdf']);
+
+    const opened = await openPdf(root, 'review', 'plan.pdf', admin);
+    assert.equal(opened.filename, 'plan.pdf');
+    assert.equal(await readFile(opened.path, 'utf8'), '%PDF-1.4 plan\n');
+
+    const approved = await approveDocument({
+      root,
+      filename: 'plan.pdf',
+      edits: { staff_id: '3710', EmployeeName: 'Ada', WorkArea: 'Yard' },
+      user: admin,
+      now
+    });
+    assert.equal(approved.filename, '3710 - TP - 151226.pdf');
+    assert.equal(approved.queued, true);
+    await assert.rejects(readFile(path.join(extra, 'plan.pdf')));
+    const saved = JSON.parse(await readFile(path.join(root, 'processed', '3710 - TP - 151226.json'), 'utf8'));
+    assert.equal(saved.fields.EmployeeName.value, 'Ada');
+    assert.equal(saved.fields.WorkArea.value, 'Yard');
+    assert.equal(saved.fields.staff_id.value, '3710');
+    assert.equal(await readFile(path.join(root, 'review', 'scan.pdf'), 'utf8'), '%PDF-1.4\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(extra, { recursive: true, force: true });
+  }
+});

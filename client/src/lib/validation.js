@@ -22,7 +22,9 @@ function resolvedFieldValue(values, fields, name) {
 export function validateReviewFields({ templateId, fields = [], values = {}, lookupErrors = {} }) {
   /** @type {{ field: string, fields: string[], kind: 'required' | 'lookup', message: string, blocking: boolean }[]} */
   const issues = [];
-  const isSwp = String(templateId || '').trim().toLowerCase() === 'swp';
+  const id = String(templateId || '').trim().toLowerCase();
+  const isSwp = id === 'swp';
+  const checksStaff = isSwp || id === 'hr-trainingplan';
 
   for (const field of fields || []) {
     if (!field?.required) continue;
@@ -43,7 +45,7 @@ export function validateReviewFields({ templateId, fields = [], values = {}, loo
     if (!msg) continue;
     let affected = [name];
     if (isSwp && name === 'doc_id') affected = ['doc_id', 'DocName'];
-    else if (isSwp && name === 'staff_id') affected = ['staff_id', 'EmployeeName', 'WorkArea'];
+    else if (checksStaff && name === 'staff_id') affected = ['staff_id', 'EmployeeName', 'WorkArea'];
     issues.push({
       field: name,
       fields: affected,
@@ -66,7 +68,9 @@ export function validateReviewFields({ templateId, fields = [], values = {}, loo
         blocking: true
       });
     }
+  }
 
+  if (checksStaff) {
     const staffId = resolvedFieldValue(values, fields, 'staff_id');
     const employeeName = resolvedFieldValue(values, fields, 'EmployeeName');
     const staffLiveErr = String(lookupErrors?.staff_id || '').trim();
@@ -106,12 +110,13 @@ export function validateReviewFields({ templateId, fields = [], values = {}, loo
 export function hasLookupFailure(doc) {
   if (!doc || doc.status !== 'matched') return false;
   const tpl = String(doc.template_id ?? doc.template ?? '').trim().toLowerCase();
-  if (tpl !== 'swp') return false;
   const list = Array.isArray(doc.fieldList) ? doc.fieldList : Array.isArray(doc.fields) ? doc.fields : [];
-  const docId = resolvedFieldValue({}, list, 'doc_id');
-  const docName = resolvedFieldValue({}, list, 'DocName');
   const staffId = resolvedFieldValue({}, list, 'staff_id');
   const employeeName = resolvedFieldValue({}, list, 'EmployeeName');
+  if (tpl === 'hr-trainingplan') return Boolean(staffId && !employeeName);
+  if (tpl !== 'swp') return false;
+  const docId = resolvedFieldValue({}, list, 'doc_id');
+  const docName = resolvedFieldValue({}, list, 'DocName');
   return Boolean((docId && !docName) || (staffId && !employeeName));
 }
 

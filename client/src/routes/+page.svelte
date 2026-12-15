@@ -2,8 +2,8 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { SWP_API_FIELDS, fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
-  import { applyLookupNames, isSwpReview, lookupPlan } from '$lib/swpApi.js';
+  import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { applyLookupNames, isStaffLookupReview, isSwpReview, lookupPlan } from '$lib/swpApi.js';
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
@@ -254,8 +254,11 @@
   }
 
   /** @param {string} name */
-  function swpReadOnly(name) {
-    return isSwpReview(data.folder, data.selected?.template_id) && SWP_API_FIELDS.includes(name);
+  function apiReadOnly(name) {
+    const templateId = data.selected?.template_id;
+    if (isSwpReview(data.folder, templateId)) return SWP_API_FIELDS.includes(name);
+    if (isStaffLookupReview(data.folder, templateId)) return HR_API_FIELDS.includes(name);
+    return false;
   }
 
   /** @param {string} name @param {string} value */
@@ -273,7 +276,10 @@
    * @param {string} value
    */
   async function lookupEditedField(name, value) {
-    if (!isSwpReview(data.folder, data.selected?.template_id)) return;
+    const templateId = data.selected?.template_id;
+    if (name === 'doc_id' && !isSwpReview(data.folder, templateId)) return;
+    if (name === 'staff_id' && !isStaffLookupReview(data.folder, templateId)) return;
+    if (name !== 'doc_id' && name !== 'staff_id') return;
     const before = Object.hasOwn(focusSnapshot, name) ? focusSnapshot[name] : '';
     const plan = lookupPlan(name, before, value);
     const changed = String(before).trim() !== String(value ?? '').trim();
@@ -1436,7 +1442,7 @@
                   {:else}
                     {#each reviewFields as field (field.name)}
                       {@const currentValue = Object.hasOwn(fieldDraft, field.name) ? fieldDraft[field.name] : fieldValue(field)}
-                      {@const readOnlyApi = swpReadOnly(field.name)}
+                      {@const readOnlyApi = apiReadOnly(field.name)}
                       {@const isFocused = activeField === field.name}
                       {@const isHovered = hoveredField === field.name}
                       {@const flag = data.folder === 'review' ? validation.fieldFlags[field.name] : null}

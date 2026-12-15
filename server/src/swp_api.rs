@@ -108,6 +108,44 @@ pub(crate) async fn enrich_swp_sidecar(sidecar: &mut ReviewSidecar) {
     );
 }
 
+/// Staff name and work area for a training plan. Doc name is not requested.
+pub(crate) async fn enrich_staff_sidecar(sidecar: &mut ReviewSidecar) {
+    if sidecar.template_id.as_deref() != Some("hr-trainingplan") {
+        return;
+    }
+    let Some(staff_id) =
+        sidecar_value(sidecar, "staff_id").filter(|value| template::is_swp_lookup_key(value))
+    else {
+        return;
+    };
+    let Some(config) = load_config() else {
+        tracing::warn!("Staff lookup is not configured");
+        return;
+    };
+    if config.token.is_empty() {
+        tracing::warn!("Staff lookup is not configured");
+        return;
+    }
+    match post_lookup(
+        &config,
+        &config.staff_endpoint,
+        &serde_json::json!({ "EmployeeNumber": staff_id }),
+    ) {
+        Ok(payload) => match parse_staff_details(&payload) {
+            Some((employee_name, work_area)) => {
+                template::apply_swp_lookup(
+                    sidecar,
+                    None,
+                    employee_name.as_deref(),
+                    work_area.as_deref(),
+                );
+            }
+            None => tracing::warn!("Staff lookup failed"),
+        },
+        Err(reason) => tracing::warn!("Staff lookup failed: {reason}"),
+    }
+}
+
 fn sidecar_value(sidecar: &ReviewSidecar, name: &str) -> Option<String> {
     sidecar
         .fields

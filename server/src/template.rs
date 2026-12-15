@@ -4,10 +4,13 @@
 //! digits). A leading or trailing punctuation mark on that token is ignored.
 //! Only when no barcode is present does the `AccountsAP` keyword match.
 //! Other templates match when the OCR text contains every classification
-//! keyword. Whitespace and case are ignored. If several of those templates
-//! match, the one with the most keywords wins. If nothing matches, the SWP
-//! template still matches a bare `SWPD` token, without the colon in its
-//! listed keyword.
+//! keyword. Whitespace and case are ignored. A template with
+//! `classification.position` of `top` looks only at the first lines, so a
+//! later page cannot match it. If several of those templates match, the one
+//! with the most keywords wins. If nothing matches, the SWP template still
+//! matches a bare `SWPD` token, without the colon in its listed keyword.
+//! Templates with their own intake, review, and exceptions paths are left
+//! out of the share intake.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[allow(dead_code)]
 pub struct Template {
     pub id: String,
@@ -32,14 +35,68 @@ pub struct Template {
     /// Human verification is required before the document can be processed.
     #[serde(default)]
     pub require_review: bool,
+    /// Private intake, review, and exceptions. Absent templates use the share folders.
+    #[serde(default)]
+    pub paths: Option<TemplatePaths>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct Classification {
     pub keywords: Vec<String>,
+    /// `top` matches keywords in the first lines only. Absent means the whole document.
+    #[serde(default)]
+    pub position: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct TemplatePaths {
+    #[serde(default)]
+    pub intake: String,
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub exceptions: String,
+}
+
+/// Absolute folders for a template that does not use the share intake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedDirs {
+    pub intake: PathBuf,
+    pub review: PathBuf,
+    pub exceptions: PathBuf,
+}
+
+impl Template {
+    /// All three paths must be absolute. A partial paths object stays on the share folders.
+    pub fn routed_dirs(&self) -> Option<RoutedDirs> {
+        let paths = self.paths.as_ref()?;
+        Some(RoutedDirs {
+            intake: absolute_dir(&paths.intake)?,
+            review: absolute_dir(&paths.review)?,
+            exceptions: absolute_dir(&paths.exceptions)?,
+        })
+    }
+}
+
+fn absolute_dir(value: &str) -> Option<PathBuf> {
+    let text = value.trim();
+    if text.is_empty() || text.len() > 300 || text.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct Field {
     pub name: String,
     pub anchor: String,
@@ -70,7 +127,7 @@ pub struct FileHold {
     pub metadata_fields: Vec<FileHoldField>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct Output {
     #[serde(default, rename = "type")]
     #[allow(dead_code)]
@@ -214,6 +271,16 @@ fn today_ddmmyyyy() -> String {
     let days = (now.as_secs() / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
     format!("{day:02}/{month:02}/{year:04}")
+}
+
+/// Today's UTC date as `ddmmyy`. The training plan rename uses this, not the sticker.
+fn today_ddmmyy() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let days = (now.as_secs() / 86_400) as i64;
+    let (year, month, day) = civil_from_days(days);
+    format!("{day:02}{month:02}{:02}", year.rem_euclid(100))
 }
 
 pub fn extract_fields(
@@ -407,6 +474,7 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
 }
 
 /// `{today}` stays the UTC date used by AccountsAP.
+/// `{ddmmyy}` is today's UTC date as six digits. The training plan rename uses it.
 /// `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker (`swpd`).
 /// FileHold's date import reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
@@ -414,6 +482,9 @@ pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> Strin
     let mut out = value.replace("{PDFfilename}", saved_pdf);
     if out.contains("{today}") {
         out = out.replace("{today}", &today_ddmmyyyy());
+    }
+    if out.contains("{ddmmyy}") {
+        out = out.replace("{ddmmyy}", &today_ddmmyy());
     }
     replace_swp_output_tokens(&mut out, sidecar);
     for (name, field) in &sidecar.fields {
@@ -646,6 +717,13 @@ pub(crate) fn planned_archive_name(template: &Template, sidecar: &ReviewSidecar)
         return None;
     }
     if template.id == "swp" && !swp_output_name_ready(sidecar) {
+        return None;
+    }
+    if pattern.contains("{StaffID}")
+        && field_text(sidecar, "StaffID")
+            .or_else(|| field_text(sidecar, "staff_id"))
+            .is_none()
+    {
         return None;
     }
     let new_name = expand_output_value(pattern, sidecar);
@@ -1096,6 +1174,71 @@ pub fn load_templates(dir: &Path) -> Result<Vec<Template>> {
     Ok(templates)
 }
 
+/// One intake directory and the templates classified against it.
+/// The first route is the share intake. Later routes are private intakes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeRoute {
+    pub intake: PathBuf,
+    pub review: PathBuf,
+    pub exceptions: PathBuf,
+    pub template_indexes: Vec<usize>,
+}
+
+/// Share intake templates are those without a private intake.
+/// A private intake is classified only against the templates that name it.
+pub fn intake_routes(
+    templates: &[Template],
+    intake: &Path,
+    review: &Path,
+    exceptions: &Path,
+) -> Vec<IntakeRoute> {
+    let shared = templates
+        .iter()
+        .enumerate()
+        .filter(|(_, template)| template.routed_dirs().is_none())
+        .map(|(index, _)| index)
+        .collect();
+    let mut routes = vec![IntakeRoute {
+        intake: intake.to_path_buf(),
+        review: review.to_path_buf(),
+        exceptions: exceptions.to_path_buf(),
+        template_indexes: shared,
+    }];
+    let mut seen = std::collections::BTreeSet::new();
+    for template in templates {
+        let Some(dirs) = template.routed_dirs() else {
+            continue;
+        };
+        if dirs.intake == intake || !seen.insert(dirs.intake.clone()) {
+            continue;
+        }
+        let template_indexes = templates
+            .iter()
+            .enumerate()
+            .filter(|(_, candidate)| {
+                candidate
+                    .routed_dirs()
+                    .is_some_and(|candidate_dirs| candidate_dirs.intake == dirs.intake)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        routes.push(IntakeRoute {
+            intake: dirs.intake,
+            review: dirs.review,
+            exceptions: dirs.exceptions,
+            template_indexes,
+        });
+    }
+    routes
+}
+
+pub fn select_templates(templates: &[Template], indexes: &[usize]) -> Vec<Template> {
+    indexes
+        .iter()
+        .filter_map(|index| templates.get(*index).cloned())
+        .collect()
+}
+
 fn read_template(path: &Path) -> Result<Template> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read template {}", path.display()))?;
@@ -1171,11 +1314,21 @@ fn is_bare_swpd_token(token: &str) -> bool {
     compact == "swpd"
 }
 
+/// Lines of page text treated as the top of page 1. pdftotext joins pages without a break.
+const TOP_LINE_COUNT: usize = 20;
+
 pub fn find_match<'a>(templates: &'a [Template], text: &str) -> Option<&'a Template> {
     let haystack = normalize(text);
+    let top = normalize(
+        &text
+            .lines()
+            .take(TOP_LINE_COUNT)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     let mut best: Option<(usize, &'a Template)> = None;
     for template in templates {
-        let Some(hits) = keyword_hits(template, &haystack) else {
+        let Some(hits) = keyword_hits(template, &haystack, &top) else {
             continue;
         };
         match best {
@@ -1186,7 +1339,7 @@ pub fn find_match<'a>(templates: &'a [Template], text: &str) -> Option<&'a Templ
     best.map(|(_, template)| template)
 }
 
-fn keyword_hits(template: &Template, haystack: &str) -> Option<usize> {
+fn keyword_hits(template: &Template, haystack: &str, top: &str) -> Option<usize> {
     let keywords: Vec<String> = template
         .classification
         .keywords
@@ -1197,11 +1350,21 @@ fn keyword_hits(template: &Template, haystack: &str) -> Option<usize> {
     if keywords.is_empty() {
         return None;
     }
-    if keywords.iter().all(|keyword| haystack.contains(keyword)) {
+    let source = if matches_at_top(template) { top } else { haystack };
+    if keywords.iter().all(|keyword| source.contains(keyword)) {
         Some(keywords.len())
     } else {
         None
     }
+}
+
+fn matches_at_top(template: &Template) -> bool {
+    template
+        .classification
+        .position
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|position| position.eq_ignore_ascii_case("top"))
 }
 
 fn normalize(text: &str) -> String {
@@ -1395,6 +1558,7 @@ mod tests {
                     .iter()
                     .map(|keyword| (*keyword).to_string())
                     .collect(),
+                position: None,
             },
             fields,
             output: Output {
@@ -1406,6 +1570,7 @@ mod tests {
             filehold: FileHold::default(),
             split: None,
             require_review,
+            paths: None,
         }
     }
 
@@ -1682,7 +1847,10 @@ mod tests {
         let template = Template {
             id: "swp".into(),
             name: "SWP".into(),
-            classification: Classification { keywords: vec![] },
+            classification: Classification {
+                keywords: vec![],
+                position: None,
+            },
             fields: vec![],
             output: Output {
                 output_type: "csv".into(),
@@ -1693,6 +1861,7 @@ mod tests {
             filehold: FileHold::default(),
             split: None,
             require_review: true,
+            paths: None,
         };
         let sidecar = ReviewSidecar {
             template_id: Some("swp".into()),
@@ -2004,5 +2173,135 @@ mod tests {
         assert_eq!(sanitize_swp_doc_name("a..b").as_deref(), Some("a.b"));
         assert_eq!(sanitize_swp_doc_name("..."), None);
         assert_eq!(sanitize_swp_doc_name("A:B*C").as_deref(), Some("ABC"));
+    }
+
+    fn training_template() -> Template {
+        let mut template = named_template(
+            "hr-trainingplan",
+            &["TRAINING PLAN"],
+            vec![swp_field(
+                "staff_id",
+                "Employee Label",
+                "numerals_next_line",
+                3,
+                4,
+            )],
+            true,
+        );
+        template.classification.position = Some("top".into());
+        template.output.rename = Some("{StaffID} - TP - {ddmmyy}.pdf".into());
+        template.paths = Some(TemplatePaths {
+            intake: "/mnt/fh/InPut/HR".into(),
+            review: "/mnt/fh/InPut/HR/Review".into(),
+            exceptions: "/mnt/fh/InPut/HR/Exceptions".into(),
+        });
+        template.filehold = FileHold {
+            folder_path: "Human Resources/Scanned Personnel Records/{StaffID}".into(),
+            schema_name: "HR".into(),
+            metadata_fields: vec![
+                FileHoldField {
+                    name: "Document Description".into(),
+                    value: "Training Plan".into(),
+                },
+                FileHoldField {
+                    name: "Employee Number".into(),
+                    value: "{StaffID}".into(),
+                },
+                FileHoldField {
+                    name: "Employee Name".into(),
+                    value: "{EmployeeName}".into(),
+                },
+                FileHoldField {
+                    name: "Work Area".into(),
+                    value: "{WorkArea}".into(),
+                },
+                FileHoldField {
+                    name: "Key Word Search".into(),
+                    value: "{filename}".into(),
+                },
+            ],
+        };
+        template
+    }
+
+    #[test]
+    fn training_plan_matches_only_the_top_and_keeps_its_own_intake() {
+        let training = training_template();
+        let text = "TRAINING PLAN\nEmployee Label\n12345\n3710\n";
+        let only = [training.clone()];
+        let hit = classify(&only, text, &[]).unwrap();
+        assert_eq!(hit.template.id, "hr-trainingplan");
+        let sidecar = ReviewSidecar::from_template(
+            &training,
+            text,
+            String::new(),
+            "plan.pdf",
+            "text-layer",
+            vec![],
+        );
+        assert_eq!(sidecar.fields["staff_id"].value.as_deref(), Some("3710"));
+        assert!(!routes_to_processed(&training, &sidecar));
+
+        let mut later = vec!["body line".to_string(); TOP_LINE_COUNT];
+        later.push("TRAINING PLAN".into());
+        assert!(classify(&[training.clone()], &later.join("\n"), &[]).is_none());
+
+        let share_intake = Path::new("/mnt/k_drive/Temp/TM-Scan/intake");
+        let share_review = Path::new("/mnt/k_drive/Temp/TM-Scan/review");
+        let share_exceptions = Path::new("/mnt/k_drive/Temp/TM-Scan/exceptions");
+        let templates = vec![accounts_template(), training.clone(), swp_template()];
+        let routes = intake_routes(&templates, share_intake, share_review, share_exceptions);
+        assert_eq!(routes.len(), 2);
+        let shared = select_templates(&templates, &routes[0].template_indexes);
+        assert_eq!(
+            shared.iter().map(|template| template.id.as_str()).collect::<Vec<_>>(),
+            vec!["AccountsAP", "swp"]
+        );
+        assert!(classify(&shared, text, &[]).is_none());
+        assert_eq!(routes[0].review, share_review);
+
+        let private_templates = select_templates(&templates, &routes[1].template_indexes);
+        assert_eq!(private_templates.len(), 1);
+        assert_eq!(private_templates[0].id, "hr-trainingplan");
+        assert_eq!(routes[1].intake, Path::new("/mnt/fh/InPut/HR"));
+        assert_eq!(routes[1].review, Path::new("/mnt/fh/InPut/HR/Review"));
+        assert_eq!(
+            routes[1].exceptions,
+            Path::new("/mnt/fh/InPut/HR/Exceptions")
+        );
+        assert!(classify(&private_templates, "SWPD: 20261207\n3710 DocID 469", &[]).is_none());
+        assert_eq!(
+            classify(&private_templates, "training   plan\nEmployee Label\n4130", &[])
+                .unwrap()
+                .template
+                .id,
+            "hr-trainingplan"
+        );
+
+        let mut named = note_sidecar(&[
+            ("staff_id", "3710"),
+            ("EmployeeName", "Ada Lovelace"),
+            ("WorkArea", "Workshop"),
+        ]);
+        named.template_id = Some("hr-trainingplan".into());
+        let day = today_ddmmyy();
+        let slashed = today_ddmmyyyy();
+        let parts: Vec<&str> = slashed.split('/').collect();
+        assert_eq!(day, format!("{}{}{}", parts[0], parts[1], &parts[2][2..]));
+        let stem = format!("3710 - TP - {day}");
+        let parts = prepare_filehold(&training, &named).unwrap();
+        assert_eq!(parts.schema_name, "HR");
+        assert_eq!(
+            parts.folder_path,
+            "Human Resources/Scanned Personnel Records/3710"
+        );
+        assert_eq!(parts.document_name, stem);
+        assert_eq!(parts.archive_name, format!("{stem}.pdf"));
+        let metadata = format!(
+            "{{\"Document Description\":\"Training Plan\",\"Employee Number\":3710,\"Employee Name\":\"Ada Lovelace\",\"Work Area\":\"Workshop\",\"Key Word Search\":\"{stem}\"}}"
+        );
+        assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
+        assert!(!metadata.contains("\"Work Area \""));
+        assert!(planned_archive_name(&training, &note_sidecar(&[])).is_none());
     }
 }

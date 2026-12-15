@@ -111,6 +111,23 @@ test('hasLookupFailure detects matched SWP with missing DB names and ignores res
     }),
     false
   );
+  assert.equal(
+    hasLookupFailure({
+      template_id: 'hr-trainingplan',
+      status: 'matched',
+      fieldList: [{ name: 'staff_id', value: '3710' }]
+    }),
+    true
+  );
+  const training = validateReviewFields({
+    templateId: 'hr-trainingplan',
+    fields: [
+      { name: 'staff_id', value: '3710', required: true },
+      { name: 'EmployeeName', value: 'Ada', required: false },
+      { name: 'WorkArea', value: 'Yard', required: false }
+    ]
+  });
+  assert.equal(training.blocking, false);
 });
 
 test('assignTemplateSidecar sets template_id, status matched_incomplete, initializes fields, and keeps OCR context', () => {
