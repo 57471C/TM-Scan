@@ -10,7 +10,13 @@ import {
   tableRow
 } from '$lib/access.js';
 import { activeShare } from '$lib/server/shareConfig.js';
-import { ShareError, approveDocument, deleteDocuments as removeDocuments, loadWorkspace } from '$lib/server/share.js';
+import {
+  ShareError,
+  approveDocument,
+  assignTemplateDocument,
+  deleteDocuments as removeDocuments,
+  loadWorkspace
+} from '$lib/server/share.js';
 import { readTemplateFlows } from '$lib/server/templateCatalog.js';
 import { adminStatus } from '$lib/server/admin.js';
 import { rustServerState } from '$lib/serverStatus.js';
@@ -55,6 +61,11 @@ function noticeFor(url, folder) {
     const failed = Number(url.searchParams.get('moveFailed') || '0');
     const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be moved.` : '';
     return `Moved ${stem}.pdf, ${stem}.json, and ${stem}.csv from review to processed.${extra}`;
+  }
+  const assignedName = safePdfName(url.searchParams.get('assigned') || '');
+  if (assignedName) {
+    const tpl = (url.searchParams.get('assignedTemplate') || '').trim();
+    return tpl ? `Assigned ${assignedName} to ${tpl} and moved to review.` : `Assigned ${assignedName} and moved to review.`;
   }
   const movedName = safePdfName(url.searchParams.get('moved') || '');
   if (!movedName) return null;
@@ -107,6 +118,7 @@ export async function load({ url, cookies }) {
     documents: workspace.documents.map(tableRow),
     selected: selected ? documentDetail(folder, selected) : null,
     flows,
+    assignableTemplates: flows.map((flow) => ({ id: flow.id, name: flow.name })),
     selectedFlow,
     notice: noticeFor(url, folder),
     serverState
@@ -190,6 +202,40 @@ export const actions = {
         action: 'deleteDocument',
         error: shareError ? cause.message : 'Could not delete this document',
         filename: safePdfName(filenames[0] || '') || ''
+      });
+    }
+  },
+
+  assignTemplate: async ({ request, cookies }) => {
+    const data = await request.formData();
+    const filename = String(data.get('filename') || '');
+    const templateId = String(data.get('templateId') || '');
+    try {
+      const user = await userFromCookies(cookies);
+      if (!user) {
+        return fail(401, { action: 'assignTemplate', error: 'Login required', filename: safePdfName(filename) || '' });
+      }
+      const result = await assignTemplateDocument({
+        root: await activeShare(),
+        filename,
+        templateId,
+        user
+      });
+      const params = new URLSearchParams({
+        folder: 'review',
+        doc: result.filename,
+        assigned: result.filename,
+        assignedTemplate: result.templateName
+      });
+      throw redirect(303, `/?${params.toString()}`);
+    } catch (cause) {
+      if (isRedirect(cause)) throw cause;
+      const shareError = cause instanceof ShareError || cause?.name === 'ShareError';
+      if (!shareError) console.error(cause);
+      return fail(shareError ? cause.status || 400 : 500, {
+        action: 'assignTemplate',
+        error: shareError ? cause.message : 'Could not assign template',
+        filename: safePdfName(filename) || ''
       });
     }
   }

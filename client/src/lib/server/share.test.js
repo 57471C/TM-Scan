@@ -7,6 +7,7 @@ import { canSeeDocument } from '../access.js';
 import {
   ShareError,
   approveDocument,
+  assignTemplateDocument,
   deleteDocument,
   deleteDocuments,
   loadWorkspace,
@@ -545,5 +546,55 @@ test('a FileHold share map reads input as intake and output as processed', async
     await assert.rejects(readFile(path.join(base, 'processed', 'swp.csv')));
   } finally {
     await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('assignTemplateDocument sets template and moves an exceptions pdf to review', async () => {
+  const root = await makeShare();
+  try {
+    await writeFile(path.join(root, 'exceptions', 'crooked.pdf'), '%PDF-1.4 crooked\n');
+    await writeFile(
+      path.join(root, 'exceptions', 'crooked.json'),
+      `${JSON.stringify(
+        {
+          template_id: null,
+          status: 'unmatched',
+          ocr_preview: 'crooked SWP text',
+          fields: {},
+          overall_confidence: 0,
+          source_file: 'crooked.pdf',
+          processed_at: '2026-12-15T00:00:00.000Z',
+          extraction_method: 'ocr'
+        },
+        null,
+        2
+      )}\n`
+    );
+
+    await assert.rejects(
+      assignTemplateDocument({ root, filename: 'crooked.pdf', templateId: 'swp', user: swpUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+
+    const moved = await assignTemplateDocument({
+      root,
+      filename: 'crooked.pdf',
+      templateId: 'swp',
+      user: admin,
+      now: new Date('2026-12-15T01:00:00.000Z')
+    });
+    assert.equal(moved.filename, 'crooked.pdf');
+    assert.equal(moved.templateId, 'swp');
+
+    await assert.rejects(readFile(path.join(root, 'exceptions', 'crooked.pdf')));
+    await assert.rejects(readFile(path.join(root, 'exceptions', 'crooked.json')));
+
+    const saved = JSON.parse(await readFile(path.join(root, 'review', 'crooked.json'), 'utf8'));
+    assert.equal(saved.template_id, 'swp');
+    assert.equal(saved.status, 'matched_incomplete');
+    assert.equal(saved.ocr_preview, 'crooked SWP text');
+    assert.deepEqual(Object.keys(saved.fields), ['swpd', 'doc_id', 'staff_id']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

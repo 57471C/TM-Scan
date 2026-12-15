@@ -8,7 +8,7 @@
 <div class="mx-auto flex w-full max-w-xl flex-col items-center" role="list" aria-label={label} data-flow-nodes>
   {#each nodes as node, index}
     <article
-      class="w-full rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-sm dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100"
+      class="w-full rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-sm dark:border-zinc-700/80 dark:bg-zinc-900 dark:text-zinc-100"
       role="listitem"
       data-node={node.kind}
       data-node-title={node.title}

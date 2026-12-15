@@ -193,7 +193,7 @@
       </p>
     {/if}
 
-    <div class="overflow-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
+    <div class="overflow-auto rounded-xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
       <table class="w-full min-w-[40rem] border-collapse text-sm" data-users-table>
         <thead class="type-table-head border-b border-zinc-200 bg-zinc-50/95 text-left text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400">
           <tr>
@@ -206,7 +206,7 @@
         <tbody>
           {#each data.users as user}
             {@const draft = drafts[user.username]}
-            <tr class="motion-surface border-t border-zinc-200 align-top hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900/60" data-user-row={user.username}>
+            <tr class="motion-surface border-t border-zinc-200 align-top hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-800/60" data-user-row={user.username}>
               <td class="px-3 py-3 font-medium text-zinc-900 dark:text-zinc-100" dir="auto">{user.username}</td>
               <td class="px-3 py-3">
                 {#if draft}
@@ -274,7 +274,7 @@
     </div>
 
     <form
-      class="space-y-4 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800"
+      class="space-y-4 rounded-xl border border-zinc-200 bg-white p-4 shadow-sm dark:border-zinc-800 dark:bg-zinc-900"
       data-add-user
       on:submit|preventDefault={addUser}
     >
@@ -336,7 +336,7 @@
 
     <dialog
       bind:this={deleteUserDialog}
-      class="admin-dialog w-[min(22rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-lg dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+      class="admin-dialog w-[min(22rem,calc(100%-2rem))] rounded-xl border border-zinc-200 bg-white p-4 text-zinc-900 shadow-2xl dark:border-zinc-600/80 dark:bg-zinc-800 dark:text-zinc-100"
       aria-labelledby="delete-user-title"
       data-delete-user-dialog
       on:close={() => (pendingDeleteUser = null)}
@@ -349,7 +349,7 @@
       </p>
       <div class="mt-4 flex justify-end gap-2">
         <button
-          class="motion-btn rounded-md border border-zinc-300 px-3 py-1.5 text-sm text-zinc-700 hover:border-zinc-500 hover:text-zinc-900 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:text-white"
+          class="motion-btn rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-700/50 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-700 dark:hover:text-white"
           type="button"
           data-delete-user-cancel
           on:click={closeRemove}
