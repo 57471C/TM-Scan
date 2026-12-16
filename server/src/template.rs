@@ -3251,6 +3251,16 @@ mod tests {
             planned_archive_name(&template, &coded).as_deref(),
             Some("17975654.pdf")
         );
+        let parts = prepare_filehold(&template, &coded).unwrap();
+        assert_eq!(parts.document_name, "17975654");
+        assert_eq!(parts.archive_name, "17975654.pdf");
+        let metadata = parts.metadata.unwrap();
+        assert!(!metadata.contains("Document Name"));
+        assert!(!metadata.contains("DocumentName"));
+        assert!(metadata.contains("\"Jobcard Number\":\"17975654\""));
+        assert!(metadata.contains("\"Part Code\":\"4AHTRA0980L\""));
+        assert!(metadata.contains("\"BatchNo\":\"\""));
+        assert!(metadata.contains("\"FileDate\":\""));
         let csv = render_output_csv(&template, &coded, "17975654.pdf").unwrap();
         let mut lines = csv.lines();
         assert_eq!(
@@ -3338,6 +3348,16 @@ Part Code: 4AHTRA0980L
         let document_name = format!("{}4AHTRA0980L", today_yyyymmdd());
         assert_eq!(sidecar.fields["document_name"].value.as_deref(), Some(document_name.as_str()));
         assert_eq!(planned_archive_name(&stock, &sidecar).as_deref(), Some(format!("{document_name}.pdf").as_str()));
+        let parts = prepare_filehold(&stock, &sidecar).unwrap();
+        assert_eq!(parts.document_name, document_name);
+        assert_eq!(parts.archive_name, format!("{document_name}.pdf"));
+        let metadata = parts.metadata.unwrap();
+        assert!(!metadata.contains("Document Name"));
+        assert!(!metadata.contains("DocumentName"));
+        assert!(metadata.contains("\"Jobcard Number\":\"\""));
+        assert!(metadata.contains("\"Part Code\":\"4AHTRA0980L\""));
+        assert!(metadata.contains("\"BatchNo\":\"12345678\""));
+        assert!(metadata.contains("\"FileDate\":\""));
 
         let csv = render_output_csv(&stock, &sidecar, "ignored.pdf").unwrap();
         let row = csv.lines().nth(1).unwrap();

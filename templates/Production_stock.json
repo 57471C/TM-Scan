@@ -64,7 +64,6 @@
     "folderPath": "a Triple M/Scanned Files/StockCounts",
     "schemaName": "ScanProduction",
     "metadataFields": [
-      {"name": "Document Name", "value": "{document_name}"},
       {"name": "Jobcard Number", "value": ""},
       {"name": "Part Code", "value": "{part_code}"},
       {"name": "BatchNo", "value": "{batch_no}"},

@@ -58,7 +58,6 @@
     "folderPath": "a Triple M/Scanned Files/Production",
     "schemaName": "ScanProduction",
     "metadataFields": [
-      {"name": "Document Name", "value": "{job_number}"},
       {"name": "Jobcard Number", "value": "{job_number}"},
       {"name": "Part Code", "value": "{part_code}"},
       {"name": "BatchNo", "value": ""},
