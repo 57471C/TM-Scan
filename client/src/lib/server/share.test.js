@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -599,6 +599,83 @@ test('assignTemplateDocument sets template and moves an exceptions pdf to review
     assert.deepEqual(Object.keys(saved.fields), ['swpd', 'doc_id', 'staff_id']);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('assignTemplateDocument replaces a missing, empty, or unreadable sidecar', async () => {
+  const root = await makeShare();
+  const review = await mkdtemp(path.join(tmpdir(), 'tm-scan-assign-review-'));
+  const locked = path.join(root, 'exceptions', 'locked.json');
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'swp.json'),
+      `${JSON.stringify({ ...swpTemplate, paths: { review } }, null, 2)}\n`
+    );
+    const cases = [
+      ['missing.pdf', null],
+      ['blank.pdf', ''],
+      ['spaces.pdf', '  \n'],
+      ['empty.pdf', '{}\n'],
+      ['bad.pdf', '{'],
+      ['locked.pdf', 'not-json']
+    ];
+    for (const [filename, body] of cases) {
+      await writeFile(path.join(root, 'exceptions', filename), `%PDF-${filename.slice(0, -4)}\n`);
+      if (body != null) {
+        await writeFile(path.join(root, 'exceptions', filename.replace(/\.pdf$/i, '.json')), body);
+      }
+    }
+    await chmod(locked, 0);
+
+    const listed = await loadWorkspace(root, 'exceptions', admin);
+    const status = Object.fromEntries(listed.documents.map((doc) => [doc.filename, doc.status]));
+    assert.equal(status['missing.pdf'], 'no sidecar');
+    assert.equal(status['blank.pdf'], 'invalid sidecar');
+    assert.equal(status['spaces.pdf'], 'invalid sidecar');
+    assert.equal(status['empty.pdf'], 'unknown');
+    assert.equal(status['bad.pdf'], 'invalid sidecar');
+    assert.equal(status['locked.pdf'], 'unreadable sidecar');
+
+    await assert.rejects(
+      assignTemplateDocument({ root, filename: 'missing.pdf', templateId: 'swp', user: swpUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+
+    const now = new Date('2026-12-16T03:00:00.000Z');
+    for (const [filename] of cases) {
+      const moved = await assignTemplateDocument({
+        root,
+        filename,
+        templateId: 'swp',
+        user: admin,
+        now
+      });
+      assert.equal(moved.filename, filename);
+      assert.equal(moved.templateId, 'swp');
+      const saved = JSON.parse(await readFile(path.join(review, filename.replace(/\.pdf$/i, '.json')), 'utf8'));
+      assert.equal(saved.template_id, 'swp');
+      assert.equal(saved.status, 'matched');
+      assert.equal(saved.source_file, filename);
+      assert.equal(saved.processed_at, now.toISOString());
+      assert.equal(saved.ocr_preview, '');
+      assert.deepEqual(saved.ocr_boxes, []);
+      assert.equal(saved.overall_confidence, 0);
+      assert.deepEqual(saved.fields.swpd, { value: null, confidence: 0 });
+      assert.deepEqual(saved.fields.doc_id, { value: null, confidence: 0 });
+      assert.deepEqual(saved.fields.staff_id, { value: null, confidence: 0 });
+      assert.equal(await readFile(path.join(review, filename), 'utf8'), `%PDF-${filename.slice(0, -4)}\n`);
+      await assert.rejects(readFile(path.join(root, 'exceptions', filename)));
+      await assert.rejects(readFile(path.join(root, 'exceptions', filename.replace(/\.pdf$/i, '.json'))));
+      await assert.rejects(readFile(path.join(root, 'review', filename)));
+    }
+  } finally {
+    try {
+      await chmod(locked, 0o644);
+    } catch {
+      // The locked sidecar was already removed.
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(review, { recursive: true, force: true });
   }
 });
 

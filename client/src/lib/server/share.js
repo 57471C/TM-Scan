@@ -389,7 +389,32 @@ export async function approveDocument({ root, filename, edits, user, now = new D
 }
 
 /**
- * Assign a template to an exceptions PDF and move it and its sidecar into review.
+ * A missing, empty, invalid, or unreadable sidecar is replaced rather than edited.
+ * @param {{ state?: string, sidecar?: unknown }} read
+ */
+function sidecarNeedsReplacement(read) {
+  if (!read || read.state !== 'ok') return true;
+  const sidecar = read.sidecar;
+  if (!sidecar || typeof sidecar !== 'object' || Array.isArray(sidecar)) return true;
+  return Object.keys(sidecar).length === 0;
+}
+
+/**
+ * New sidecar for an exceptions PDF that had nothing usable to keep.
+ * @param {{ id: string, sourceId?: string, fields?: { name: string }[] }} template
+ * @param {string} filename
+ * @param {string} processedAt
+ */
+function freshAssignedSidecar(template, filename, processedAt) {
+  return {
+    ...assignTemplateSidecar({}, template, filename, processedAt),
+    status: 'matched'
+  };
+}
+
+/**
+ * Assign a template to an exceptions PDF and move it into that template's review folder.
+ * A missing, empty, invalid, or unreadable sidecar is replaced with a new matched sidecar.
  * @param {{ root: string | Record<string, string>, filename: string, templateId: string, user: { username: string, templates?: string[] }, now?: Date }} input
  */
 export async function assignTemplateDocument({ root, filename, templateId, user, now = new Date() }) {
@@ -407,9 +432,6 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
 
   const srcJson = sidecarPath(srcPdf);
   const read = await readSidecar(srcJson);
-  if (read.state === 'invalid' || read.state === 'unreadable') {
-    throw new ShareError('Sidecar JSON could not be read');
-  }
 
   const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, 'exceptions')) throw new ShareError('Document not found', 404);
@@ -422,7 +444,9 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     throw new ShareError('Template access denied', 403);
   }
 
-  const updated = assignTemplateSidecar(read.sidecar, template, name, now.toISOString());
+  const updated = sidecarNeedsReplacement(read)
+    ? freshAssignedSidecar(template, name, now.toISOString())
+    : assignTemplateSidecar(read.sidecar, template, name, now.toISOString());
 
   const reviewDir = template.reviewDir || folderDirectory(root, 'review');
   const destPdf = fileInDirectory(reviewDir, name);
@@ -432,15 +456,24 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     throw new ShareError(`${name} is already in review`);
   }
 
-  const originalRaw = read.raw;
+  const hadSidecar = read.state !== 'missing';
+  const preserveSourceSidecar = read.state === 'unreadable';
+  const originalRaw = preserveSourceSidecar ? null : read.raw;
   await mkdir(path.dirname(destPdf), { recursive: true });
   try {
     await moveFile(srcPdf, destPdf);
     await writeFile(destJson, `${JSON.stringify(updated, null, 2)}\n`);
-    if (originalRaw != null && srcJson !== destJson) await unlink(srcJson);
+    if (hadSidecar && srcJson !== destJson) {
+      try {
+        await unlink(srcJson);
+      } catch (error) {
+        if (error.code !== 'ENOENT' && preserveSourceSidecar) console.error(error);
+        else if (error.code !== 'ENOENT') throw error;
+      }
+    }
   } catch (error) {
     try {
-      await rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw });
+      await rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw, preserveSourceSidecar });
     } catch (rollbackError) {
       console.error(rollbackError);
     }
@@ -1082,10 +1115,10 @@ async function moveEntry(from, to) {
 /**
  * @param {{ srcPdf: string, destPdf: string, srcJson: string, destJson: string, originalRaw: string | null }} paths
  */
-async function rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw }) {
+async function rollback({ srcPdf, destPdf, srcJson, destJson, originalRaw, preserveSourceSidecar = false }) {
   if (await exists(destPdf)) await moveFile(destPdf, srcPdf);
   if (originalRaw != null) await writeFile(srcJson, originalRaw);
-  else if (await exists(srcJson)) await unlink(srcJson);
+  else if (!preserveSourceSidecar && (await exists(srcJson))) await unlink(srcJson);
   if (await exists(destJson)) await unlink(destJson);
 }
 
