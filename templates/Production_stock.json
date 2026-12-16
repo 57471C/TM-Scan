@@ -1,0 +1,74 @@
+{
+  "id": "Production_stock",
+  "name": "Stock Counts / Adjustments",
+  "classification": {
+    "keywords": [
+      "Stock Update List",
+      "Stock Adjustment List",
+      "Stock Count Cycle Check",
+      "Batch No:"
+    ],
+    "match": "any",
+    "priority": 1
+  },
+  "split": null,
+  "require_review": false,
+  "confidence_threshold": 0.5,
+  "paths": {
+    "intake": "/mnt/fh/InPut/Production",
+    "review": "/mnt/fh/InPut/Production/Review",
+    "exceptions": "/mnt/fh/InPut/Production/Exceptions",
+    "outbound": "/mnt/fh/OutPut/Production"
+  },
+  "fields": [
+    {
+      "name": "batch_no",
+      "anchor": "Batch No:",
+      "extract": "numerals",
+      "min_digits": 6,
+      "max_digits": 8,
+      "direction": "right",
+      "required": true
+    }
+  ],
+  "output": {
+    "type": "csv",
+    "rename": "{document_name}.pdf",
+    "csv": {
+      "expand_filename": false,
+      "columns": [
+        "ImportType",
+        "ImportFileName",
+        "DocumentSchema",
+        "Document Name",
+        "Jobcard Number",
+        "Part Code",
+        "BatchNo",
+        "FileDate",
+        "Auto-filing Destination"
+      ],
+      "values": [
+        "Document",
+        "\\\\filehold\\TMScanned\\output\\StockCounts\\{PDFfilename}",
+        "ScanProduction",
+        "{document_name}",
+        "",
+        "{part_code}",
+        "{batch_no}",
+        "{file_date}",
+        "a Triple M/Scanned Files/StockCounts/"
+      ]
+    }
+  },
+  "filehold": {
+    "folderPath": "a Triple M/Scanned Files/StockCounts",
+    "schemaName": "ScanProduction",
+    "metadataFields": [
+      {"name": "Document Name", "value": "{document_name}"},
+      {"name": "Jobcard Number", "value": ""},
+      {"name": "Part Code", "value": "{part_code}"},
+      {"name": "BatchNo", "value": "{batch_no}"},
+      {"name": "FileDate", "value": "{file_date}"}
+    ]
+  }
+}

@@ -4,11 +4,13 @@
 //! digits). A leading or trailing punctuation mark on that token is ignored.
 //! Only when no barcode is present does the `AccountsAP` keyword match.
 //! Other templates match when the OCR text contains every classification
-//! keyword. Whitespace and case are ignored. A template with
-//! `classification.position` of `top` looks only at the first lines, so a
-//! later page cannot match it. If several of those templates match, the one
-//! with the most keywords wins. If nothing matches, the SWP template still
-//! matches a bare `SWPD` token, without the colon in its listed keyword.
+//! keyword, unless `classification.match` is `any`. Whitespace and case are
+//! ignored. A template with `classification.position` of `top` looks only at
+//! the first lines, so a later page cannot match it. If several templates
+//! match, the higher `classification.priority` wins. At the same priority,
+//! the one with the most keyword hits wins, and a tie keeps the earlier
+//! template. If nothing matches, the SWP template still matches a bare
+//! `SWPD` token, without the colon in its listed keyword.
 //! Templates with their own intake, review, and exceptions paths are left
 //! out of the share intake. An absolute outbound path is where that route's
 //! accepted PDFs wait for FileHold.
@@ -56,6 +58,9 @@ pub struct Classification {
     /// `any` matches when one keyword is present. Absent means every keyword.
     #[serde(default, rename = "match")]
     pub match_mode: Option<String>,
+    /// Higher values are tried ahead of a template with more keyword hits.
+    #[serde(default)]
+    pub priority: i32,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -166,6 +171,13 @@ pub struct CsvOutput {
     pub columns: Vec<String>,
     #[serde(default)]
     pub values: Vec<String>,
+    /// Absent means `{PDFfilename}` is replaced with the PDF file name.
+    #[serde(default = "csv_expand_filename_default")]
+    pub expand_filename: bool,
+}
+
+fn csv_expand_filename_default() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -256,7 +268,7 @@ impl ReviewSidecar {
                     .unwrap_or(true)
         });
         let overall_confidence = average_confidence(&fields);
-        Self {
+        let mut sidecar = Self {
             template_id: Some(template.id.clone()),
             status: if incomplete {
                 "matched_incomplete"
@@ -276,7 +288,11 @@ impl ReviewSidecar {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+        };
+        if template.id == "Production_stock" {
+            apply_stock_document(&mut sidecar, text);
         }
+        sidecar
     }
 }
 
@@ -399,6 +415,13 @@ fn today_parts() -> (i64, u32, u32) {
 fn today_ddmmyyyy() -> String {
     let (year, month, day) = today_parts();
     format!("{day:02}/{month:02}/{year:04}")
+}
+
+/// Today's UTC date as `yyyymmdd`. Stock document names use this.
+/// `{yyyymmdd}` in a template string is still the SWP sticker date.
+fn today_yyyymmdd() -> String {
+    let (year, month, day) = today_parts();
+    format!("{year:04}{month:02}{day:02}")
 }
 
 /// Today's UTC date as `dd-MM-yyyy`. AccountsAP FileDate uses this, not the sticker.
@@ -897,7 +920,8 @@ pub(crate) fn planned_archive_name(template: &Template, sidecar: &ReviewSidecar)
     Some(new_name)
 }
 
-/// Header plus one data row. `{PDFfilename}` is the PDF's current file name.
+/// Header plus one data row. `{PDFfilename}` is the PDF's current file name
+/// unless the template sets `expand_filename` to false.
 /// Returns nothing when the template has no CSV, or the columns and values differ in length.
 pub(crate) fn render_output_csv(
     template: &Template,
@@ -913,15 +937,31 @@ pub(crate) fn render_output_csv(
     let row = csv
         .values
         .iter()
-        .map(|value| csv_cell(&expand_csv_value(value, sidecar, pdf_filename)))
+        .map(|value| {
+            csv_cell(&expand_csv_value(
+                value,
+                sidecar,
+                pdf_filename,
+                csv.expand_filename,
+            ))
+        })
         .collect::<Vec<_>>()
         .join(",");
     lines.push(row);
     Some(format!("{}\n", lines.join("\n")))
 }
 
-fn expand_csv_value(value: &str, sidecar: &ReviewSidecar, pdf_filename: &str) -> String {
-    expand_output_value(&value.replace("{PDFfilename}", pdf_filename), sidecar)
+fn expand_csv_value(
+    value: &str,
+    sidecar: &ReviewSidecar,
+    pdf_filename: &str,
+    expand_filename: bool,
+) -> String {
+    if expand_filename {
+        expand_output_value(&value.replace("{PDFfilename}", pdf_filename), sidecar)
+    } else {
+        expand_output_value(value, sidecar)
+    }
 }
 
 fn csv_cell(value: &str) -> String {
@@ -1057,6 +1097,104 @@ pub(crate) fn apply_swp_lookup(
     }
     sidecar.status = status;
     sidecar.overall_confidence = confidence;
+}
+
+/// Stock part code and document name are read from the page. They are notes:
+/// an empty part code must not drop confidence below the auto-process threshold.
+/// `{yyyymmdd}` here is today's UTC date, not the SWP sticker token.
+fn apply_stock_document(sidecar: &mut ReviewSidecar, text: &str) {
+    let status = sidecar.status.clone();
+    let confidence = sidecar.overall_confidence;
+    let part_code = extract_stock_part_code(text);
+    let batch_no = field_text(sidecar, "batch_no").map(str::to_string);
+    let part_present = part_code.is_some();
+    sidecar.fields.insert(
+        "part_code".to_string(),
+        ExtractedField {
+            value: part_code.clone(),
+            confidence: if part_present { 1.0 } else { 0.0 },
+        },
+    );
+    let suffix = part_code.or(batch_no);
+    if let Some(suffix) = suffix.filter(|value| !value.is_empty()) {
+        sidecar.fields.insert(
+            "document_name".to_string(),
+            ExtractedField {
+                value: Some(format!("{}{suffix}", today_yyyymmdd())),
+                confidence: 1.0,
+            },
+        );
+    }
+    sidecar.status = status;
+    sidecar.overall_confidence = confidence;
+}
+
+/// A part code on a stock page. A labelled code wins. Otherwise the first
+/// digit-led token that also contains a letter. The batch number is digits only.
+fn extract_stock_part_code(text: &str) -> Option<String> {
+    for anchor in ["Part Code", "Part Number", "Part No", "Part:"] {
+        if let Some(end) = find_anchor_end(text, anchor) {
+            if let Some(code) = next_stock_part_token(&text[end..]) {
+                return Some(code);
+            }
+        }
+    }
+    text.split_whitespace().find_map(stock_part_token)
+}
+
+fn next_stock_part_token(text: &str) -> Option<String> {
+    let rest = text.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || (ch.is_ascii_punctuation() && ch != '-' && ch != '_')
+    });
+    rest.split_whitespace().next().and_then(stock_part_token)
+}
+
+fn stock_part_token(raw: &str) -> Option<String> {
+    let token = raw.trim_matches(|ch: char| !is_part_char(ch));
+    if is_stock_part_code(token) {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_part_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
+}
+
+fn is_stock_part_code(token: &str) -> bool {
+    let chars: Vec<char> = token.chars().collect();
+    if !(2..=40).contains(&chars.len()) {
+        return false;
+    }
+    if !chars[0].is_ascii_digit() {
+        return false;
+    }
+    if !chars.iter().copied().any(|ch| ch.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !chars.iter().copied().all(is_part_char) {
+        return false;
+    }
+    !is_quantity_or_ordinal(token)
+}
+
+fn is_quantity_or_ordinal(token: &str) -> bool {
+    let split = token
+        .bytes()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(token.len());
+    if split == 0 || split == token.len() {
+        return false;
+    }
+    let suffix = &token[split..];
+    if !suffix.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        return false;
+    }
+    matches!(
+        suffix.to_ascii_lowercase().as_str(),
+        "pc" | "pcs" | "kg" | "ea" | "mm" | "m" | "g" | "box" | "qty" | "st" | "nd" | "rd" | "th"
+    )
 }
 
 /// Part code from a lookup. An empty value stays blank and does not change match status.
@@ -1687,17 +1825,20 @@ pub fn find_match<'a>(templates: &'a [Template], text: &str) -> Option<&'a Templ
             .collect::<Vec<_>>()
             .join("\n"),
     );
-    let mut best: Option<(usize, &'a Template)> = None;
+    let mut best: Option<(i32, usize, &'a Template)> = None;
     for template in templates {
         let Some(hits) = keyword_hits(template, &haystack, &top) else {
             continue;
         };
+        let priority = template.classification.priority;
         match best {
-            Some((best_hits, _)) if hits <= best_hits => {}
-            _ => best = Some((hits, template)),
+            Some((best_priority, best_hits, _))
+                if priority < best_priority
+                    || (priority == best_priority && hits <= best_hits) => {}
+            _ => best = Some((priority, hits, template)),
         }
     }
-    best.map(|(_, template)| template)
+    best.map(|(_, _, template)| template)
 }
 
 fn keyword_hits(template: &Template, haystack: &str, top: &str) -> Option<usize> {
@@ -2109,6 +2250,7 @@ mod tests {
                     .collect(),
                 position: None,
                 match_mode: None,
+                priority: 0,
             },
             fields,
             output: Output {
@@ -2405,6 +2547,7 @@ mod tests {
                 keywords: vec![],
                 position: None,
                 match_mode: None,
+                priority: 0,
             },
             fields: vec![],
             output: Output {
@@ -3123,5 +3266,112 @@ mod tests {
         assert!(!row.contains("{PDFfilename}"));
         let blank_csv = render_output_csv(&template, &blank, "17975654.pdf").unwrap();
         assert!(blank_csv.contains(",17975654,,"));
+    }
+
+    fn load_repo_template(name: &str) -> Template {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates").join(name);
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn production_stock_matches_before_a_job_card_and_keeps_the_filename_token() {
+        let stock = load_repo_template("Production_stock.json");
+        let job = load_repo_template("production-jobcard.json");
+        assert_eq!(stock.id, "Production_stock");
+        assert_eq!(stock.name, "Stock Counts / Adjustments");
+        assert!(!stock.require_review);
+        assert!(stock.split.is_none());
+        assert_eq!(stock.classification.priority, 1);
+        assert!(stock.classification.match_mode.as_deref() == Some("any"));
+        assert!(!stock.output.csv.as_ref().unwrap().expand_filename);
+        assert_eq!(
+            stock.filehold.folder_path,
+            "a Triple M/Scanned Files/StockCounts"
+        );
+        assert_eq!(stock.filehold.schema_name, "ScanProduction");
+        assert_eq!(
+            stock.paths.as_ref().unwrap().intake,
+            job.paths.as_ref().unwrap().intake
+        );
+
+        let loaded = load_templates(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates").as_path()).unwrap();
+        let stock_index = loaded.iter().position(|template| template.id == "Production_stock").unwrap();
+        let job_index = loaded.iter().position(|template| template.id == "production-jobcard").unwrap();
+        assert!(stock_index < job_index);
+
+        let mixed = "\
+Stock Update List
+Job Number 17975654
+JobNo 17975654
+Batch No: 12345678
+Part Code: 4AHTRA0980L
+";
+        assert_eq!(
+            classify(&[job.clone(), stock.clone()], mixed, &[]).unwrap().template.id,
+            "Production_stock"
+        );
+        assert_eq!(
+            classify(&[stock.clone(), job.clone()], "Job Number 17975654", &[]).unwrap().template.id,
+            "production-jobcard"
+        );
+        for label in [
+            "Stock Update List",
+            "Stock Adjustment List",
+            "Stock Count Cycle Check",
+            "Batch No:",
+        ] {
+            assert_eq!(
+                classify(&[job.clone(), stock.clone()], label, &[]).unwrap().template.id,
+                "Production_stock",
+                "{label}"
+            );
+        }
+        assert!(classify(&[stock.clone()], "Safe Work Procedure", &[]).is_none());
+
+        let sidecar = ReviewSidecar::from_template(&stock, mixed, String::new(), "1.pdf", "ocr", vec![]);
+        assert_eq!(sidecar.fields["batch_no"].value.as_deref(), Some("12345678"));
+        assert_eq!(sidecar.fields["part_code"].value.as_deref(), Some("4AHTRA0980L"));
+        assert_eq!(sidecar.status, "matched");
+        assert!((sidecar.overall_confidence - 1.0).abs() < f64::EPSILON);
+        assert!(routes_to_processed(&stock, &sidecar));
+        let document_name = format!("{}4AHTRA0980L", today_yyyymmdd());
+        assert_eq!(sidecar.fields["document_name"].value.as_deref(), Some(document_name.as_str()));
+        assert_eq!(planned_archive_name(&stock, &sidecar).as_deref(), Some(format!("{document_name}.pdf").as_str()));
+
+        let csv = render_output_csv(&stock, &sidecar, "ignored.pdf").unwrap();
+        let row = csv.lines().nth(1).unwrap();
+        let file_date = today_dd_mm_yyyy();
+        assert_eq!(
+            row,
+            format!(
+                r"Document,\\filehold\TMScanned\output\StockCounts\{{PDFfilename}},ScanProduction,{document_name},,4AHTRA0980L,12345678,{file_date},a Triple M/Scanned Files/StockCounts/"
+            )
+        );
+        assert!(row.contains("{PDFfilename}"));
+        assert!(!row.contains("ignored.pdf"));
+
+        let batch_only = "Batch No: 654321";
+        let batch_sidecar = ReviewSidecar::from_template(&stock, batch_only, String::new(), "2.pdf", "ocr", vec![]);
+        assert_eq!(batch_sidecar.fields["part_code"].value, None);
+        assert_eq!(batch_sidecar.status, "matched");
+        assert!(routes_to_processed(&stock, &batch_sidecar));
+        assert_eq!(
+            batch_sidecar.fields["document_name"].value.as_deref(),
+            Some(format!("{}654321", today_yyyymmdd()).as_str())
+        );
+        let batch_row = render_output_csv(&stock, &batch_sidecar, "ignored.pdf").unwrap();
+        assert!(batch_row.contains(&format!(",{}654321,,,654321,", today_yyyymmdd())));
+
+        let noisy = "Batch No: 12345678\n350pcs 1st 10th\nBAYFORD-500560\n4AHTRA0980L";
+        let noisy_sidecar = ReviewSidecar::from_template(&stock, noisy, String::new(), "3.pdf", "ocr", vec![]);
+        assert_eq!(noisy_sidecar.fields["part_code"].value.as_deref(), Some("4AHTRA0980L"));
+
+        for text in ["Batch No: 12345", "Batch No: 123456789"] {
+            let sidecar = ReviewSidecar::from_template(&stock, text, String::new(), "4.pdf", "ocr", vec![]);
+            assert!(sidecar.fields["batch_no"].value.is_none(), "{text}");
+            assert_eq!(sidecar.status, "matched_incomplete");
+            assert!(!routes_to_processed(&stock, &sidecar));
+            assert!(planned_archive_name(&stock, &sidecar).is_none());
+        }
     }
 }

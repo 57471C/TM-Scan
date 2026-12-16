@@ -408,6 +408,8 @@ async fn process_pdf(
         } else if template.id == "production-jobcard" {
             swp_api::enrich_production_sidecar(&mut sidecar).await;
         }
+        // Production_stock reads part_code and document_name from the page in
+        // from_template. It does not call the Vision API.
     }
 
     tracing::info!(
