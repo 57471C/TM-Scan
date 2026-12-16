@@ -3259,7 +3259,7 @@ mod tests {
         assert!(!metadata.contains("DocumentName"));
         assert!(metadata.contains("\"Jobcard Number\":\"17975654\""));
         assert!(metadata.contains("\"Part Code\":\"4AHTRA0980L\""));
-        assert!(metadata.contains("\"BatchNo\":\"\""));
+        assert!(!metadata.contains("BatchNo"));
         assert!(metadata.contains("\"FileDate\":\""));
         let csv = render_output_csv(&template, &coded, "17975654.pdf").unwrap();
         let mut lines = csv.lines();
@@ -3356,7 +3356,7 @@ Part Code: 4AHTRA0980L
         assert!(!metadata.contains("DocumentName"));
         assert!(metadata.contains("\"Jobcard Number\":\"\""));
         assert!(metadata.contains("\"Part Code\":\"4AHTRA0980L\""));
-        assert!(metadata.contains("\"BatchNo\":\"12345678\""));
+        assert!(!metadata.contains("BatchNo"));
         assert!(metadata.contains("\"FileDate\":\""));
 
         let csv = render_output_csv(&stock, &sidecar, "ignored.pdf").unwrap();

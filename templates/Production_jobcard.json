@@ -60,7 +60,6 @@
     "metadataFields": [
       {"name": "Jobcard Number", "value": "{job_number}"},
       {"name": "Part Code", "value": "{part_code}"},
-      {"name": "BatchNo", "value": ""},
       {"name": "FileDate", "value": "{file_date}"}
     ]
   }
