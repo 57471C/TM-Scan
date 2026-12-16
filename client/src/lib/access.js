@@ -334,6 +334,23 @@ export function approveHref({ moved, queued, next, original }) {
   return `/?${params.toString()}`;
 }
 
+/**
+ * Exceptions URL after a successful assign. `next` is the following queue row.
+ * @param {{ assigned: string, templateId?: string, next?: string | null }} input
+ */
+export function assignHref({ assigned, templateId, next }) {
+  const params = new URLSearchParams({
+    folder: 'exceptions',
+    assigned: String(assigned || '')
+  });
+  const template = String(templateId || '').trim();
+  if (template) params.set('assignedTemplate', template);
+  const nextName = safePdfName(next || '');
+  const assignedName = safePdfName(assigned || '');
+  if (nextName && nextName !== assignedName) params.set('doc', nextName);
+  return `/?${params.toString()}`;
+}
+
 /** Sidebar folders. Templates and Archive are admin-only. */
 export function visibleFolders(folders, admin) {
   return (folders || []).filter((folder) => (folder.id !== 'templates' && folder.id !== 'archive') || admin);

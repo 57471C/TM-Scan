@@ -3,6 +3,7 @@ import {
   FOLDERS,
   accessLabel,
   approveHref,
+  assignHref,
   documentDetail,
   isAdmin,
   possiblyBlankDocument,
@@ -254,13 +255,15 @@ export const actions = {
         templateId,
         user
       });
-      const params = new URLSearchParams({
-        folder: 'review',
-        doc: result.filename,
-        assigned: result.filename,
-        assignedTemplate: result.templateId
-      });
-      throw redirect(303, `/?${params.toString()}`);
+      const next = safePdfName(String(data.get('next') || ''));
+      throw redirect(
+        303,
+        assignHref({
+          assigned: result.filename,
+          templateId: result.templateId,
+          next
+        })
+      );
     } catch (cause) {
       if (isRedirect(cause)) throw cause;
       const shareError = cause instanceof ShareError || cause?.name === 'ShareError';

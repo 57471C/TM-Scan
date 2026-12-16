@@ -1836,6 +1836,7 @@
                       }}
                     >
                       <input type="hidden" name="filename" value={data.selected.filename} />
+                      <input type="hidden" name="next" value={nextDoc?.filename || ''} />
                       <label class="block text-xs font-medium text-zinc-700 dark:text-zinc-300" for="assign-template-select">
                         Match document template
                         <select

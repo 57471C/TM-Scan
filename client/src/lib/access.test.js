@@ -21,6 +21,7 @@ import {
   fileholdRetryStatus,
   tableRow,
   approveHref,
+  assignHref,
   nextQueueFilename,
   templateFlowHref,
   visibleFolders,
@@ -347,6 +348,18 @@ test('approve advances to the next queue row and clears the last one', () => {
   assert.equal(cleared.searchParams.get('doc'), null);
   assert.equal(cleared.searchParams.get('queued'), '0');
   assert.equal(new URL(approveHref({ moved: 'a.pdf', queued: false, next: 'a.pdf', original: 'a.pdf' }), 'http://local').searchParams.get('doc'), null);
+});
+
+test('assign stays in exceptions and opens the next row', () => {
+  const advanced = new URL(assignHref({ assigned: 'a.pdf', templateId: 'WHS_SWP', next: 'b.pdf' }), 'http://local');
+  assert.equal(advanced.searchParams.get('folder'), 'exceptions');
+  assert.equal(advanced.searchParams.get('doc'), 'b.pdf');
+  assert.equal(advanced.searchParams.get('assigned'), 'a.pdf');
+  assert.equal(advanced.searchParams.get('assignedTemplate'), 'WHS_SWP');
+  const cleared = new URL(assignHref({ assigned: 'c.pdf', templateId: 'Accounts_AccountsAP', next: '' }), 'http://local');
+  assert.equal(cleared.searchParams.get('folder'), 'exceptions');
+  assert.equal(cleared.searchParams.get('doc'), null);
+  assert.equal(new URL(assignHref({ assigned: 'a.pdf', templateId: 'swp', next: 'a.pdf' }), 'http://local').searchParams.get('doc'), null);
 });
 
 test('workspace links keep the folder and document', () => {
