@@ -7,6 +7,7 @@
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { fieldStyle } from '$lib/highlight.js';
+  import { nextSort, readQueueSort, sortDocuments } from '$lib/queueSort.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
   import {
@@ -94,6 +95,7 @@
     maximumFractionDigits: 1
   });
   const PAGE_SIZE = 100;
+  const QUEUE_SORT_KEY = 'tm-scan-queue-sort';
   const RIGHT_ALIGN_COLUMNS = new Set(['staff_id', 'doc_id', 'swpd', 'processed_at']);
 
   let submitting = false;
@@ -136,6 +138,8 @@
   /** Epoch captured when a field is focused, so a blur caused by opening another document does not look up. */
   let focusEpoch = 0;
   let pageIndex = 0;
+  let sortColumn = '';
+  let sortDirection = '';
   let lastListKey = '';
   let visibleNotice = '';
   let lastNoticeValue = '';
@@ -583,6 +587,37 @@
     return filename.replace(/\.pdf$/i, '');
   }
 
+  function cycleSort(column) {
+    const next = nextSort({ column: sortColumn, direction: sortDirection }, column);
+    sortColumn = next.column;
+    sortDirection = next.direction;
+    writeSession(QUEUE_SORT_KEY, sortColumn ? { column: sortColumn, direction: sortDirection } : null);
+    pageIndex = 0;
+  }
+
+  function sortTitle(column) {
+    const label = COLUMN_LABELS[column] || column;
+    if (sortColumn !== column) return `Sort by ${label}`;
+    return sortDirection === 'asc' ? `${label}, sorted ascending` : `${label}, sorted descending`;
+  }
+
+  function readSession(key) {
+    try {
+      return JSON.parse(sessionStorage.getItem(key) || 'null');
+    } catch {
+      return null;
+    }
+  }
+
+  function writeSession(key, value) {
+    try {
+      if (!value) sessionStorage.removeItem(key);
+      else sessionStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      /* Storage can be blocked. The sort still applies for this visit. */
+    }
+  }
+
   function readStored(key) {
     try {
       return JSON.parse(localStorage.getItem(key) || 'null');
@@ -867,13 +902,18 @@
       : '';
   $: fileholdError = approveError || storedFileHoldError;
   $: selectedRetry = data.folder === 'processed' ? fileholdRetryStatus(data.selected) : { state: '', label: '', attempts: 0, cap: 5 };
+  $: sortedDocuments = sortDocuments(
+    data.documents || [],
+    { column: sortColumn, direction: sortDirection },
+    (doc) => statusLabel(rowStatus(doc))
+  );
   $: selectedIndex = data.selected
-    ? (data.documents || []).findIndex((doc) => doc.filename === data.selected?.filename)
+    ? sortedDocuments.findIndex((doc) => doc.filename === data.selected?.filename)
     : -1;
-  $: prevDoc = selectedIndex > 0 ? data.documents[selectedIndex - 1] : null;
+  $: prevDoc = selectedIndex > 0 ? sortedDocuments[selectedIndex - 1] : null;
   $: nextDoc =
-    selectedIndex >= 0 && selectedIndex < (data.documents || []).length - 1
-      ? data.documents[selectedIndex + 1]
+    selectedIndex >= 0 && selectedIndex < sortedDocuments.length - 1
+      ? sortedDocuments[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
   $: reviewFields = reviewFormFields(data.selected?.template_id, data.selected?.fields);
@@ -900,7 +940,7 @@
   }
   $: assignError = form?.action === 'assignTemplate' && form.filename === data.selected?.filename ? form.error : '';
   $: listKey = data.folder;
-  $: totalPages = Math.max(1, Math.ceil((data.documents || []).length / PAGE_SIZE));
+  $: totalPages = Math.max(1, Math.ceil(sortedDocuments.length / PAGE_SIZE));
   $: if (listKey !== lastListKey) {
     lastListKey = listKey;
     pageIndex = 0;
@@ -924,7 +964,7 @@
     }
   }
   $: if (pageIndex >= totalPages) pageIndex = totalPages - 1;
-  $: pagedDocuments = (data.documents || []).slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
+  $: pagedDocuments = sortedDocuments.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
   $: if ((data.notice || '') !== lastNoticeValue) {
     lastNoticeValue = data.notice || '';
     visibleNotice = lastNoticeValue;
@@ -949,10 +989,14 @@
     preferredPanel = readSize(readStored(STORAGE.panel), PANEL_DEFAULT, PANEL_MIN, PANEL_MAX);
     preferredQueue = readSize(readStored(STORAGE.queue), QUEUE_DEFAULT, QUEUE_MIN, 4000);
     preferredFields = readSize(readStored(STORAGE.fields), FIELDS_DEFAULT, FIELDS_MIN, 4000);
+    const savedSort = readQueueSort(readSession(QUEUE_SORT_KEY));
+    sortColumn = savedSort.column;
+    sortDirection = savedSort.direction;
     layoutReady = true;
     applyFit();
     tick().then(() => {
       previewWidth = previewPaneWidth();
+      if (sortColumn && selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
     });
     if (visibleNotice) startNoticeTimer();
 
@@ -1342,8 +1386,24 @@
                   scope="col"
                   data-column={column}
                   data-col-width={columnWidths[column]}
+                  aria-sort={sortColumn === column ? (sortDirection === 'asc' ? 'ascending' : 'descending') : 'none'}
                 >
-                  <span class="block truncate {alignRight ? '' : 'pr-2'}">{COLUMN_LABELS[column] || column}</span>
+                  <button
+                    class="flex w-full min-w-0 items-center gap-1 bg-transparent p-0 text-inherit {alignRight ? 'justify-end' : 'text-left'}"
+                    type="button"
+                    data-sort={column}
+                    data-sort-direction={sortColumn === column ? sortDirection : 'none'}
+                    title={sortTitle(column)}
+                    on:click={() => cycleSort(column)}
+                  >
+                    {#if alignRight && sortColumn === column}
+                      <span class="shrink-0 text-[10px] leading-none" data-sort-indicator={sortDirection} aria-hidden="true">{sortDirection === 'asc' ? '▲' : '▼'}</span>
+                    {/if}
+                    <span class="truncate">{COLUMN_LABELS[column] || column}</span>
+                    {#if !alignRight && sortColumn === column}
+                      <span class="shrink-0 text-[10px] leading-none" data-sort-indicator={sortDirection} aria-hidden="true">{sortDirection === 'asc' ? '▲' : '▼'}</span>
+                    {/if}
+                  </button>
                   <div
                     class="motion-surface absolute inset-y-0 right-0 z-20 w-2 translate-x-1/2 cursor-col-resize touch-none hover:bg-sky-500/70 focus-visible:bg-sky-500/70"
                     tabindex="0"
