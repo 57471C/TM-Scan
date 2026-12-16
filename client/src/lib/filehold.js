@@ -28,6 +28,9 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
   if (!archiveName) return { ok: false, configured: true, error: 'FileHold document name is not ready' };
   const documentName = archiveName.replace(/\.pdf$/i, '');
   if (!documentName) return { ok: false, configured: true, error: 'FileHold document name is not ready' };
+  if (text(template?.id) === 'Production_jobcard' && !sidecarField(sidecar, 'part_code')) {
+    return { ok: false, configured: true, error: 'Part code is not ready' };
+  }
   return {
     ok: true,
     configured: true,
@@ -272,8 +275,9 @@ function usableSchema(value) {
  * Template metadata fields only, in template order. A trailing space in a key is kept.
  * `{filename}` is the document name, which is the archive filename without its extension.
  * Employee Number is a JSON integer. Every other value stays a string.
- * Production templates send Jobcard Number and FileDate, plus Part Code only
- * when a part code was extracted. Document Name and BatchNo are never sent.
+ * Production templates send Jobcard Number and FileDate. A job card also sends
+ * Part Code from the bolt-bag API; the upload is refused when that code is missing.
+ * Stock omits Part Code when the page has none. Document Name and BatchNo are never sent.
  * @param {any} template
  * @param {any} sidecar
  * @param {Date} now
@@ -316,8 +320,8 @@ function sidecarField(sidecar, name) {
 }
 
 /**
- * ScanProduction metadata. An empty or missing part code is omitted, including
- * the unreplaced `{part_code}` placeholder. Document Name and BatchNo are not sent.
+ * ScanProduction metadata. Stock omits an empty part code. A job card has already
+ * been refused when its API part code is missing. Document Name and BatchNo are not sent.
  * @param {any} sidecar
  * @param {Date} now
  */

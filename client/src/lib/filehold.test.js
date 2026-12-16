@@ -242,10 +242,9 @@ test('production metadata omits Document Name, BatchNo, and an empty part code',
     }
   };
   const missing = fileholdRequest(template, sidecar({ job_number: '17975654' }), now);
-  assert.equal(missing.metadata, '{"Jobcard Number":"17975654","FileDate":"16-12-2026"}');
-  assert.equal(missing.metadata.includes('Document Name'), false);
-  assert.equal(missing.metadata.includes('BatchNo'), false);
-  assert.equal(missing.metadata.includes('Part Code'), false);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error, 'Part code is not ready');
+  assert.equal(fileholdRequest(template, sidecar({ job_number: '17975654', part_code: '   ' }), now).ok, false);
   const coded = fileholdRequest(
     template,
     sidecar({ job_number: '17975654', part_code: '4AHTRA0980L' }),

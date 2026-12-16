@@ -148,7 +148,8 @@ pub(crate) async fn enrich_staff_sidecar(sidecar: &mut ReviewSidecar) {
 
 const BOLT_BAG_ENDPOINT: &str = "GetBoltBagParts";
 
-/// Part code for a production job card. A failed lookup leaves `part_code` empty.
+/// Part code for a production job card. It comes only from GetBoltBagParts.
+/// A failed lookup leaves `part_code` empty and keeps the card in review.
 pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
     if sidecar.template_id.as_deref() != Some("Production_jobcard") {
         return;

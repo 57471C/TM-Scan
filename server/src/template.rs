@@ -971,6 +971,9 @@ pub(crate) fn prepare_filehold(
     if document_name.is_empty() {
         return Err("FileHold document name is not ready".to_string());
     }
+    if template.id == "Production_jobcard" && field_text(sidecar, "part_code").is_none() {
+        return Err("Part code is not ready".to_string());
+    }
     let metadata = metadata_json(template, sidecar, &document_name);
     Ok(FileHoldParts {
         folder_path,
@@ -1309,9 +1312,9 @@ fn is_quantity_or_ordinal(token: &str) -> bool {
     )
 }
 
-/// Part code from a lookup. An empty value stays blank and does not change match status.
+/// Part code from GetBoltBagParts. The value is required on a job card, so a
+/// missing code changes `matched` to `matched_incomplete`. Confidence stays put.
 pub(crate) fn apply_part_code(sidecar: &mut ReviewSidecar, part_code: Option<&str>) {
-    let status = sidecar.status.clone();
     let confidence = sidecar.overall_confidence;
     let value = part_code
         .map(str::trim)
@@ -1325,7 +1328,17 @@ pub(crate) fn apply_part_code(sidecar: &mut ReviewSidecar, part_code: Option<&st
             confidence: if present { 1.0 } else { 0.0 },
         },
     );
-    sidecar.status = status;
+    if sidecar.template_id.as_deref() == Some("Production_jobcard")
+        && (sidecar.status == "matched" || sidecar.status == "matched_incomplete")
+    {
+        let ready = present && field_text(sidecar, "job_number").is_some();
+        sidecar.status = if ready {
+            "matched"
+        } else {
+            "matched_incomplete"
+        }
+        .to_string();
+    }
     sidecar.overall_confidence = confidence;
 }
 
@@ -3327,9 +3340,9 @@ mod tests {
         );
         apply_part_code(&mut blank, None);
         assert_eq!(blank.fields["part_code"].value, None);
-        assert_eq!(blank.status, "matched");
+        assert_eq!(blank.status, "matched_incomplete");
         assert_eq!(blank.overall_confidence, sidecar.overall_confidence);
-        assert!(routes_to_processed(&template, &blank));
+        assert!(!routes_to_processed(&template, &blank));
         let mut coded = ReviewSidecar::from_template(
             &template,
             number,
@@ -3380,14 +3393,28 @@ mod tests {
                 r#"{{"Jobcard Number":"17975654","Part Code":"4AHTRA0980L","FileDate":"{file_date}"}}"#
             )
         );
-        let blank_meta = format!(r#"{{"Jobcard Number":"17975654","FileDate":"{file_date}"}}"#);
-        let blank_parts = prepare_filehold(&template, &blank).unwrap();
-        assert_eq!(blank_parts.metadata.as_deref(), Some(blank_meta.as_str()));
         assert!(template.output.csv.is_none());
         assert!(render_output_csv(&template, &blank, "17975654.pdf").is_none());
+        assert!(matches!(
+            prepare_filehold(&template, &blank),
+            Err(ref message) if message == "Part code is not ready"
+        ));
         blank.fields.remove("part_code");
-        let absent = prepare_filehold(&template, &blank).unwrap();
-        assert_eq!(absent.metadata.as_deref(), Some(blank_meta.as_str()));
+        assert!(matches!(
+            prepare_filehold(&template, &blank),
+            Err(ref message) if message == "Part code is not ready"
+        ));
+        blank.fields.insert(
+            "part_code".into(),
+            ExtractedField {
+                value: Some("   ".into()),
+                confidence: 0.0,
+            },
+        );
+        assert!(matches!(
+            prepare_filehold(&template, &blank),
+            Err(ref message) if message == "Part code is not ready"
+        ));
         let mut dirty = template.clone();
         dirty.filehold.metadata_fields = vec![
             FileHoldField {
@@ -3400,23 +3427,15 @@ mod tests {
             },
             FileHoldField {
                 name: "Part Code".into(),
-                value: "{part_code}".into(),
+                value: "WRONG".into(),
             },
             FileHoldField {
                 name: "Jobcard Number".into(),
                 value: "WRONG".into(),
             },
         ];
-        blank.fields.insert(
-            "part_code".into(),
-            ExtractedField {
-                value: Some("   ".into()),
-                confidence: 0.0,
-            },
-        );
-        let dirty_parts = prepare_filehold(&dirty, &blank).unwrap();
-        assert_eq!(dirty_parts.metadata, blank_parts.metadata);
-        assert!(!dirty_parts.metadata.unwrap().contains("BatchNo"));
+        let dirty_parts = prepare_filehold(&dirty, &coded).unwrap();
+        assert_eq!(dirty_parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(render_output_csv(&template, &coded, "17975654.pdf").is_none());
     }
 
