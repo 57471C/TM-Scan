@@ -150,6 +150,13 @@ test('assignTemplateSidecar sets template_id, status matched_incomplete, initial
     '2026-12-15T00:00:00.000Z'
   );
   assert.equal(updated.template_id, 'swp');
+  const named = assignTemplateSidecar(
+    {},
+    { id: 'WHS_SWP', sourceId: 'swp', fields: [] },
+    'scan-001.pdf',
+    '2026-12-16T00:00:00.000Z'
+  );
+  assert.equal(named.template_id, 'swp');
   assert.equal(updated.status, 'matched_incomplete');
   assert.equal(updated.overall_confidence, 0);
   assert.equal(updated.ocr_preview, 'crooked SWP text');

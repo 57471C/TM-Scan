@@ -84,7 +84,7 @@ export async function load({ url, cookies }) {
   }
   if (!user) return signedOut();
   const requested = url.searchParams.get('folder') || 'review';
-  if (requested === 'templates' && !isAdmin(user)) throw redirect(303, '/?folder=review');
+  if ((requested === 'templates' || requested === 'archive') && !isAdmin(user)) throw redirect(303, '/?folder=review');
   const folder = FOLDERS.includes(requested) ? requested : 'review';
   const statusPromise = adminStatus().then(
     (text) => ({ text, error: '' }),
@@ -118,7 +118,10 @@ export async function load({ url, cookies }) {
     documents: workspace.documents.map(tableRow),
     selected: selected ? documentDetail(folder, selected) : null,
     flows,
-    assignableTemplates: flows.map((flow) => ({ id: flow.id, name: flow.name })),
+    assignableTemplates: flows.map((flow) => ({
+      id: flow.id,
+      name: flow.label && flow.label !== flow.id ? flow.label : flow.name
+    })),
     selectedFlow,
     notice: noticeFor(url, folder),
     serverState
@@ -225,7 +228,7 @@ export const actions = {
         folder: 'review',
         doc: result.filename,
         assigned: result.filename,
-        assignedTemplate: result.templateName
+        assignedTemplate: result.templateId
       });
       throw redirect(303, `/?${params.toString()}`);
     } catch (cause) {

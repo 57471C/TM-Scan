@@ -78,12 +78,14 @@ test('the catalog reads template files and skips junk', async () => {
     const flows = await readTemplateFlows(dir);
     assert.deepEqual(
       flows.map((flow) => flow.id),
-      ['AccountsAP', 'swp']
+      ['Accounts_AccountsAP', 'WHS_SWP']
     );
     assert.deepEqual(
       flows.map((flow) => flow.name),
       ['Accounts_AccountsAP', 'WHS_SWP']
     );
+    assert.equal(flows.find((flow) => flow.id === 'WHS_SWP').sourceId, 'swp');
+    assert.equal(flows.find((flow) => flow.id === 'Accounts_AccountsAP').sourceId, 'AccountsAP');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

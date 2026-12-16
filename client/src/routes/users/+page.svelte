@@ -198,7 +198,7 @@
         <thead class="type-table-head border-b border-zinc-200 bg-zinc-50/95 text-left text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900/95 dark:text-zinc-400">
           <tr>
             <th class="px-3 py-2 font-semibold" scope="col">Username</th>
-            <th class="px-3 py-2 font-semibold" scope="col">Templates</th>
+            <th class="px-3 py-2 font-semibold" scope="col">Folders</th>
             <th class="px-3 py-2 font-semibold" scope="col">New password</th>
             <th class="px-3 py-2 font-semibold" scope="col"><span class="sr-only">Actions</span></th>
           </tr>
@@ -305,7 +305,7 @@
         </label>
       </div>
       <div>
-        <p class="mb-2 text-xs font-medium text-zinc-700 dark:text-zinc-300">Templates</p>
+        <p class="mb-2 text-xs font-medium text-zinc-700 dark:text-zinc-300">Folders</p>
         <div class="flex flex-wrap gap-x-4 gap-y-2">
           <label class="inline-flex items-center gap-1.5 text-xs">
             <input type="checkbox" data-new-template="*" bind:checked={newAll} />

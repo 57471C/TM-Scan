@@ -1,7 +1,7 @@
 import { hasLookupFailure } from './validation.js';
 
-/** Share folders the review UI is allowed to open. */
-export const FOLDERS = ['intake', 'review', 'exceptions', 'processed', 'templates'];
+/** Share folders the review UI is allowed to open. Archive is the admin list at OutPut/-Archive. */
+export const FOLDERS = ['intake', 'review', 'exceptions', 'processed', 'archive', 'templates'];
 
 const SIDECAR_KEYS = [
   'template_id',
@@ -34,6 +34,51 @@ export function safePdfName(name) {
 /** @param {string} name */
 export function safeFieldName(name) {
   return typeof name === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(name);
+}
+
+/**
+ * Client template id from a template filename. The JSON `id` stays the scanner id.
+ * @param {unknown} filename
+ */
+export function templateFileId(filename) {
+  if (typeof filename !== 'string') return '';
+  const base = filename.split(/[/\\]/).pop() || '';
+  if (!base.toLowerCase().endsWith('.json')) return '';
+  const stem = base.slice(0, -'.json'.length).trim();
+  if (!stem || stem.length > 64 || stem.includes('..') || /[\u0000-\u001f/\\]/.test(stem)) return '';
+  return stem;
+}
+
+/**
+ * Folder grant `WHS` covers template id `WHS_SWP`. An exact id still matches.
+ * @param {unknown} grant
+ * @param {unknown} templateId
+ */
+export function templateGrantCovers(grant, templateId) {
+  if (typeof grant !== 'string' || typeof templateId !== 'string') return false;
+  const folder = grant.trim();
+  const id = templateId.trim();
+  if (!folder || !id || folder === '*') return false;
+  if (id === folder) return true;
+  return id.startsWith(`${folder}_`);
+}
+
+/**
+ * @param {{ templates?: string[] } | null | undefined} user
+ * @param {{ id?: string, sourceId?: string } | string | null | undefined} template
+ */
+export function userCanSeeTemplate(user, template) {
+  if (isAdmin(user)) return true;
+  if (!user) return false;
+  /** @type {string[]} */
+  const ids = [];
+  if (typeof template === 'string') ids.push(template);
+  else if (template && typeof template === 'object') {
+    for (const value of [template.id, template.sourceId]) {
+      if (typeof value === 'string' && value.trim() && !ids.includes(value)) ids.push(value);
+    }
+  }
+  return (user.templates || []).some((grant) => ids.some((id) => templateGrantCovers(grant, id)));
 }
 
 /**
@@ -213,7 +258,7 @@ export function accessLabel(user) {
   if (!user) return 'No user';
   if (isAdmin(user)) return 'All documents, including unmatched';
   const templates = user.templates || [];
-  if (templates.length === 0) return 'No templates assigned';
+  if (templates.length === 0) return 'No folders assigned';
   return templates.join(', ');
 }
 
@@ -235,9 +280,13 @@ export function isAdminOnly(doc) {
 export function canSeeDocument(user, doc, folder) {
   if (!user) return false;
   if (isAdmin(user)) return true;
-  if (folder === 'exceptions' || isAdminOnly(doc)) return false;
-  const templates = user.templates || [];
-  return templates.includes(String(doc.template_id));
+  if (folder === 'exceptions' || folder === 'archive' || isAdminOnly(doc)) return false;
+  /** @type {string[]} */
+  const ids = [];
+  for (const value of [doc?.access_id, doc?.template_id]) {
+    if (typeof value === 'string' && value.trim() && !ids.includes(value)) ids.push(value);
+  }
+  return (user.templates || []).some((grant) => ids.some((id) => templateGrantCovers(grant, id)));
 }
 
 /** @param {string} folder @param {string} [doc] */
@@ -278,9 +327,9 @@ export function approveHref({ moved, queued, next, original }) {
   return `/?${params.toString()}`;
 }
 
-/** Sidebar folders. The templates entry is the admin flowchart, not a PDF list. */
+/** Sidebar folders. Templates and Archive are admin-only. */
 export function visibleFolders(folders, admin) {
-  return (folders || []).filter((folder) => folder.id !== 'templates' || admin);
+  return (folders || []).filter((folder) => (folder.id !== 'templates' && folder.id !== 'archive') || admin);
 }
 
 /** @param {string} id */
@@ -313,10 +362,15 @@ export function csvDocument({ fieldNames, valuesByName, includeHeader }) {
   return `${lines.join('\n')}\n`;
 }
 
-/** @param {unknown} data */
-export function parseTemplate(data) {
+/**
+ * @param {unknown} data
+ * @param {string} [filename] Template filename. Its stem becomes the client id.
+ */
+export function parseTemplate(data, filename = '') {
   if (!data || typeof data !== 'object' || typeof data.id !== 'string' || data.id === '') return null;
   const record = /** @type {Record<string, any>} */ (data);
+  const sourceId = record.id;
+  const fileId = templateFileId(filename);
   const fields = Array.isArray(record.fields)
     ? record.fields.flatMap((field) => {
         if (!field || typeof field.name !== 'string' || !safeFieldName(field.name)) return [];
@@ -338,8 +392,9 @@ export function parseTemplate(data) {
       })
     : [];
   return {
-    id: record.id,
-    name: typeof record.name === 'string' && record.name.trim() ? record.name.trim() : record.id,
+    id: fileId || sourceId,
+    sourceId,
+    name: typeof record.name === 'string' && record.name.trim() ? record.name.trim() : sourceId,
     fields,
     output: {
       type: typeof output.type === 'string' ? output.type : '',

@@ -125,7 +125,7 @@ export function hasLookupFailure(doc) {
  * Preserves OCR text/boxes and any non-empty overlapping fields, resets status
  * to `matched_incomplete` so the document enters review for verification.
  * @param {any} sidecar
- * @param {{ id: string, fields?: { name: string }[] }} template
+ * @param {{ id: string, sourceId?: string, fields?: { name: string }[] }} template
  * @param {string} filename
  * @param {string} processedAt
  */
@@ -169,7 +169,7 @@ export function assignTemplateSidecar(sidecar, template, filename, processedAt) 
   }
 
   return {
-    template_id: template.id,
+    template_id: template.sourceId || template.id,
     status: 'matched_incomplete',
     ocr_preview: typeof source.ocr_preview === 'string' ? source.ocr_preview : '',
     fields,

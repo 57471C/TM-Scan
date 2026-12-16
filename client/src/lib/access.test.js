@@ -116,6 +116,30 @@ test('a template grant stays visible outside the exceptions folder', () => {
   assert.equal(canSeeDocument(swp, { template_id: '  ', status: 'matched' }), false);
 });
 
+test('a folder grant covers every template file with that prefix', () => {
+  const whs = { username: 'ryan', templates: ['WHS'] };
+  const accounts = { username: 'marc', templates: ['Accounts'] };
+  const swpFile = { template_id: 'swp', access_id: 'WHS_SWP', status: 'matched' };
+  const accountsFile = { template_id: 'AccountsAP', access_id: 'Accounts_AccountsAP', status: 'matched' };
+
+  assert.equal(canSeeDocument(whs, swpFile, 'review'), true);
+  assert.equal(canSeeDocument(whs, swpFile, 'processed'), true);
+  assert.equal(canSeeDocument(whs, accountsFile, 'review'), false);
+  assert.equal(canSeeDocument(whs, swpFile, 'exceptions'), false);
+  assert.equal(canSeeDocument(whs, swpFile, 'archive'), false);
+  assert.equal(canSeeDocument(accounts, accountsFile), true);
+  assert.equal(canSeeDocument(accounts, swpFile), false);
+  assert.equal(canSeeDocument(admin, { template_id: null, status: 'no sidecar' }, 'archive'), true);
+
+  const named = parseTemplate({ id: 'swp', name: 'Safe Work Procedure', fields: [] }, 'WHS_SWP.json');
+  assert.equal(named.id, 'WHS_SWP');
+  assert.equal(named.sourceId, 'swp');
+  assert.equal(named.name, 'Safe Work Procedure');
+  const plain = parseTemplate({ id: 'swp', name: 'Safe Work Procedure', fields: [] });
+  assert.equal(plain.id, 'swp');
+  assert.equal(plain.sourceId, 'swp');
+});
+
 test('users.json is an array of hashed users', () => {
   const users = parseUsers([
     { username: 'admin', password_hash: HASH, templates: ['*'] },
@@ -253,7 +277,7 @@ test('workspace links keep the folder and document', () => {
   assert.equal(workspaceHref('review'), '/?folder=review');
   assert.equal(workspaceHref('processed', '0626_001 Signed.pdf'), '/?folder=processed&doc=0626_001+Signed.pdf');
   assert.equal(templateFlowHref('AccountsAP'), '/?folder=templates&flow=AccountsAP');
-  const folders = [{ id: 'review' }, { id: 'templates' }, { id: 'processed' }];
-  assert.deepEqual(visibleFolders(folders, true).map((folder) => folder.id), ['review', 'templates', 'processed']);
+  const folders = [{ id: 'review' }, { id: 'templates' }, { id: 'archive' }, { id: 'processed' }];
+  assert.deepEqual(visibleFolders(folders, true).map((folder) => folder.id), ['review', 'templates', 'archive', 'processed']);
   assert.deepEqual(visibleFolders(folders, false).map((folder) => folder.id), ['review', 'processed']);
 });

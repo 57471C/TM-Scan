@@ -10,6 +10,7 @@ import {
   assignTemplateDocument,
   deleteDocument,
   deleteDocuments,
+  listAccessFolders,
   loadWorkspace,
   moveDocument,
   moveDocuments,
@@ -833,5 +834,106 @@ test('processed lists OutPut folders for the templates a user can see', async ()
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(output, { recursive: true, force: true });
+  }
+});
+
+test('filename template ids follow folder grants and archive stays admin-only', async () => {
+  const root = await makeShare();
+  const output = await mkdtemp(path.join(tmpdir(), 'tm-scan-grants-'));
+  const input = await mkdtemp(path.join(tmpdir(), 'tm-scan-input-'));
+  const accountsDir = path.join(output, 'Accounts');
+  const whsDir = path.join(output, 'WHS');
+  const archiveDir = path.join(output, '-Archive');
+  const whsUser = { username: 'ryan', templates: ['WHS'], admin: false };
+  const accountsUser = { username: 'marc', templates: ['Accounts'], admin: false };
+  const share = {
+    root,
+    intake: path.join(root, 'intake'),
+    review: path.join(root, 'review'),
+    exceptions: path.join(root, 'exceptions'),
+    processed: path.join(root, 'processed'),
+    templates: path.join(root, 'templates'),
+    outputRoot: output,
+    inputRoot: input
+  };
+  try {
+    await mkdir(path.join(input, 'WHS'));
+    await mkdir(path.join(input, 'Accounts'));
+    await mkdir(path.join(input, 'Payroll'));
+    await mkdir(path.join(input, '-Template'));
+    await mkdir(path.join(input, '.hidden'));
+    for (const dir of [accountsDir, whsDir, archiveDir]) await mkdir(dir);
+    await writeFile(
+      path.join(root, 'templates', 'WHS_SWP.json'),
+      `${JSON.stringify({ ...swpTemplate, paths: { outbound: whsDir } }, null, 2)}\n`
+    );
+    await writeFile(
+      path.join(root, 'templates', 'Accounts_AccountsAP.json'),
+      `${JSON.stringify({ id: 'AccountsAP', name: 'Accounts AP Invoice', fields: [], paths: { outbound: accountsDir } })}\n`
+    );
+    await putReview(root, 'procedure.pdf', sidecar({ template_id: 'swp', source_file: 'procedure.pdf' }));
+    await writeFile(path.join(accountsDir, 'invoice.pdf'), '%PDF-1.4 invoice\n');
+    await writeFile(
+      path.join(accountsDir, 'invoice.json'),
+      `${JSON.stringify(sidecar({ template_id: 'AccountsAP', source_file: 'invoice.pdf', fields: {} }))}\n`
+    );
+    await writeFile(path.join(whsDir, 'done.pdf'), '%PDF-1.4 done\n');
+    await writeFile(path.join(archiveDir, 'old.pdf'), '%PDF-1.4 old\n');
+    await writeFile(path.join(root, 'exceptions', 'lost.pdf'), '%PDF-1.4 lost\n');
+    await writeFile(
+      path.join(root, 'exceptions', 'lost.json'),
+      `${JSON.stringify(sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'lost.pdf' }))}\n`
+    );
+
+    const review = await loadWorkspace(share, 'review', whsUser);
+    assert.deepEqual(review.documents.map((doc) => doc.filename), ['procedure.pdf']);
+    assert.equal(review.documents[0].template, 'WHS_SWP');
+    assert.equal(review.documents[0].template_id, 'swp');
+    assert.equal(review.documents[0].template_name, 'Safe Work Procedure');
+    const accountsReview = await loadWorkspace(share, 'review', accountsUser);
+    assert.deepEqual(accountsReview.documents.map((doc) => doc.filename), []);
+
+    const processed = await loadWorkspace(share, 'processed', whsUser);
+    assert.deepEqual(processed.documents.map((doc) => doc.filename), ['done.pdf']);
+    const accountsProcessed = await loadWorkspace(share, 'processed', accountsUser);
+    assert.deepEqual(accountsProcessed.documents.map((doc) => doc.filename), ['invoice.pdf']);
+    const processedAdmin = await loadWorkspace(share, 'processed', admin);
+    assert.deepEqual(processedAdmin.documents.map((doc) => doc.filename), ['done.pdf', 'invoice.pdf']);
+
+    const archived = await loadWorkspace(share, 'archive', admin);
+    assert.deepEqual(archived.documents.map((doc) => doc.filename), ['old.pdf']);
+    assert.equal(await openPdf(share, 'archive', 'old.pdf', whsUser), null);
+    assert.equal((await openPdf(share, 'archive', 'old.pdf', admin)).filename, 'old.pdf');
+    const hiddenArchive = await loadWorkspace(share, 'archive', whsUser);
+    assert.deepEqual(hiddenArchive.documents, []);
+
+    await assert.rejects(
+      () => approveDocument({ root: share, filename: 'procedure.pdf', edits: {}, user: accountsUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    await assert.rejects(
+      () => approveDocument({ root: share, filename: 'procedure.pdf', edits: {}, user: whsUser }),
+      (error) => error instanceof ShareError && error.status !== 404
+    );
+
+    const assigned = await assignTemplateDocument({
+      root: share,
+      filename: 'lost.pdf',
+      templateId: 'WHS_SWP',
+      user: admin,
+      now: new Date('2026-12-16T00:00:00.000Z')
+    });
+    assert.equal(assigned.templateId, 'WHS_SWP');
+    const saved = JSON.parse(await readFile(path.join(root, 'review', 'lost.json'), 'utf8'));
+    assert.equal(saved.template_id, 'swp');
+
+    assert.deepEqual(await listAccessFolders(share, input), ['Accounts', 'Payroll', 'WHS']);
+    const prefixesOnly = { ...share };
+    delete prefixesOnly.inputRoot;
+    assert.deepEqual(await listAccessFolders(prefixesOnly), ['Accounts', 'WHS']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(output, { recursive: true, force: true });
+    await rm(input, { recursive: true, force: true });
   }
 });

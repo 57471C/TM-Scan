@@ -31,14 +31,13 @@ export function isStaffLookupReview(folder, templateId) {
   return id === 'swp' || id === 'hr-trainingplan';
 }
 
-/** Admins, SWP grants, and training-plan grants may call ListEmployeeDetail. */
+/** Admins and WHS or HR grants may call ListEmployeeDetail. Accounts stays out. */
+const STAFF_LOOKUP_GRANTS = new Set(['swp', 'hr-trainingplan', 'whs', 'hr', 'whs_swp', 'hr_trainingplan']);
+
 export function canUseStaffLookup(user) {
   if (!user || !Array.isArray(user.templates)) return false;
   if (user.templates.includes('*')) return true;
-  return user.templates.some((id) => {
-    const key = String(id).toLowerCase();
-    return key === 'swp' || key === 'hr-trainingplan';
-  });
+  return user.templates.some((id) => STAFF_LOOKUP_GRANTS.has(String(id).trim().toLowerCase()));
 }
 
 /**

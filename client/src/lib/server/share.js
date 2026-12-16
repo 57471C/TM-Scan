@@ -12,7 +12,9 @@ import {
   parseTemplate,
   safeFieldName,
   safePdfName,
-  summarizeDocument
+  summarizeDocument,
+  templateFileId,
+  userCanSeeTemplate
 } from '../access.js';
 import { assignTemplateSidecar } from '../validation.js';
 import { fileholdConfigured, fileholdRequest } from '../filehold.js';
@@ -95,6 +97,8 @@ function extraDirectories(templates, field, primaryDir) {
 
 /** Department folders under the FileHold output share. Names starting with `-` are archive buckets. */
 const OUTPUT_ROOT = '/mnt/fh/OutPut';
+const ARCHIVE_DIR = '/mnt/fh/OutPut/-Archive';
+const INPUT_ROOT = '/mnt/fh/InPut';
 
 /**
  * OutPut directories shown in Processed.
@@ -113,7 +117,7 @@ async function processedDirectories(templates, user, primaryDir, outputRoot = OU
   /** @type {Set<string>} */
   const parents = new Set();
   for (const template of templates.values()) {
-    if (!template?.id || !canSeeTemplate(user, template.id)) continue;
+    if (!template?.id || !userCanSeeTemplate(user, template)) continue;
     const dir = template.outboundDir;
     if (typeof dir !== 'string' || !dir) continue;
     addUniqueDir(dirs, dir, primary);
@@ -136,12 +140,6 @@ async function processedDirectories(templates, user, primaryDir, outputRoot = OU
   return dirs;
 }
 
-/** @param {{ templates?: string[] } | null | undefined} user @param {string} templateId */
-function canSeeTemplate(user, templateId) {
-  if (isAdmin(user)) return true;
-  return (user?.templates || []).includes(templateId);
-}
-
 /** @param {string[]} dirs @param {string} dir @param {string} primary */
 function addUniqueDir(dirs, dir, primary) {
   const resolved = path.resolve(dir);
@@ -155,6 +153,41 @@ function outputRootOf(root) {
     return path.resolve(root.outputRoot);
   }
   return OUTPUT_ROOT;
+}
+
+/**
+ * Admin archive list. Test maps opt in with `archive` or `outputRoot`.
+ * The live app share sets `source` and uses /mnt/fh/OutPut/-Archive.
+ * @param {string | Record<string, string>} root
+ */
+function archiveDirectory(root) {
+  if (!isShareMap(root)) return null;
+  if (typeof root.archive === 'string') {
+    const text = root.archive.trim();
+    return text ? path.resolve(text) : null;
+  }
+  if (typeof root.outputRoot === 'string' && root.outputRoot.trim()) {
+    return path.join(path.resolve(root.outputRoot), '-Archive');
+  }
+  if (typeof root.source === 'string') return ARCHIVE_DIR;
+  return null;
+}
+
+/**
+ * InPut folder scan for the users page. Tests pass `inputRoot` and do not read the live share.
+ * @param {string | Record<string, string>} root
+ * @param {string | null | undefined} inputRoot
+ */
+function accessInputRoot(root, inputRoot) {
+  if (typeof inputRoot === 'string') {
+    const text = inputRoot.trim();
+    return text ? path.resolve(text) : null;
+  }
+  if (isShareMap(root) && typeof root.inputRoot === 'string' && root.inputRoot.trim()) {
+    return path.resolve(root.inputRoot);
+  }
+  if (isShareMap(root) && typeof root.source === 'string') return INPUT_ROOT;
+  return null;
 }
 
 /** A PDF name inside an absolute directory. `..` and a non-directory parent are rejected. */
@@ -192,6 +225,9 @@ async function findFolderFile(root, folder, filename, templates, user = null) {
   } else if (folder === 'processed') {
     outboundDirs = await processedDirectories(templates, user, primaryDir, outputRootOf(root));
     dirs.push(...outboundDirs);
+  } else if (folder === 'archive' && isAdmin(user)) {
+    const archiveDir = archiveDirectory(root);
+    if (archiveDir) dirs.push(path.resolve(archiveDir));
   }
   for (const dir of dirs) {
     const full = path.resolve(dir, name);
@@ -221,12 +257,24 @@ export async function loadWorkspace(root, folder, user) {
   );
   const listed = await Promise.all(
     FOLDERS.map(async (id) => {
+      if (id === 'archive') {
+        const dir = isAdmin(user) ? archiveDirectory(root) : null;
+        const result = dir ? await listDirectory(dir) : { missing: true, error: null, documents: [] };
+        const visible = isAdmin(user) ? result.documents.map((doc) => withTemplate(doc, templates)) : [];
+        return {
+          id,
+          missing: result.missing,
+          error: result.error,
+          count: visible.length,
+          documents: id === folder ? visible : []
+        };
+      }
       const extras =
         id === 'review' ? extraReview : id === 'exceptions' ? extraExceptions : id === 'processed' ? extraProcessed : [];
       const result = await listDocuments(root, id, extras);
       const visible = result.documents
-        .filter((doc) => canSeeDocument(user, doc, id) || (id === 'processed' && doc.outbound))
-        .map((doc) => withTemplate(doc, templates));
+        .map((doc) => withTemplate(doc, templates))
+        .filter((doc) => canSeeDocument(user, doc, id) || (id === 'processed' && doc.outbound));
       return {
         id,
         missing: result.missing,
@@ -269,7 +317,7 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     throw new ShareError('Sidecar JSON could not be read');
   }
 
-  const summary = summarizeDocument(name, read.sidecar, read.state);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, 'review')) throw new ShareError('Document not found', 404);
 
   const template = summary.template_id ? templates.get(summary.template_id) : null;
@@ -363,14 +411,14 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     throw new ShareError('Sidecar JSON could not be read');
   }
 
-  const summary = summarizeDocument(name, read.sidecar, read.state);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, 'exceptions')) throw new ShareError('Document not found', 404);
 
   const template = templates.get(String(templateId || '').trim());
   if (!template) {
     throw new ShareError('Select a valid template', 400);
   }
-  if (!isAdmin(user) && !(user.templates || []).includes(template.id)) {
+  if (!userCanSeeTemplate(user, template)) {
     throw new ShareError('Template access denied', 403);
   }
 
@@ -426,7 +474,7 @@ export async function openPdf(root, folder, filename, user) {
   const info = await realFileInside(full);
   if (!info) return null;
   const read = await readSidecar(sidecarPath(full));
-  const summary = summarizeDocument(path.basename(full), read.sidecar, read.state);
+  const summary = withTemplate(summarizeDocument(path.basename(full), read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, folder) && !located.outbound) return null;
   return { path: info.path, size: info.size, filename: path.basename(full) };
 }
@@ -447,7 +495,7 @@ export async function visibleDocument(root, folder, filename, user) {
   const info = await realFileInside(full);
   if (!info) return null;
   const read = await readSidecar(sidecarPath(full));
-  const summary = summarizeDocument(path.basename(full), read.sidecar, read.state);
+  const summary = withTemplate(summarizeDocument(path.basename(full), read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, folder) && !located.outbound) return null;
   return summary;
 }
@@ -469,7 +517,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
   const info = await realFileInside(group.pdf);
   if (!info) throw new ShareError('Document not found', 404);
   const read = await readSidecar(group.json);
-  const summary = summarizeDocument(name, read.sidecar, read.state);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, folder) && !located.outbound) throw new ShareError('Document not found', 404);
 
   const folderDir = located.dir;
@@ -535,7 +583,7 @@ export async function moveDocument({ root, filename, user }) {
     throw new ShareError('Document not found', 404);
   }
   const read = await readSidecar(srcGroup.json);
-  const summary = summarizeDocument(name, read.sidecar, read.state);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, 'review')) throw new ShareError('Document not found', 404);
 
   const template = summary.template_id ? templates.get(summary.template_id) : null;
@@ -692,22 +740,71 @@ async function listDirectory(dir) {
  */
 function withTemplate(doc, templates) {
   const template = doc.template_id ? templates.get(doc.template_id) : null;
+  const accessId = template?.id || '';
   return {
     ...doc,
+    access_id: accessId,
+    template: accessId || doc.template || '',
     template_name: template?.name || '',
     fields: orderFields(doc.fieldList, template?.fields || [])
   };
 }
 
-/** Template ids from the share templates directory. */
+/** Client template ids from the share templates directory. Scanner ids are not listed twice. */
 export async function listTemplateIds(root) {
   const index = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
-  return [...index.keys()].sort((a, b) => a.localeCompare(b));
+  const ids = new Set();
+  for (const template of index.values()) {
+    if (template?.id) ids.add(template.id);
+  }
+  return [...ids].sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * InPut folder names a user can be granted. Prefixes come from template filenames
+ * (`WHS_SWP` → `WHS`). Immediate InPut directories are included, except `.` and `-` names.
+ * @param {string | Record<string, string>} root
+ * @param {string} [inputRoot]
+ */
+export async function listAccessFolders(root, inputRoot) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  const templatesDir = folderDirectory(root, 'templates') || '';
+  let files = [];
+  try {
+    files = await readdir(templatesDir);
+  } catch {
+    files = [];
+  }
+  for (const name of files) {
+    if (!name.endsWith('.json') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
+    const stem = templateFileId(name);
+    const cut = stem.indexOf('_');
+    if (cut <= 0) continue;
+    const grant = stem.slice(0, cut);
+    if (grant.length <= 64 && !/[\u0000-\u001f/\\]/.test(grant)) names.add(grant);
+  }
+  const input = accessInputRoot(root, inputRoot);
+  if (input) {
+    let entries = [];
+    try {
+      entries = await readdir(input);
+    } catch {
+      entries = [];
+    }
+    for (const name of entries) {
+      if (!name || name.startsWith('.') || name.startsWith('-')) continue;
+      if (name.includes('/') || name.includes('\\') || name.includes('..')) continue;
+      if (name.length > 64 || /[\u0000-\u001f]/.test(name)) continue;
+      if (await directoryExists(path.join(input, name))) names.add(name);
+    }
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
 }
 
 /** Review, exceptions, and processed look in each template's private folder as well as the share folder. */
 async function templatesForFolder(root, folder) {
-  if (folder !== 'review' && folder !== 'exceptions' && folder !== 'processed') return new Map();
+  if (folder !== 'review' && folder !== 'exceptions' && folder !== 'processed' && folder !== 'archive') return new Map();
   return loadTemplateIndex(folderDirectory(root, 'templates') || '');
 }
 
@@ -726,8 +823,10 @@ async function loadTemplateIndex(templatesDir) {
     if (!name.endsWith('.json') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
     try {
       const parsed = JSON.parse(await readFile(path.join(templatesDir, name), 'utf8'));
-      const template = parseTemplate(parsed);
-      if (template && !index.has(template.id)) index.set(template.id, template);
+      const template = parseTemplate(parsed, name);
+      if (!template) continue;
+      if (!index.has(template.id)) index.set(template.id, template);
+      if (template.sourceId && !index.has(template.sourceId)) index.set(template.sourceId, template);
     } catch (error) {
       console.error(`Skipping template ${name}: ${error.message}`);
     }

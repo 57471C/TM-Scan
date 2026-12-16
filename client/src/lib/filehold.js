@@ -214,7 +214,8 @@ function sanitizeDocName(value) {
 function plannedArchiveName(template, sidecar, now) {
   const pattern = text(template?.output?.rename);
   if (!pattern) return '';
-  if (template.id === 'swp' && !swpFilenameStem(sidecar)) return '';
+  const scannerId = text(template?.sourceId) || text(template?.id);
+  if (scannerId === 'swp' && !swpFilenameStem(sidecar)) return '';
   if (pattern.includes('{StaffID}') && !(fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id'))) {
     return '';
   }

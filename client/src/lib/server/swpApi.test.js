@@ -55,6 +55,10 @@ test('SWP lookups are only for the swp template in review', () => {
   assert.equal(canUseStaffLookup({ templates: ['swp'] }), true);
   assert.equal(canUseStaffLookup({ templates: ['*'] }), true);
   assert.equal(canUseStaffLookup({ templates: ['AccountsAP'] }), false);
+  assert.equal(canUseStaffLookup({ templates: ['WHS'] }), true);
+  assert.equal(canUseStaffLookup({ templates: ['HR'] }), true);
+  assert.equal(canUseStaffLookup({ templates: ['WHS_SWP'] }), true);
+  assert.equal(canUseStaffLookup({ templates: ['Accounts'] }), false);
 });
 
 test('lookups run only after doc id or staff id changes', () => {

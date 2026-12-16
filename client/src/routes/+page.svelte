@@ -987,6 +987,10 @@
                     <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M13 8A5 5 0 1 1 3 8A5 5 0 0 1 13 8ZM5.75 8.25L7.25 9.75L10.5 6.25" />
                     </svg>
+                  {:else if folder.id === 'archive'}
+                    <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M2.5 3.5H13.5V5.5H2.5V3.5ZM3.5 5.5V12.5H12.5V5.5M6.5 8H9.5" />
+                    </svg>
                   {:else}
                     <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-75" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
                       <path stroke-linecap="round" stroke-linejoin="round" d="M2.5 3.5H6.5V6.5H2.5V3.5ZM9.5 3.5H13.5V6.5H9.5V3.5ZM6 9.5H10V12.5H6V9.5ZM6.5 5H9.5M8 6.5V9.5" />
@@ -1054,7 +1058,7 @@
                     aria-current={selectedTemplate ? 'true' : undefined}
                   >
                     <h2 class="type-card-title {selectedTemplate ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-900 dark:text-zinc-50'}">{flow.name}</h2>
-                    <p class="type-data mt-1 {selectedTemplate ? 'text-sky-800 dark:text-sky-300' : 'text-zinc-600 dark:text-zinc-400'}">{flow.id}</p>
+                    <p class="type-data mt-1 {selectedTemplate ? 'text-sky-800 dark:text-sky-300' : 'text-zinc-600 dark:text-zinc-400'}">{flow.label && flow.label !== flow.name ? flow.label : flow.id}</p>
                     <p class="mt-3 text-sm leading-relaxed {selectedTemplate ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}">
                       {flow.keywords.length ? flow.keywords.join(', ') : 'No keywords'}
                     </p>
