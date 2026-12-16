@@ -844,6 +844,126 @@ export async function retryDetectDocuments({ root, filenames, user }) {
   return { retried, failed };
 }
 
+/**
+ * Intake folder for a document whose template is already known.
+ * The template intake path wins. Otherwise the share intake folder is used.
+ * @param {{ template?: { intakeDir?: string } | null, shareIntake?: string | null }} input
+ */
+export function intakeDirectoryForTemplate({ template, shareIntake }) {
+  const configured = typeof template?.intakeDir === 'string' ? template.intakeDir.trim() : '';
+  if (configured) return path.resolve(configured);
+  const fallback = typeof shareIntake === 'string' ? shareIntake.trim() : '';
+  if (fallback) return path.resolve(fallback);
+  throw new ShareError('This document has no template intake folder');
+}
+
+/**
+ * Move one review or processed PDF back to its template intake.
+ * The sidecar and a same-stem CSV are deleted so the scanner treats the PDF as new.
+ * @param {{ root: string | Record<string, string>, folder: string, filename: string, user: { username: string, templates?: string[] } }} input
+ */
+async function sendDocumentToIntake({ root, folder, filename, user }) {
+  if (!isAdmin(user)) throw new ShareError('Admin only', 403);
+  if (folder !== 'review' && folder !== 'processed') {
+    throw new ShareError('Documents can only be sent to intake from review or processed');
+  }
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+  const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  const located = await findFolderFile(root, folder, name, templates, user);
+  if (!located) throw new ShareError('Document not found', 404);
+  const group = documentGroup(located.path);
+  if (!group) throw new ShareError('Document not found', 404);
+  if ((await folderEntryKind(group.pdf, located.dir)) !== 'file') {
+    throw new ShareError('Document not found', 404);
+  }
+
+  const read = await readSidecar(group.json);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
+  if (!canSeeDocument(user, summary, folder) && !located.outbound) {
+    throw new ShareError('Document not found', 404);
+  }
+  const templateId = summary.template_id ? String(summary.template_id).trim() : '';
+  if (!templateId) throw new ShareError('This document has no template');
+  const template = templates.get(templateId);
+  if (!template) throw new ShareError(`Template ${templateId} was not found`);
+
+  const intakeDir = intakeDirectoryForTemplate({
+    template,
+    shareIntake: folderDirectory(root, 'intake')
+  });
+  const destPdf = fileInDirectory(intakeDir, name);
+  if (!destPdf) throw new ShareError('This document has no template intake folder');
+  if (path.resolve(path.dirname(destPdf)) === path.resolve(located.dir)) {
+    throw new ShareError('This document has no template intake folder');
+  }
+  if (await pathExists(destPdf)) throw new ShareError(`${name} is already in intake`);
+
+  await mkdir(intakeDir, { recursive: true });
+  await moveEntry(group.pdf, destPdf);
+  try {
+    await removeFolderEntry(group.json, located.dir);
+    await removeFolderEntry(group.csv, located.dir);
+    const destGroup = documentGroup(destPdf);
+    if (destGroup) {
+      await removeFolderEntry(destGroup.json, intakeDir);
+      await removeFolderEntry(destGroup.csv, intakeDir);
+    }
+  } catch (error) {
+    try {
+      if (await pathExists(destPdf)) await moveEntry(destPdf, group.pdf);
+    } catch (rollbackError) {
+      console.error(rollbackError);
+    }
+    throw error;
+  }
+  return { filename: name };
+}
+
+/**
+ * Return review or processed PDFs to the intake folder of each document's template.
+ * Admin only. A template without its own intake uses the share intake folder.
+ * @param {{ root: string | Record<string, string>, folder: string, filenames: string[], user: { username: string, templates?: string[] } }} input
+ */
+export async function sendDocumentsToIntake({ root, folder, filenames, user }) {
+  if (!isAdmin(user)) throw new ShareError('Admin only', 403);
+  if (folder !== 'review' && folder !== 'processed') {
+    throw new ShareError('Documents can only be sent to intake from review or processed');
+  }
+  /** @type {string[]} */
+  const unique = [];
+  const seen = new Set();
+  for (const raw of filenames || []) {
+    const name = safePdfName(String(raw || ''));
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  if (unique.length === 0) throw new ShareError('Choose a document to send');
+  if (unique.length > 200) throw new ShareError('Too many documents selected');
+
+  /** @type {string[]} */
+  const sent = [];
+  /** @type {string[]} */
+  const failed = [];
+  /** @type {unknown} */
+  let lastError = null;
+  for (const name of unique) {
+    try {
+      const result = await sendDocumentToIntake({ root, folder, filename: name, user });
+      sent.push(result.filename);
+    } catch (cause) {
+      failed.push(name);
+      lastError = cause;
+    }
+  }
+  if (sent.length === 0) {
+    if (lastError instanceof ShareError || lastError?.name === 'ShareError') throw lastError;
+    throw new ShareError('Document not found', 404);
+  }
+  return { sent, failed };
+}
+
 const FILEHOLD_RETRY_KEYS = ['filehold_attempts', 'filehold_next_retry_at', 'filehold_failed', 'filehold_error'];
 
 /**

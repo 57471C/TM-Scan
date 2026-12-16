@@ -102,6 +102,7 @@
   let moving = false;
   let retrying = false;
   let detecting = false;
+  let sendingIntake = '';
   let moveError = '';
   let theme = 'dark';
   let layoutReady = false;
@@ -498,6 +499,41 @@
       moveError = 'Could not return these documents to intake';
     } finally {
       detecting = false;
+    }
+  }
+
+  /** @param {string} filename */
+  async function sendToIntake(filename) {
+    if (!data.user?.admin || sendingIntake) return;
+    if (data.folder !== 'review' && data.folder !== 'processed') return;
+    if (!filename) return;
+    sendingIntake = filename;
+    moveError = '';
+    try {
+      const response = await fetch('/api/send-to-intake', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ folder: data.folder, files: [filename] })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not send this document to intake';
+        return;
+      }
+      const sent = Array.isArray(body.sent) ? body.sent.filter((name) => typeof name === 'string') : [];
+      if (!sent.includes(filename)) {
+        moveError = 'Could not send this document to intake';
+        return;
+      }
+      const params = new URLSearchParams({ folder: data.folder, sentIntake: filename });
+      const open = data.selected?.filename || '';
+      if (open && open !== filename) params.set('doc', open);
+      checked = checked.filter((name) => name !== filename);
+      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+    } catch {
+      moveError = 'Could not send this document to intake';
+    } finally {
+      sendingIntake = '';
     }
   }
 
@@ -1439,6 +1475,19 @@
                     <span class="block truncate leading-6">{formatTimestamp(doc.processed_at)}</span>
                   </td>
                   <td class="px-2 py-1 pr-3 text-right" on:click|stopPropagation>
+                    <div class="inline-flex items-center justify-end gap-1">
+                    {#if data.user?.admin && (data.folder === 'review' || data.folder === 'processed')}
+                      <button
+                        class="motion-btn whitespace-nowrap rounded-md border border-sky-300 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-sky-800 hover:bg-sky-50 disabled:cursor-wait disabled:opacity-60 dark:border-sky-900 dark:text-sky-300 dark:hover:bg-sky-950"
+                        type="button"
+                        data-send-intake={doc.filename}
+                        title="Deletes the sidecar and moves this PDF back to its template intake."
+                        disabled={Boolean(sendingIntake)}
+                        on:click={() => sendToIntake(doc.filename)}
+                      >
+                        {sendingIntake === doc.filename ? 'Sending…' : 'Send to Intake'}
+                      </button>
+                    {/if}
                     <button
                       class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
                       type="button"
@@ -1451,6 +1500,7 @@
                         <path stroke-linecap="round" stroke-linejoin="round" d="M3 4.5H13M6 4.5V3H10V4.5M5 4.5V12.5H11V4.5" />
                       </svg>
                     </button>
+                    </div>
                   </td>
                 </tr>
               {/each}

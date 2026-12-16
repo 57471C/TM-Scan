@@ -81,6 +81,10 @@ function noticeFor(url, folder) {
     const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be returned.` : '';
     return `Returned ${detectedName} to intake and removed its sidecar. The scanner will detect it on the next poll.${extra}`;
   }
+  const sentIntakeName = safePdfName(url.searchParams.get('sentIntake') || '');
+  if (sentIntakeName) {
+    return `Sent ${sentIntakeName} back to intake and removed its sidecar. The scanner will detect it on the next poll.`;
+  }
   const relocatedName = safePdfName(url.searchParams.get('relocated') || '');
   if (relocatedName) {
     const stem = relocatedName.replace(/\.pdf$/i, '');
