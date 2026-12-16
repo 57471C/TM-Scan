@@ -384,10 +384,11 @@ async fn process_pdf(
 /// sidecar to archive. A non-2xx response or a timeout leaves them in processed.
 async fn send_processed(
     processed: &Path,
+    exceptions: &Path,
     archive: &Path,
     templates: &[template::Template],
 ) {
-    send_processed_with(processed, archive, templates, &LiveUpload).await;
+    send_processed_with(processed, exceptions, archive, templates, &LiveUpload).await;
 }
 
 trait FileHoldUpload {
@@ -396,9 +397,7 @@ trait FileHoldUpload {
         pdf: &'a Path,
         template: &'a template::Template,
         sidecar: &'a template::ReviewSidecar,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
-    >;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
 }
 
 struct LiveUpload;
@@ -409,15 +408,14 @@ impl FileHoldUpload for LiveUpload {
         pdf: &'a Path,
         template: &'a template::Template,
         sidecar: &'a template::ReviewSidecar,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(swp_api::upload_filehold_document(pdf, template, sidecar))
     }
 }
 
 async fn send_processed_with(
     processed: &Path,
+    exceptions: &Path,
     archive: &Path,
     templates: &[template::Template],
     upload: &impl FileHoldUpload,
@@ -443,12 +441,13 @@ async fn send_processed_with(
     }
     pdfs.sort();
     for pdf in pdfs {
-        send_one(&pdf, archive, templates, upload).await;
+        send_one(&pdf, exceptions, archive, templates, upload).await;
     }
 }
 
 async fn send_one(
     pdf: &Path,
+    exceptions: &Path,
     archive: &Path,
     templates: &[template::Template],
     upload: &impl FileHoldUpload,
@@ -456,15 +455,24 @@ async fn send_one(
     let json_path = pdf.with_extension("json");
     let bytes = match tokio::fs::read(&json_path).await {
         Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            move_invalid_sidecar(pdf, exceptions, "sidecar is missing").await;
+            return;
+        }
         Err(err) => {
-            tracing::error!("Could not read sidecar for {:?}: {}", pdf, err);
+            move_invalid_sidecar(
+                pdf,
+                exceptions,
+                &format!("sidecar could not be read ({err})"),
+            )
+            .await;
             return;
         }
     };
     let mut sidecar: template::ReviewSidecar = match serde_json::from_slice(&bytes) {
         Ok(sidecar) => sidecar,
         Err(err) => {
-            tracing::error!("Could not read sidecar for {:?}: {}", pdf, err);
+            move_invalid_sidecar(pdf, exceptions, &format!("sidecar is invalid ({err})")).await;
             return;
         }
     };
@@ -505,11 +513,7 @@ async fn send_one(
                 Err(message) => {
                     sidecar.filehold_error = Some(message.clone());
                     if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
-                        tracing::error!(
-                            "Could not record FileHold error for {:?}: {:#}",
-                            pdf,
-                            err
-                        );
+                        tracing::error!("Could not record FileHold error for {:?}: {:#}", pdf, err);
                     }
                     tracing::error!("{message}");
                 }
@@ -520,11 +524,7 @@ async fn send_one(
             if sidecar.filehold_error.as_deref() != Some(message.as_str()) {
                 sidecar.filehold_error = Some(message);
                 if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
-                    tracing::error!(
-                        "Could not record FileHold error for {:?}: {:#}",
-                        pdf,
-                        err
-                    );
+                    tracing::error!("Could not record FileHold error for {:?}: {:#}", pdf, err);
                 }
             }
         }
@@ -726,8 +726,51 @@ async fn send_outbounds(
             continue;
         }
         seen.push(route.outbound.clone());
-        send_processed(&route.outbound, archive, templates).await;
+        send_processed(&route.outbound, &route.exceptions, archive, templates).await;
     }
+}
+
+/// A missing, unreadable, or invalid sidecar cannot be filed. Move the PDF and
+/// any partial sidecar out of outbound so FileHold is not retried.
+async fn move_invalid_sidecar(pdf: &Path, exceptions: &Path, reason: &str) {
+    match relocate_outbound_pair(pdf, exceptions).await {
+        Ok(()) => tracing::error!("Moved {:?} to exceptions because {reason}", pdf),
+        Err(err) => {
+            tracing::error!(
+                "Could not move {:?} to exceptions because {reason}: {err}",
+                pdf
+            )
+        }
+    }
+}
+
+async fn relocate_outbound_pair(pdf: &Path, exceptions: &Path) -> Result<(), String> {
+    let Some(name) = pdf.file_name() else {
+        return Err("the PDF has no file name".to_string());
+    };
+    if let Err(err) = tokio::fs::create_dir_all(exceptions).await {
+        return Err(format!("could not create exceptions ({err})"));
+    }
+    let dest_pdf = exceptions.join(name);
+    let src_json = pdf.with_extension("json");
+    let dest_json = dest_pdf.with_extension("json");
+    if dest_pdf.exists() || dest_json.exists() {
+        return Err(format!(
+            "{} is already in exceptions",
+            name.to_string_lossy()
+        ));
+    }
+    if let Err(err) = tokio::fs::rename(pdf, &dest_pdf).await {
+        return Err(err.to_string());
+    }
+    if !src_json.exists() {
+        return Ok(());
+    }
+    if let Err(err) = tokio::fs::rename(&src_json, &dest_json).await {
+        let _ = tokio::fs::rename(&dest_pdf, pdf).await;
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 /// New PDFs to OCR this pass, and the directory entries that stay seen.
@@ -800,7 +843,9 @@ mod tests {
 
     #[test]
     fn intake_pass_takes_ten_new_pdfs_and_leaves_the_rest_unseen() {
-        let paths: Vec<PathBuf> = (0..12).map(|n| PathBuf::from(format!("/in/{n}.pdf"))).collect();
+        let paths: Vec<PathBuf> = (0..12)
+            .map(|n| PathBuf::from(format!("/in/{n}.pdf")))
+            .collect();
         let (batch, current) =
             super::select_intake_batch(&paths, &HashSet::new(), super::PDFS_PER_PASS);
         assert_eq!(batch.len(), 10);
@@ -964,9 +1009,8 @@ mod tests {
             _pdf: &'a std::path::Path,
             _template: &'a super::template::Template,
             _sidecar: &'a super::template::ReviewSidecar,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>,
-        > {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
             *self.calls.lock().expect("calls") += 1;
             let result = self
                 .results
@@ -979,7 +1023,8 @@ mod tests {
     }
 
     fn load_template(name: &str) -> super::template::Template {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../templates/{name}"));
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../templates/{name}"));
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
@@ -995,6 +1040,7 @@ mod tests {
         ));
         std::fs::create_dir_all(dir.join("processed")).unwrap();
         std::fs::create_dir_all(dir.join("archive")).unwrap();
+        std::fs::create_dir_all(dir.join("exceptions")).unwrap();
         dir
     }
 
@@ -1045,14 +1091,22 @@ mod tests {
             results: std::sync::Mutex::new(vec![Ok(())]),
             calls: std::sync::Mutex::new(0),
         };
-        super::send_processed_with(&processed, &archive, &[load_template("Accounts_AccountsAP.json")], &upload).await;
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &[load_template("Accounts_AccountsAP.json")],
+            &upload,
+        )
+        .await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         assert!(!processed.join("BAYFORD-500560.PDF").exists());
         assert!(!processed.join("BAYFORD-500560.json").exists());
         assert!(archive.join("BAYFORD-500560.PDF").exists());
         assert!(archive.join("BAYFORD-500560.json").exists());
         let saved: super::template::ReviewSidecar =
-            serde_json::from_slice(&std::fs::read(archive.join("BAYFORD-500560.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(archive.join("BAYFORD-500560.json")).unwrap())
+                .unwrap();
         assert!(saved.filehold_sent);
         assert!(saved.filehold_error.is_none());
         let _ = std::fs::remove_dir_all(&root);
@@ -1072,15 +1126,33 @@ mod tests {
             calls: std::sync::Mutex::new(0),
         };
         let templates = [load_template("Accounts_AccountsAP.json")];
-        super::send_processed_with(&processed, &archive, &templates, &upload).await;
-        super::send_processed_with(&processed, &archive, &templates, &upload).await;
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+        )
+        .await;
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+        )
+        .await;
         assert_eq!(*upload.calls.lock().unwrap(), 2);
         assert!(processed.join("BAYFORD-500560.PDF").exists());
         assert!(!archive.join("BAYFORD-500560.PDF").exists());
         let saved: super::template::ReviewSidecar =
-            serde_json::from_slice(&std::fs::read(processed.join("BAYFORD-500560.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(processed.join("BAYFORD-500560.json")).unwrap())
+                .unwrap();
         assert!(!saved.filehold_sent);
-        assert_eq!(saved.filehold_error.as_deref(), Some("FileHold upload timed out"));
+        assert_eq!(
+            saved.filehold_error.as_deref(),
+            Some("FileHold upload timed out")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1094,7 +1166,14 @@ mod tests {
             results: std::sync::Mutex::new(vec![Err("should not post".into())]),
             calls: std::sync::Mutex::new(0),
         };
-        super::send_processed_with(&processed, &archive, &[load_template("Accounts_AccountsAP.json")], &upload).await;
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &[load_template("Accounts_AccountsAP.json")],
+            &upload,
+        )
+        .await;
         assert_eq!(*upload.calls.lock().unwrap(), 0);
         assert!(archive.join("BAYFORD-500560.PDF").exists());
         assert!(archive.join("BAYFORD-500560.json").exists());
@@ -1115,7 +1194,14 @@ mod tests {
             results: std::sync::Mutex::new(vec![Err("should not post".into())]),
             calls: std::sync::Mutex::new(0),
         };
-        super::send_processed_with(&processed, &archive, &[load_template("example.json")], &upload).await;
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &[load_template("example.json")],
+            &upload,
+        )
+        .await;
         assert_eq!(*upload.calls.lock().unwrap(), 0);
         assert!(processed.join("form.pdf").exists());
         assert!(!archive.join("form.pdf").exists());
@@ -1135,13 +1221,66 @@ mod tests {
         std::fs::create_dir(archive.join("keep-dir")).unwrap();
         let now = std::time::SystemTime::now();
         let old = now - std::time::Duration::from_secs(10 * 24 * 60 * 60 + 60);
-        std::fs::File::open(&old_pdf).unwrap().set_modified(old).unwrap();
-        std::fs::File::open(&old_json).unwrap().set_modified(old).unwrap();
+        std::fs::File::open(&old_pdf)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::File::open(&old_json)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         super::purge_archive(&archive, now).await;
         assert!(!old_pdf.exists());
         assert!(!old_json.exists());
         assert!(fresh.exists());
         assert!(archive.join("keep-dir").is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_sidecar_moves_to_exceptions_and_is_not_uploaded() {
+        let root = scratch("bad-sidecar");
+        let processed = root.join("processed");
+        let exceptions = root.join("exceptions");
+        let archive = root.join("archive");
+        std::fs::write(processed.join("EMPTY-1.PDF"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(processed.join("EMPTY-1.json"), b"").unwrap();
+        std::fs::write(processed.join("MISSING-2.PDF"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(processed.join("BROKEN-3.PDF"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(processed.join("BROKEN-3.json"), b"{").unwrap();
+        std::fs::write(exceptions.join("TAKEN-4.PDF"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(processed.join("TAKEN-4.PDF"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(processed.join("TAKEN-4.json"), b"").unwrap();
+        write_pair(&processed, "BAYFORD-500560.PDF", &invoice_sidecar(false));
+        let upload = ScriptedUpload {
+            results: std::sync::Mutex::new(vec![Ok(())]),
+            calls: std::sync::Mutex::new(0),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        super::send_processed_with(&processed, &exceptions, &archive, &templates, &upload).await;
+        assert_eq!(*upload.calls.lock().unwrap(), 1);
+        for name in [
+            "EMPTY-1.PDF",
+            "EMPTY-1.json",
+            "MISSING-2.PDF",
+            "BROKEN-3.PDF",
+            "BROKEN-3.json",
+        ] {
+            assert!(!processed.join(name).exists(), "{name} stayed in processed");
+            assert!(exceptions.join(name).exists(), "{name} was not moved");
+        }
+        assert!(!exceptions.join("MISSING-2.json").exists());
+        assert_eq!(std::fs::read(exceptions.join("EMPTY-1.json")).unwrap(), b"");
+        assert_eq!(
+            std::fs::read(exceptions.join("BROKEN-3.json")).unwrap(),
+            b"{"
+        );
+        assert!(processed.join("TAKEN-4.PDF").exists());
+        assert!(processed.join("TAKEN-4.json").exists());
+        assert!(archive.join("BAYFORD-500560.PDF").exists());
+        super::send_processed_with(&processed, &exceptions, &archive, &templates, &upload).await;
+        assert_eq!(*upload.calls.lock().unwrap(), 1);
+        assert!(processed.join("TAKEN-4.PDF").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
