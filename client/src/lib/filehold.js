@@ -272,12 +272,15 @@ function usableSchema(value) {
  * Template metadata fields only, in template order. A trailing space in a key is kept.
  * `{filename}` is the document name, which is the archive filename without its extension.
  * Employee Number is a JSON integer. Every other value stays a string.
+ * Production templates send Jobcard Number and FileDate, plus Part Code only
+ * when a part code was extracted. Document Name and BatchNo are never sent.
  * @param {any} template
  * @param {any} sidecar
  * @param {Date} now
  * @param {string} documentName
  */
 function metadataJson(template, sidecar, now, documentName) {
+  if (isProductionTemplate(template)) return productionMetadata(sidecar, now);
   /** @type {Record<string, string | number>} */
   const pairs = {};
   const raw = template?.filehold?.metadataFields;
@@ -296,6 +299,34 @@ function metadataJson(template, sidecar, now, documentName) {
     pairs[name] = expanded;
   }
   if (Object.keys(pairs).length === 0) return null;
+  return JSON.stringify(pairs);
+}
+
+function isProductionTemplate(template) {
+  const id = text(template?.id);
+  return id === 'Production_jobcard' || id === 'Production_stock';
+}
+
+/** @param {any} sidecar @param {string} name */
+function sidecarField(sidecar, name) {
+  const fields = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
+  const field = fields[name];
+  const raw = field && typeof field === 'object' ? field.value : field;
+  return raw == null ? '' : String(raw).trim();
+}
+
+/**
+ * ScanProduction metadata. An empty or missing part code is omitted, including
+ * the unreplaced `{part_code}` placeholder. Document Name and BatchNo are not sent.
+ * @param {any} sidecar
+ * @param {Date} now
+ */
+function productionMetadata(sidecar, now) {
+  /** @type {Record<string, string>} */
+  const pairs = { 'Jobcard Number': sidecarField(sidecar, 'job_number') };
+  const partCode = sidecarField(sidecar, 'part_code');
+  if (partCode) pairs['Part Code'] = partCode;
+  pairs.FileDate = todayDdMmYyyy(now);
   return JSON.stringify(pairs);
 }
 

@@ -224,6 +224,58 @@ test('FileHold errors hide the API token', () => {
   assert.equal(fileHoldResult(200, `{"status":"error","data":"folder ${token}"}`, token), 'folder');
 });
 
+test('production metadata omits Document Name, BatchNo, and an empty part code', () => {
+  const now = new Date('2026-12-16T03:00:00.000Z');
+  const template = {
+    id: 'Production_jobcard',
+    output: { rename: '{job_number}.pdf' },
+    filehold: {
+      folderPath: 'a Triple M/Scanned Files/Production',
+      schemaName: 'ScanProduction',
+      metadataFields: [
+        { name: 'Document Name', value: '{job_number}' },
+        { name: 'Jobcard Number', value: 'WRONG' },
+        { name: 'Part Code', value: '{part_code}' },
+        { name: 'BatchNo', value: '' },
+        { name: 'FileDate', value: '' }
+      ]
+    }
+  };
+  const missing = fileholdRequest(template, sidecar({ job_number: '17975654' }), now);
+  assert.equal(missing.metadata, '{"Jobcard Number":"17975654","FileDate":"16-12-2026"}');
+  assert.equal(missing.metadata.includes('Document Name'), false);
+  assert.equal(missing.metadata.includes('BatchNo'), false);
+  assert.equal(missing.metadata.includes('Part Code'), false);
+  const coded = fileholdRequest(
+    template,
+    sidecar({ job_number: '17975654', part_code: '4AHTRA0980L' }),
+    now
+  );
+  assert.equal(
+    coded.metadata,
+    '{"Jobcard Number":"17975654","Part Code":"4AHTRA0980L","FileDate":"16-12-2026"}'
+  );
+  const stock = fileholdRequest(
+    {
+      id: 'Production_stock',
+      output: { rename: '{document_name}.pdf' },
+      filehold: {
+        folderPath: 'a Triple M/Scanned Files/StockCounts',
+        schemaName: 'ScanProduction',
+        metadataFields: [
+          { name: 'Document Name', value: '{document_name}' },
+          { name: 'BatchNo', value: '{batch_no}' },
+          { name: 'Part Code', value: '{part_code}' }
+        ]
+      }
+    },
+    sidecar({ document_name: '202612164AHTRA0980L', batch_no: '12345678', part_code: '   ' }),
+    now
+  );
+  assert.equal(stock.documentName, '202612164AHTRA0980L');
+  assert.equal(stock.metadata, '{"Jobcard Number":"","FileDate":"16-12-2026"}');
+});
+
 test('the upload posts multipart fields and the API key header', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-filehold-api-'));
   const pdf = path.join(dir, 'scan.pdf');

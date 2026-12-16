@@ -948,6 +948,8 @@ pub(crate) struct FileHoldParts {
 
 /// Expanded FileHold form values. `metadata` is only the template's
 /// metadata fields, in that order, and is omitted when the list is empty.
+/// Production templates do not use that list. They send Jobcard Number and
+/// FileDate, plus Part Code only when a part code was extracted.
 pub(crate) fn prepare_filehold(
     template: &Template,
     sidecar: &ReviewSidecar,
@@ -1109,11 +1111,36 @@ fn employee_number(value: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+fn is_production_template(template: &Template) -> bool {
+    template.id == "Production_jobcard" || template.id == "Production_stock"
+}
+
+/// ScanProduction accepts Jobcard Number and FileDate, and Part Code when it
+/// has a value. Document Name is not on the schema. BatchNo must be a number,
+/// and an empty or unreplaced Part Code is rejected, so those are left out.
+fn production_metadata_pairs(sidecar: &ReviewSidecar) -> Vec<(String, MetaJsonValue)> {
+    let mut pairs = vec![(
+        "Jobcard Number".to_string(),
+        MetaJsonValue::Text(field_text(sidecar, "job_number").unwrap_or("").to_string()),
+    )];
+    if let Some(part_code) = field_text(sidecar, "part_code") {
+        pairs.push(("Part Code".to_string(), MetaJsonValue::Text(part_code.to_string())));
+    }
+    pairs.push((
+        "FileDate".to_string(),
+        MetaJsonValue::Text(today_dd_mm_yyyy()),
+    ));
+    pairs
+}
+
 fn metadata_json(
     template: &Template,
     sidecar: &ReviewSidecar,
     document_name: &str,
 ) -> Option<String> {
+    if is_production_template(template) {
+        return encode_metadata(&production_metadata_pairs(sidecar));
+    }
     let mut pairs: Vec<(String, MetaJsonValue)> = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
     for field in &template.filehold.metadata_fields {
@@ -1135,6 +1162,10 @@ fn metadata_json(
         }
         pairs.push((name.to_string(), MetaJsonValue::Text(value)));
     }
+    encode_metadata(&pairs)
+}
+
+fn encode_metadata(pairs: &[(String, MetaJsonValue)]) -> Option<String> {
     if pairs.is_empty() {
         return None;
     }
@@ -3337,13 +3368,51 @@ mod tests {
         let parts = prepare_filehold(&template, &coded).unwrap();
         assert_eq!(parts.document_name, "17975654");
         assert_eq!(parts.archive_name, "17975654.pdf");
+        let file_date = today_dd_mm_yyyy();
         let metadata = parts.metadata.unwrap();
-        assert!(!metadata.contains("Document Name"));
-        assert!(!metadata.contains("DocumentName"));
-        assert!(metadata.contains("\"Jobcard Number\":\"17975654\""));
-        assert!(metadata.contains("\"Part Code\":\"4AHTRA0980L\""));
-        assert!(!metadata.contains("BatchNo"));
-        assert!(metadata.contains("\"FileDate\":\""));
+        assert_eq!(
+            metadata,
+            format!(
+                r#"{{"Jobcard Number":"17975654","Part Code":"4AHTRA0980L","FileDate":"{file_date}"}}"#
+            )
+        );
+        let blank_meta = format!(r#"{{"Jobcard Number":"17975654","FileDate":"{file_date}"}}"#);
+        let blank_parts = prepare_filehold(&template, &blank).unwrap();
+        assert_eq!(blank_parts.metadata.as_deref(), Some(blank_meta.as_str()));
+        let blank_csv = render_output_csv(&template, &blank, "17975654.pdf").unwrap();
+        assert!(blank_csv.contains(",17975654,,"));
+        blank.fields.remove("part_code");
+        let absent = prepare_filehold(&template, &blank).unwrap();
+        assert_eq!(absent.metadata.as_deref(), Some(blank_meta.as_str()));
+        let mut dirty = template.clone();
+        dirty.filehold.metadata_fields = vec![
+            FileHoldField {
+                name: "Document Name".into(),
+                value: "{job_number}".into(),
+            },
+            FileHoldField {
+                name: "BatchNo".into(),
+                value: "".into(),
+            },
+            FileHoldField {
+                name: "Part Code".into(),
+                value: "{part_code}".into(),
+            },
+            FileHoldField {
+                name: "Jobcard Number".into(),
+                value: "WRONG".into(),
+            },
+        ];
+        blank.fields.insert(
+            "part_code".into(),
+            ExtractedField {
+                value: Some("   ".into()),
+                confidence: 0.0,
+            },
+        );
+        let dirty_parts = prepare_filehold(&dirty, &blank).unwrap();
+        assert_eq!(dirty_parts.metadata, blank_parts.metadata);
+        assert!(!dirty_parts.metadata.unwrap().contains("BatchNo"));
         let csv = render_output_csv(&template, &coded, "17975654.pdf").unwrap();
         let mut lines = csv.lines();
         assert_eq!(
@@ -3358,8 +3427,6 @@ mod tests {
         assert!(row.contains(&expand_output_value("{file_date}", &coded)));
         assert!(!row.contains("{part_code}"));
         assert!(!row.contains("{PDFfilename}"));
-        let blank_csv = render_output_csv(&template, &blank, "17975654.pdf").unwrap();
-        assert!(blank_csv.contains(",17975654,,"));
     }
 
     #[test]
@@ -3506,16 +3573,16 @@ Part Code: 4AHTRA0980L
         assert_eq!(parts.document_name, document_name);
         assert_eq!(parts.archive_name, format!("{document_name}.pdf"));
         let metadata = parts.metadata.unwrap();
-        assert!(!metadata.contains("Document Name"));
-        assert!(!metadata.contains("DocumentName"));
-        assert!(metadata.contains("\"Jobcard Number\":\"\""));
-        assert!(metadata.contains("\"Part Code\":\"4AHTRA0980L\""));
-        assert!(!metadata.contains("BatchNo"));
-        assert!(metadata.contains("\"FileDate\":\""));
+        let file_date = today_dd_mm_yyyy();
+        assert_eq!(
+            metadata,
+            format!(
+                r#"{{"Jobcard Number":"","Part Code":"4AHTRA0980L","FileDate":"{file_date}"}}"#
+            )
+        );
 
         let csv = render_output_csv(&stock, &sidecar, "ignored.pdf").unwrap();
         let row = csv.lines().nth(1).unwrap();
-        let file_date = today_dd_mm_yyyy();
         assert_eq!(
             row,
             format!(
@@ -3528,6 +3595,14 @@ Part Code: 4AHTRA0980L
         let batch_only = "Batch No: 654321";
         let batch_sidecar = ReviewSidecar::from_template(&stock, batch_only, String::new(), "2.pdf", "ocr", vec![]);
         assert_eq!(batch_sidecar.fields["part_code"].value, None);
+        let batch_meta = prepare_filehold(&stock, &batch_sidecar).unwrap().metadata.unwrap();
+        assert_eq!(
+            batch_meta,
+            format!(r#"{{"Jobcard Number":"","FileDate":"{}"}}"#, today_dd_mm_yyyy())
+        );
+        assert!(!batch_meta.contains("Part Code"));
+        assert!(!batch_meta.contains("BatchNo"));
+        assert!(!batch_meta.contains("Document Name"));
         assert_eq!(batch_sidecar.status, "matched");
         assert!(routes_to_processed(&stock, &batch_sidecar));
         assert_eq!(
