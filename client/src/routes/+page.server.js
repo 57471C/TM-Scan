@@ -5,6 +5,7 @@ import {
   approveHref,
   documentDetail,
   isAdmin,
+  possiblyBlankDocument,
   safeFieldName,
   safePdfName,
   tableRow
@@ -127,8 +128,13 @@ export async function load({ url, cookies }) {
       admin: isAdmin(user),
       accessLabel: accessLabel(user)
     },
-    documents: workspace.documents.map(tableRow),
-    selected: selected ? documentDetail(folder, selected) : null,
+    documents: workspace.documents.map((doc) => ({
+      ...tableRow(doc),
+      possibly_blank: possiblyBlankDocument(doc)
+    })),
+    selected: selected
+      ? { ...documentDetail(folder, selected), possibly_blank: possiblyBlankDocument(selected) }
+      : null,
     flows,
     assignableTemplates: flows.map((flow) => ({
       id: flow.id,

@@ -629,3 +629,16 @@ function textFromList(fieldList, name) {
   const field = fieldList.find((item) => item.name === name);
   return field?.value ?? '';
 }
+
+/** A page is possibly blank when its sidecar preview has fewer than 20 non-whitespace characters. */
+export function possiblyBlankDocument(doc) {
+  const status = typeof doc?.status === 'string' ? doc.status : '';
+  if (status === 'no sidecar' || status === 'invalid sidecar' || status === 'unreadable sidecar') return false;
+  const text = typeof doc?.ocr_preview === 'string' ? doc.ocr_preview : '';
+  let count = 0;
+  for (const ch of text) {
+    if (!/\s/u.test(ch)) count += 1;
+    if (count >= 20) return false;
+  }
+  return true;
+}

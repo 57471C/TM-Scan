@@ -23,6 +23,7 @@ import {
   visibleFolders,
   workspaceHref
 } from './access.js';
+import { possiblyBlankDocument } from './access.js';
 
 const HASH = '$2b$10$lMynrUHKRpigybDTPBBWqOe1ZJATemZltfci5cP4teKu3mBRFRHPO';
 const admin = { username: 'admin', templates: ['*'] };
@@ -280,4 +281,15 @@ test('workspace links keep the folder and document', () => {
   const folders = [{ id: 'review' }, { id: 'templates' }, { id: 'archive' }, { id: 'processed' }];
   assert.deepEqual(visibleFolders(folders, true).map((folder) => folder.id), ['review', 'templates', 'archive', 'processed']);
   assert.deepEqual(visibleFolders(folders, false).map((folder) => folder.id), ['review', 'processed']);
+});
+
+test('a short exceptions preview is possibly blank and a missing sidecar is not', () => {
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: '' }), true);
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: '   \n' }), true);
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: 'x'.repeat(19) }), true);
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: `x${' '.repeat(30)}y` }), true);
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: 'x'.repeat(20) }), false);
+  assert.equal(possiblyBlankDocument({ status: 'no sidecar', ocr_preview: '' }), false);
+  assert.equal(possiblyBlankDocument({ status: 'invalid sidecar', ocr_preview: '' }), false);
+  assert.equal(possiblyBlankDocument({ status: 'unreadable sidecar', ocr_preview: '' }), false);
 });

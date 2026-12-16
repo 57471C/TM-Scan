@@ -1336,11 +1336,19 @@
                     <span class="block truncate leading-6" dir="auto">{blank(doc.template)}</span>
                   </td>
                   <td class="overflow-hidden px-2 py-1">
-                    <span
-                      class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(docStatus)}"
-                      data-status={docStatus}
-                      title={docStatus}
-                    >{statusLabel(docStatus)}</span>
+                    <span class="flex items-center gap-1 overflow-hidden">
+                      <span
+                        class="type-chip inline-flex max-w-full truncate rounded-full px-2 py-0.5 {statusClass(docStatus)}"
+                        data-status={docStatus}
+                        title={docStatus}
+                      >{statusLabel(docStatus)}</span>
+                      {#if data.folder === 'exceptions' && doc.possibly_blank}
+                        <span
+                          class="type-chip inline-flex max-w-full shrink-0 truncate rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-950 dark:text-amber-200 dark:ring-amber-800"
+                          data-possibly-blank
+                        >Possibly blank</span>
+                      {/if}
+                    </span>
                   </td>
                   <td class="type-data overflow-hidden px-2 py-1 pr-3 text-right {selected ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}" title={doc.staff_id || ''}>
                     <span class="block truncate leading-6" dir="auto">{blank(doc.staff_id)}</span>
@@ -1450,6 +1458,12 @@
               >
                 {statusLabel(selectedStatus)}
               </span>
+              {#if data.folder === 'exceptions' && data.selected.possibly_blank}
+                <span
+                  class="type-chip inline-flex shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-950 dark:text-amber-200 dark:ring-amber-800"
+                  data-possibly-blank
+                >Possibly blank</span>
+              {/if}
               {#if typeof data.selected.overall_confidence === 'number'}
                 <span class="type-data text-xs {confidenceClass(data.selected.overall_confidence)}">
                   conf {confidence(data.selected.overall_confidence)}
@@ -1665,6 +1679,17 @@
                 {/if}
 
                 <div class="shrink-0 border-t border-zinc-200 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/80">
+                  {#if data.folder === 'exceptions' && data.selected?.possibly_blank}
+                    <button
+                      class="motion-btn btn-tactile mb-2 flex w-full items-center justify-center rounded-md bg-rose-700 px-3 py-2 text-sm font-medium text-white hover:bg-rose-600"
+                      type="button"
+                      data-delete-blank
+                      title="Removes this PDF and its sidecar from Exceptions."
+                      on:click={() => askDelete(data.selected.filename)}
+                    >
+                      Delete blank
+                    </button>
+                  {/if}
                   {#if data.folder === 'review'}
                     <form
                       id="approve-form"
