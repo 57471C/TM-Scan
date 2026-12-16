@@ -2815,6 +2815,7 @@ mod tests {
             template.output.rename.as_deref(),
             Some("{StaffID}-{DocName}-{yyyymmdd}.pdf")
         );
+        assert!(template.output.csv.is_none());
         let sidecar = note_sidecar(&[
             ("swpd", "20261207"),
             ("staff_id", "4130"),
@@ -2824,6 +2825,7 @@ mod tests {
             ("WorkArea", "Steel Proc (PRO)"),
         ]);
         assert!(!routes_to_processed(&template, &sidecar));
+        assert!(render_output_csv(&template, &sidecar, "4130-SWP.pdf").is_none());
         assert!(swp_output_name_ready(&sidecar));
         assert_eq!(
             expand_output_value(template.output.rename.as_deref().unwrap(), &sidecar),
@@ -2876,6 +2878,7 @@ mod tests {
         assert!(!text.contains("HR-WHS"));
         assert!(!text.contains("ddmmyyyy"));
         let template: Template = serde_json::from_str(&text).unwrap();
+        assert!(template.output.csv.is_none());
         let sidecar = note_sidecar(&[
             ("vendor", "BAYFORD"),
             ("order", "500560"),
@@ -2886,6 +2889,7 @@ mod tests {
             expand_output_value("{vendor}-{order}.PDF", &sidecar),
             "BAYFORD-500560.PDF"
         );
+        assert!(render_output_csv(&template, &sidecar, "BAYFORD-500560.PDF").is_none());
         let parts = prepare_filehold(&template, &sidecar).unwrap();
         assert_eq!(parts.document_name, "BAYFORD-500560");
         assert_eq!(parts.archive_name, "BAYFORD-500560.PDF");
@@ -3379,8 +3383,8 @@ mod tests {
         let blank_meta = format!(r#"{{"Jobcard Number":"17975654","FileDate":"{file_date}"}}"#);
         let blank_parts = prepare_filehold(&template, &blank).unwrap();
         assert_eq!(blank_parts.metadata.as_deref(), Some(blank_meta.as_str()));
-        let blank_csv = render_output_csv(&template, &blank, "17975654.pdf").unwrap();
-        assert!(blank_csv.contains(",17975654,,"));
+        assert!(template.output.csv.is_none());
+        assert!(render_output_csv(&template, &blank, "17975654.pdf").is_none());
         blank.fields.remove("part_code");
         let absent = prepare_filehold(&template, &blank).unwrap();
         assert_eq!(absent.metadata.as_deref(), Some(blank_meta.as_str()));
@@ -3413,20 +3417,7 @@ mod tests {
         let dirty_parts = prepare_filehold(&dirty, &blank).unwrap();
         assert_eq!(dirty_parts.metadata, blank_parts.metadata);
         assert!(!dirty_parts.metadata.unwrap().contains("BatchNo"));
-        let csv = render_output_csv(&template, &coded, "17975654.pdf").unwrap();
-        let mut lines = csv.lines();
-        assert_eq!(
-            lines.next().unwrap(),
-            "ImportType,ImportFileName,DocumentSchema,Document Name,Jobcard Number,Part Code,BatchNo,FileDate,Auto-filing Destination"
-        );
-        let row = lines.next().unwrap();
-        assert!(row.contains(
-            r"Document,\\abbyy\abbyyexport\GeneralScans\17975654.pdf,ScanProduction,17975654,17975654,4AHTRA0980L,"
-        ));
-        assert!(row.contains(",a Triple M/Scanned Files/Production/"));
-        assert!(row.contains(&expand_output_value("{file_date}", &coded)));
-        assert!(!row.contains("{part_code}"));
-        assert!(!row.contains("{PDFfilename}"));
+        assert!(render_output_csv(&template, &coded, "17975654.pdf").is_none());
     }
 
     #[test]
@@ -3506,7 +3497,7 @@ mod tests {
     }
 
     #[test]
-    fn production_stock_matches_before_a_job_card_and_keeps_the_filename_token() {
+    fn production_stock_matches_before_a_job_card_without_a_csv() {
         let stock = load_repo_template("Production_stock.json");
         let job = load_repo_template("Production_jobcard.json");
         assert_eq!(stock.id, "Production_stock");
@@ -3515,7 +3506,7 @@ mod tests {
         assert!(stock.split.is_none());
         assert_eq!(stock.classification.priority, 1);
         assert!(stock.classification.match_mode.as_deref() == Some("any"));
-        assert!(!stock.output.csv.as_ref().unwrap().expand_filename);
+        assert!(stock.output.csv.is_none());
         assert_eq!(
             stock.filehold.folder_path,
             "a Triple M/Scanned Files/StockCounts"
@@ -3581,16 +3572,7 @@ Part Code: 4AHTRA0980L
             )
         );
 
-        let csv = render_output_csv(&stock, &sidecar, "ignored.pdf").unwrap();
-        let row = csv.lines().nth(1).unwrap();
-        assert_eq!(
-            row,
-            format!(
-                r"Document,\\filehold\TMScanned\output\StockCounts\{{PDFfilename}},ScanProduction,{document_name},,4AHTRA0980L,12345678,{file_date},a Triple M/Scanned Files/StockCounts/"
-            )
-        );
-        assert!(row.contains("{PDFfilename}"));
-        assert!(!row.contains("ignored.pdf"));
+        assert!(render_output_csv(&stock, &sidecar, "ignored.pdf").is_none());
 
         let batch_only = "Batch No: 654321";
         let batch_sidecar = ReviewSidecar::from_template(&stock, batch_only, String::new(), "2.pdf", "ocr", vec![]);
@@ -3609,8 +3591,7 @@ Part Code: 4AHTRA0980L
             batch_sidecar.fields["document_name"].value.as_deref(),
             Some(format!("{}654321", today_yyyymmdd()).as_str())
         );
-        let batch_row = render_output_csv(&stock, &batch_sidecar, "ignored.pdf").unwrap();
-        assert!(batch_row.contains(&format!(",{}654321,,,654321,", today_yyyymmdd())));
+        assert!(render_output_csv(&stock, &batch_sidecar, "ignored.pdf").is_none());
 
         let noisy = "Batch No: 12345678\n350pcs 1st 10th\nBAYFORD-500560\n4AHTRA0980L";
         let noisy_sidecar = ReviewSidecar::from_template(&stock, noisy, String::new(), "3.pdf", "ocr", vec![]);

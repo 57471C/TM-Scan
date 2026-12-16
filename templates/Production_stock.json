@@ -32,33 +32,7 @@
     }
   ],
   "output": {
-    "type": "csv",
-    "rename": "{document_name}.pdf",
-    "csv": {
-      "expand_filename": false,
-      "columns": [
-        "ImportType",
-        "ImportFileName",
-        "DocumentSchema",
-        "Document Name",
-        "Jobcard Number",
-        "Part Code",
-        "BatchNo",
-        "FileDate",
-        "Auto-filing Destination"
-      ],
-      "values": [
-        "Document",
-        "\\\\filehold\\TMScanned\\output\\StockCounts\\{PDFfilename}",
-        "ScanProduction",
-        "{document_name}",
-        "",
-        "{part_code}",
-        "{batch_no}",
-        "{file_date}",
-        "a Triple M/Scanned Files/StockCounts/"
-      ]
-    }
+    "rename": "{document_name}.pdf"
   },
   "filehold": {
     "folderPath": "a Triple M/Scanned Files/StockCounts",

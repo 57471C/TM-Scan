@@ -31,32 +31,7 @@
     }
   ],
   "output": {
-    "type": "csv",
-    "rename": "{job_number}.pdf",
-    "csv": {
-      "columns": [
-        "ImportType",
-        "ImportFileName",
-        "DocumentSchema",
-        "Document Name",
-        "Jobcard Number",
-        "Part Code",
-        "BatchNo",
-        "FileDate",
-        "Auto-filing Destination"
-      ],
-      "values": [
-        "Document",
-        "\\\\abbyy\\abbyyexport\\GeneralScans\\{PDFfilename}",
-        "ScanProduction",
-        "{job_number}",
-        "{job_number}",
-        "{part_code}",
-        "",
-        "{file_date}",
-        "a Triple M/Scanned Files/Production/"
-      ]
-    }
+    "rename": "{job_number}.pdf"
   },
   "filehold": {
     "folderPath": "a Triple M/Scanned Files/Production",
