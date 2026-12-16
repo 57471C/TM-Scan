@@ -15,6 +15,8 @@ import {
   moveDocument,
   moveDocuments,
   openPdf,
+  intakeDirectoryForException,
+  retryDetectDocuments,
   visibleDocument
 } from './share.js';
 
@@ -935,5 +937,151 @@ test('filename template ids follow folder grants and archive stays admin-only', 
     await rm(root, { recursive: true, force: true });
     await rm(output, { recursive: true, force: true });
     await rm(input, { recursive: true, force: true });
+  }
+});
+
+test('intakeDirectoryForException follows the exceptions folder and breaks an intake tie', () => {
+  const whs = { id: 'WHS_SWP', exceptionsDir: '/dept/WHS/Exceptions', intakeDir: '/dept/WHS' };
+  const accounts = { id: 'Accounts_AccountsAP', exceptionsDir: '/dept/Accounts/Exceptions', intakeDir: '/dept/Accounts' };
+  const templates = new Map([
+    ['WHS_SWP', whs],
+    ['swp', whs],
+    ['Accounts_AccountsAP', accounts],
+    ['AccountsAP', accounts]
+  ]);
+  assert.equal(
+    intakeDirectoryForException({
+      directory: '/dept/WHS/Exceptions',
+      templates,
+      shareExceptions: '/share/exceptions',
+      shareIntake: '/share/intake',
+      templateId: null
+    }),
+    '/dept/WHS'
+  );
+  assert.equal(
+    intakeDirectoryForException({
+      directory: '/share/exceptions',
+      templates,
+      shareExceptions: '/share/exceptions',
+      shareIntake: '/share/intake',
+      templateId: null
+    }),
+    '/share/intake'
+  );
+  const sharedA = { id: 'a', exceptionsDir: '/dept/Shared/Exceptions', intakeDir: '/dept/A' };
+  const sharedB = { id: 'b', exceptionsDir: '/dept/Shared/Exceptions', intakeDir: '/dept/B' };
+  const ambiguous = new Map([
+    ['a', sharedA],
+    ['b', sharedB]
+  ]);
+  assert.throws(
+    () => intakeDirectoryForException({ directory: '/dept/Shared/Exceptions', templates: ambiguous, templateId: null }),
+    (error) => error instanceof ShareError && /ambiguous/.test(error.message)
+  );
+  assert.equal(
+    intakeDirectoryForException({
+      directory: '/dept/Shared/Exceptions',
+      templates: ambiguous,
+      templateId: 'b'
+    }),
+    '/dept/B'
+  );
+});
+
+test('retry detect returns exception PDFs to each template intake and deletes the sidecars', async () => {
+  const root = await makeShare();
+  const whsIn = await mkdtemp(path.join(tmpdir(), 'tm-scan-whs-in-'));
+  const whsEx = await mkdtemp(path.join(tmpdir(), 'tm-scan-whs-ex-'));
+  const accIn = await mkdtemp(path.join(tmpdir(), 'tm-scan-acc-in-'));
+  const accEx = await mkdtemp(path.join(tmpdir(), 'tm-scan-acc-ex-'));
+  const review = path.join(root, 'review');
+  const outbound = path.join(root, 'processed');
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'WHS_SWP.json'),
+      `${JSON.stringify({
+        id: 'swp',
+        name: 'Safe Work Procedure',
+        fields: [],
+        paths: { intake: whsIn, review, exceptions: whsEx, outbound }
+      })}\n`
+    );
+    await writeFile(
+      path.join(root, 'templates', 'Accounts_AccountsAP.json'),
+      `${JSON.stringify({
+        id: 'AccountsAP',
+        name: 'Accounts AP Invoice',
+        fields: [],
+        paths: { intake: accIn, review, exceptions: accEx, outbound }
+      })}\n`
+    );
+    await writeFile(path.join(whsEx, 'lost.pdf'), '%PDF-1.4 lost\n');
+    await writeFile(
+      path.join(whsEx, 'lost.json'),
+      `${JSON.stringify(sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'lost.pdf' }))}\n`
+    );
+    await writeFile(path.join(whsEx, 'lost.csv'), 'old,row\n');
+    await writeFile(path.join(whsIn, 'lost.json'), '{"stale":true}\n');
+    await writeFile(path.join(whsEx, 'bare.pdf'), '%PDF-1.4 bare\n');
+    await writeFile(path.join(accEx, 'invoice.pdf'), '%PDF-1.4 invoice\n');
+    await writeFile(
+      path.join(accEx, 'invoice.json'),
+      `${JSON.stringify(sidecar({ template_id: 'AccountsAP', status: 'unmatched', fields: {}, source_file: 'invoice.pdf' }))}\n`
+    );
+    await writeFile(path.join(root, 'exceptions', 'loose.pdf'), '%PDF-1.4 loose\n');
+    await writeFile(
+      path.join(root, 'exceptions', 'loose.json'),
+      `${JSON.stringify(sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'loose.pdf' }))}\n`
+    );
+    await writeFile(path.join(whsEx, 'clash.pdf'), '%PDF-1.4 clash-src\n');
+    await writeFile(path.join(whsEx, 'clash.json'), '{}\n');
+    await writeFile(path.join(whsIn, 'clash.pdf'), '%PDF-1.4 clash-dest\n');
+
+    await assert.rejects(
+      () => retryDetectDocuments({ root, filenames: ['../lost.pdf'], user: admin }),
+      (error) => error instanceof ShareError && /Choose a document/.test(error.message)
+    );
+    await assert.rejects(
+      () => retryDetectDocuments({ root, filenames: ['lost.pdf'], user: swpUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    assert.equal(await readFile(path.join(whsEx, 'lost.pdf'), 'utf8'), '%PDF-1.4 lost\n');
+
+    const result = await retryDetectDocuments({
+      root,
+      filenames: ['lost.pdf', 'lost.pdf', 'bare.pdf', 'invoice.pdf', 'loose.pdf', 'clash.pdf', 'missing.pdf'],
+      user: admin
+    });
+    assert.deepEqual(result.retried, ['lost.pdf', 'bare.pdf', 'invoice.pdf', 'loose.pdf']);
+    assert.deepEqual(result.failed, ['clash.pdf', 'missing.pdf']);
+
+    assert.equal(await readFile(path.join(whsIn, 'lost.pdf'), 'utf8'), '%PDF-1.4 lost\n');
+    assert.equal(await readFile(path.join(whsIn, 'bare.pdf'), 'utf8'), '%PDF-1.4 bare\n');
+    assert.equal(await readFile(path.join(accIn, 'invoice.pdf'), 'utf8'), '%PDF-1.4 invoice\n');
+    assert.equal(await readFile(path.join(root, 'intake', 'loose.pdf'), 'utf8'), '%PDF-1.4 loose\n');
+    await assert.rejects(readFile(path.join(whsEx, 'lost.pdf')));
+    await assert.rejects(readFile(path.join(whsEx, 'lost.json')));
+    await assert.rejects(readFile(path.join(whsEx, 'lost.csv')));
+    await assert.rejects(readFile(path.join(whsIn, 'lost.json')));
+    await assert.rejects(readFile(path.join(whsEx, 'bare.pdf')));
+    await assert.rejects(readFile(path.join(accEx, 'invoice.pdf')));
+    await assert.rejects(readFile(path.join(accEx, 'invoice.json')));
+    await assert.rejects(readFile(path.join(accIn, 'invoice.json')));
+    await assert.rejects(readFile(path.join(root, 'exceptions', 'loose.pdf')));
+    await assert.rejects(readFile(path.join(root, 'exceptions', 'loose.json')));
+    await assert.rejects(readFile(path.join(root, 'intake', 'loose.json')));
+    assert.equal(await readFile(path.join(whsEx, 'clash.pdf'), 'utf8'), '%PDF-1.4 clash-src\n');
+    assert.equal(await readFile(path.join(whsEx, 'clash.json'), 'utf8'), '{}\n');
+    assert.equal(await readFile(path.join(whsIn, 'clash.pdf'), 'utf8'), '%PDF-1.4 clash-dest\n');
+
+    const listed = await loadWorkspace(root, 'exceptions', admin);
+    assert.deepEqual(listed.documents.map((doc) => doc.filename), ['clash.pdf']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(whsIn, { recursive: true, force: true });
+    await rm(whsEx, { recursive: true, force: true });
+    await rm(accIn, { recursive: true, force: true });
+    await rm(accEx, { recursive: true, force: true });
   }
 });

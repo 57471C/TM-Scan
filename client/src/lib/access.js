@@ -408,7 +408,8 @@ export function parseTemplate(data, filename = '') {
     },
     reviewDir: absoluteDirectory(record, 'review'),
     exceptionsDir: absoluteDirectory(record, 'exceptions'),
-    outboundDir: absoluteDirectory(record, 'outbound')
+    outboundDir: absoluteDirectory(record, 'outbound'),
+    intakeDir: absoluteDirectory(record, 'intake')
   };
 }
 

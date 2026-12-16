@@ -100,6 +100,7 @@
   let assigning = false;
   let selectedAssignTemplate = '';
   let moving = false;
+  let detecting = false;
   let moveError = '';
   let theme = 'dark';
   let layoutReady = false;
@@ -417,6 +418,43 @@
       moveError = 'Could not move these documents';
     } finally {
       moving = false;
+    }
+  }
+
+  async function retryDetectSelected() {
+    const files = visibleNames.filter((name) => checked.includes(name));
+    if (files.length === 0 || data.folder !== 'exceptions' || detecting) return;
+    detecting = true;
+    moveError = '';
+    try {
+      const response = await fetch('/api/retry-detect', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ files })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not return these documents to intake';
+        return;
+      }
+      const returned = Array.isArray(body.retried) ? body.retried.filter((name) => typeof name === 'string') : [];
+      const failed = Array.isArray(body.failed) ? body.failed : [];
+      if (returned.length === 0) {
+        moveError = 'Could not return these documents to intake';
+        return;
+      }
+      const params = new URLSearchParams({ folder: 'exceptions' });
+      if (returned.length === 1) params.set('detected', returned[0]);
+      else params.set('detectedCount', String(returned.length));
+      if (failed.length > 0) params.set('detectFailed', String(failed.length));
+      const open = data.selected?.filename || '';
+      if (open && !returned.includes(open)) params.set('doc', open);
+      checked = checked.filter((name) => !returned.includes(name));
+      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+    } catch {
+      moveError = 'Could not return these documents to intake';
+    } finally {
+      detecting = false;
     }
   }
 
@@ -1097,6 +1135,18 @@
                   on:click={moveSelected}
                 >
                   {moving ? 'Moving…' : 'Move to processed'}
+                </button>
+              {/if}
+              {#if data.folder === 'exceptions'}
+                <button
+                  class="motion-btn rounded-md border border-sky-300 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-50 disabled:cursor-wait disabled:opacity-60 dark:border-sky-900 dark:text-sky-300 dark:hover:bg-sky-950"
+                  type="button"
+                  data-retry-detect
+                  disabled={detecting}
+                  title="Moves the PDF back to its template intake and deletes the sidecar. The scanner detects it on the next poll."
+                  on:click={retryDetectSelected}
+                >
+                  {detecting ? 'Returning…' : 'Retry detect'}
                 </button>
               {/if}
               <button

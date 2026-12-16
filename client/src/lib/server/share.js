@@ -682,6 +682,136 @@ export async function moveDocuments({ root, from, to, filenames, user }) {
 }
 
 /**
+ * Intake folder for an exceptions PDF.
+ * The directory that holds the PDF picks the template. Several templates can
+ * share that exceptions folder when they share one intake. A sidecar template
+ * id breaks a tie. A PDF in the share exceptions folder goes back to the share intake.
+ * @param {{ directory: string, templates: Map<string, { exceptionsDir?: string, intakeDir?: string }>, shareExceptions?: string | null, shareIntake?: string | null, templateId?: string | null }} input
+ */
+export function intakeDirectoryForException({ directory, templates, shareExceptions, shareIntake, templateId }) {
+  const dir = path.resolve(directory);
+  /** @type {{ exceptionsDir?: string, intakeDir?: string }[]} */
+  const owners = [];
+  const seen = new Set();
+  for (const template of templates.values()) {
+    if (!template || seen.has(template)) continue;
+    seen.add(template);
+    if (!template.exceptionsDir || path.resolve(template.exceptionsDir) !== dir) continue;
+    owners.push(template);
+  }
+
+  const named = templateId ? templates.get(String(templateId)) : null;
+  if (named?.intakeDir && owners.includes(named)) return path.resolve(named.intakeDir);
+
+  /** @type {string[]} */
+  const intakes = [];
+  for (const template of owners) {
+    if (!template.intakeDir) continue;
+    const intake = path.resolve(template.intakeDir);
+    if (!intakes.includes(intake)) intakes.push(intake);
+  }
+  if (intakes.length === 1) return intakes[0];
+  if (intakes.length > 1) throw new ShareError('Template intake is ambiguous');
+
+  const shareExc = shareExceptions ? path.resolve(shareExceptions) : '';
+  const shareIn = shareIntake ? path.resolve(shareIntake) : '';
+  if (shareIn && shareExc && dir === shareExc) return shareIn;
+  throw new ShareError('This document has no template intake folder');
+}
+
+/**
+ * Move one exceptions PDF back to its template intake and delete the sidecar.
+ * The scanner's next poll treats a PDF with no sidecar as a new document.
+ * @param {{ root: string | Record<string, string>, filename: string, user: { username: string, templates?: string[] } }} input
+ */
+async function retryDetectDocument({ root, filename, user }) {
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+  const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  const located = await findFolderFile(root, 'exceptions', name, templates);
+  if (!located) throw new ShareError('Document not found', 404);
+  const group = documentGroup(located.path);
+  if (!group) throw new ShareError('Document not found', 404);
+  if ((await folderEntryKind(group.pdf, located.dir)) !== 'file') {
+    throw new ShareError('Document not found', 404);
+  }
+
+  const read = await readSidecar(group.json);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
+  if (!canSeeDocument(user, summary, 'exceptions')) throw new ShareError('Document not found', 404);
+
+  const intakeDir = intakeDirectoryForException({
+    directory: located.dir,
+    templates,
+    shareExceptions: folderDirectory(root, 'exceptions'),
+    shareIntake: folderDirectory(root, 'intake'),
+    templateId: summary.template_id
+  });
+  const destPdf = fileInDirectory(intakeDir, name);
+  if (!destPdf) throw new ShareError('This document has no template intake folder');
+  if (path.resolve(path.dirname(destPdf)) === path.resolve(located.dir)) {
+    throw new ShareError('This document has no template intake folder');
+  }
+  if (await pathExists(destPdf)) throw new ShareError(`${name} is already in intake`);
+
+  await mkdir(intakeDir, { recursive: true });
+  await moveEntry(group.pdf, destPdf);
+  try {
+    await removeFolderEntry(group.json, located.dir);
+    await removeFolderEntry(group.csv, located.dir);
+    await removeFolderEntry(sidecarPath(destPdf), intakeDir);
+  } catch (error) {
+    try {
+      if (await pathExists(destPdf)) await moveEntry(destPdf, group.pdf);
+    } catch (rollbackError) {
+      console.error(rollbackError);
+    }
+    throw error;
+  }
+  return { filename: name };
+}
+
+/**
+ * Return selected exception PDFs to their template intake folders and delete the sidecars.
+ * The scanner detects each PDF again on its next poll.
+ * @param {{ root: string | Record<string, string>, filenames: string[], user: { username: string, templates?: string[] } }} input
+ */
+export async function retryDetectDocuments({ root, filenames, user }) {
+  /** @type {string[]} */
+  const unique = [];
+  const seen = new Set();
+  for (const raw of filenames || []) {
+    const name = safePdfName(String(raw || ''));
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  if (unique.length === 0) throw new ShareError('Choose a document to retry');
+  if (unique.length > 200) throw new ShareError('Too many documents selected');
+
+  /** @type {string[]} */
+  const retried = [];
+  /** @type {string[]} */
+  const failed = [];
+  /** @type {unknown} */
+  let lastError = null;
+  for (const name of unique) {
+    try {
+      const result = await retryDetectDocument({ root, filename: name, user });
+      retried.push(result.filename);
+    } catch (cause) {
+      failed.push(name);
+      lastError = cause;
+    }
+  }
+  if (retried.length === 0) {
+    if (lastError instanceof ShareError || lastError?.name === 'ShareError') throw lastError;
+    throw new ShareError('Document not found', 404);
+  }
+  return { retried, failed };
+}
+
+/**
  * @param {string | Record<string, string>} root
  * @param {string} folder
  * @param {string[]} [extraDirs]

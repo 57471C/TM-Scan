@@ -55,6 +55,18 @@ function noticeFor(url, folder) {
     const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be moved.` : '';
     return `Moved ${relocatedCount} documents from review to processed. Each PDF, JSON, and CSV was moved.${extra}`;
   }
+  const detectedCount = Number(url.searchParams.get('detectedCount') || '');
+  if (Number.isInteger(detectedCount) && detectedCount > 1) {
+    const failed = Number(url.searchParams.get('detectFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be returned.` : '';
+    return `Returned ${detectedCount} documents to intake. The scanner will detect them on the next poll.${extra}`;
+  }
+  const detectedName = safePdfName(url.searchParams.get('detected') || '');
+  if (detectedName) {
+    const failed = Number(url.searchParams.get('detectFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be returned.` : '';
+    return `Returned ${detectedName} to intake and removed its sidecar. The scanner will detect it on the next poll.${extra}`;
+  }
   const relocatedName = safePdfName(url.searchParams.get('relocated') || '');
   if (relocatedName) {
     const stem = relocatedName.replace(/\.pdf$/i, '');
