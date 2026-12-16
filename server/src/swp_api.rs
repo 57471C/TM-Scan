@@ -146,6 +146,112 @@ pub(crate) async fn enrich_staff_sidecar(sidecar: &mut ReviewSidecar) {
     }
 }
 
+const BOLT_BAG_ENDPOINT: &str = "GetBoltBagParts";
+
+/// Part code for a production job card. A failed lookup leaves `part_code` empty.
+pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
+    if sidecar.template_id.as_deref() != Some("production-jobcard") {
+        return;
+    }
+    template::apply_part_code(sidecar, None);
+    let Some(job_number) = sidecar_value(sidecar, "job_number").filter(|value| is_job_number(value))
+    else {
+        return;
+    };
+    let Some(config) = load_config() else {
+        tracing::warn!("Production part lookup is not configured");
+        return;
+    };
+    if config.token.is_empty() {
+        tracing::warn!("Production part lookup is not configured");
+        return;
+    }
+    match post_lookup_text(
+        &config,
+        BOLT_BAG_ENDPOINT,
+        &serde_json::json!({ "JobcardNumber": job_number }),
+    ) {
+        Ok(raw) => {
+            let snippet = response_snippet(&raw, &config.token);
+            tracing::info!("GetBoltBagParts response: {snippet}");
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(payload) => match parse_bolt_bag_part_code(&payload) {
+                    Some(code) => template::apply_part_code(sidecar, Some(&code)),
+                    None => tracing::warn!("Production part lookup returned nothing usable"),
+                },
+                Err(_) => tracing::warn!("Production part lookup returned an unreadable response"),
+            }
+        }
+        Err(reason) => tracing::warn!("Production part lookup failed: {reason}"),
+    }
+}
+
+fn is_job_number(value: &str) -> bool {
+    let text = value.trim();
+    (6..=8).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn response_snippet(raw: &str, token: &str) -> String {
+    let cleaned = if token.is_empty() {
+        raw.to_string()
+    } else {
+        raw.replace(token, "[redacted]")
+    };
+    cleaned.chars().take(500).collect()
+}
+
+/// The bolt-bag payload is an object keyed by part code.
+/// `{"status":"ok","data":{"4AHTRA0980L":{"des":"...","parts":[...]}}}` stores `4AHTRA0980L`.
+pub(crate) fn parse_bolt_bag_part_code(payload: &Value) -> Option<String> {
+    let obj = payload.as_object()?;
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        if !status.eq_ignore_ascii_case("ok") {
+            return None;
+        }
+    }
+    let data = obj.get("data").unwrap_or(payload);
+    if let Some(map) = data.as_object() {
+        let mut codes: Vec<&str> = map
+            .keys()
+            .map(String::as_str)
+            .filter(|key| usable_part_code(key))
+            .collect();
+        codes.sort_unstable();
+        if codes.len() == 1 {
+            return Some(codes[0].to_string());
+        }
+        if let Some(named) = named_part_code(map) {
+            return Some(named);
+        }
+        if codes.len() > 1 {
+            return Some(codes.join(";"));
+        }
+    }
+    None
+}
+
+fn usable_part_code(value: &str) -> bool {
+    let text = value.trim();
+    (2..=40).contains(&text.len())
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        && text.chars().any(|ch| ch.is_ascii_alphabetic())
+        && text.chars().any(|ch| ch.is_ascii_digit())
+}
+
+fn named_part_code(map: &Map<String, Value>) -> Option<String> {
+    for name in ["PartCode", "partCode", "PartNumber", "part_number", "Part Code"] {
+        if let Some(value) = map.get(name).and_then(Value::as_str) {
+            let text = value.trim();
+            if usable_part_code(text) {
+                return Some(text.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn sidecar_value(sidecar: &ReviewSidecar, name: &str) -> Option<String> {
     sidecar
         .fields
@@ -292,6 +398,11 @@ fn endpoint_url(base: &str, endpoint: &str) -> Option<String> {
 }
 
 fn post_lookup(config: &SwpApiConfig, endpoint: &str, body: &Value) -> Result<Value, String> {
+    let raw = post_lookup_text(config, endpoint, body)?;
+    serde_json::from_str(&raw).map_err(|_| "SWP lookup returned an unreadable response".to_string())
+}
+
+fn post_lookup_text(config: &SwpApiConfig, endpoint: &str, body: &Value) -> Result<String, String> {
     let url =
         endpoint_url(&config.base_url, endpoint).ok_or_else(|| "SWP lookup failed".to_string())?;
     let body_bytes = serde_json::to_vec(body).map_err(|_| "SWP lookup failed".to_string())?;
@@ -327,8 +438,7 @@ fn post_lookup(config: &SwpApiConfig, endpoint: &str, body: &Value) -> Result<Va
     if bytes.len() > MAX_BODY {
         return Err("SWP lookup returned an unreadable response".to_string());
     }
-    serde_json::from_slice(&bytes)
-        .map_err(|_| "SWP lookup returned an unreadable response".to_string())
+    String::from_utf8(bytes).map_err(|_| "SWP lookup returned an unreadable response".to_string())
 }
 
 fn private_paths() -> (PathBuf, PathBuf, PathBuf) {
@@ -708,6 +818,30 @@ fn parse_staff_details(payload: &Value) -> Option<(Option<String>, Option<String
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn bolt_bag_part_code_is_the_data_object_key() {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "data": {
+                "4AHTRA0980L": {
+                    "des": "HB TR ang 980[1021.8]6.36 L",
+                    "expectedKitCount": 350,
+                    "parts": [{"ic": "40AHTRA0980", "qty": 350, "des": "HB TR ang"}]
+                }
+            }
+        });
+        assert_eq!(
+            parse_bolt_bag_part_code(&payload).as_deref(),
+            Some("4AHTRA0980L")
+        );
+        let empty = serde_json::json!({"status": "ok", "data": {}});
+        assert_eq!(parse_bolt_bag_part_code(&empty), None);
+        let failed = serde_json::json!({"status": "error", "data": {"4AHTRA0980L": {}}});
+        assert_eq!(parse_bolt_bag_part_code(&failed), None);
+        let named = serde_json::json!({"status": "ok", "data": {"PartCode": "3LP1"}});
+        assert_eq!(parse_bolt_bag_part_code(&named).as_deref(), Some("3LP1"));
+    }
 
     #[test]
     fn doc_and_staff_payloads_keep_only_the_name_fields() {

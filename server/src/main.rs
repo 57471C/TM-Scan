@@ -405,6 +405,8 @@ async fn process_pdf(
             swp_api::enrich_swp_sidecar(&mut sidecar).await;
         } else if template.id == "hr-trainingplan" {
             swp_api::enrich_staff_sidecar(&mut sidecar).await;
+        } else if template.id == "production-jobcard" {
+            swp_api::enrich_production_sidecar(&mut sidecar).await;
         }
     }
 
@@ -449,7 +451,29 @@ async fn process_pdf(
         Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
     }
 
-    let _final = maybe_rename(&dest, matched, &sidecar).await;
+    let final_path = maybe_rename(&dest, matched, &sidecar).await;
+    write_template_csv(&final_path, matched, &sidecar).await;
+}
+
+async fn write_template_csv(
+    pdf: &Path,
+    template: Option<&template::Template>,
+    sidecar: &template::ReviewSidecar,
+) {
+    let Some(template) = template else {
+        return;
+    };
+    let Some(filename) = pdf.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let Some(body) = template::render_output_csv(template, sidecar, filename) else {
+        return;
+    };
+    let path = pdf.with_extension("csv");
+    match tokio::fs::write(&path, body).await {
+        Ok(()) => tracing::info!("Wrote CSV {:?}", path),
+        Err(err) => tracing::error!("CSV write failed for {:?}: {}", path, err),
+    }
 }
 
 /// Post processed PDFs that have not been sent. A success moves the PDF and

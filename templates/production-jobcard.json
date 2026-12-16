@@ -1,0 +1,68 @@
+{
+  "id": "production-jobcard",
+  "name": "Production Job Card",
+  "classification": {
+    "keywords": ["Job Number", "JobNo"],
+    "match": "any"
+  },
+  "split": null,
+  "require_review": false,
+  "confidence_threshold": 0.5,
+  "paths": {
+    "intake": "/mnt/fh/InPut/Production",
+    "review": "/mnt/fh/InPut/Production/Review",
+    "exceptions": "/mnt/fh/InPut/Production/Exceptions",
+    "outbound": "/mnt/fh/OutPut/Production"
+  },
+  "fields": [
+    {
+      "name": "job_number",
+      "anchor": "Job Number",
+      "fallback": "JobNo",
+      "extract": "numerals",
+      "min_digits": 6,
+      "max_digits": 8,
+      "direction": "right",
+      "required": true
+    }
+  ],
+  "output": {
+    "type": "csv",
+    "rename": "{job_number}.pdf",
+    "csv": {
+      "columns": [
+        "ImportType",
+        "ImportFileName",
+        "DocumentSchema",
+        "Document Name",
+        "Jobcard Number",
+        "Part Code",
+        "BatchNo",
+        "FileDate",
+        "Auto-filing Destination"
+      ],
+      "values": [
+        "Document",
+        "\\\\abbyy\\abbyyexport\\GeneralScans\\{PDFfilename}",
+        "ScanProduction",
+        "{job_number}",
+        "{job_number}",
+        "{part_code}",
+        "",
+        "{file_date}",
+        "a Triple M/Scanned Files/Production/"
+      ]
+    }
+  },
+  "filehold": {
+    "folderPath": "a Triple M/Scanned Files/Production",
+    "schemaName": "ScanProduction",
+    "metadataFields": [
+      {"name": "Document Name", "value": "{job_number}"},
+      {"name": "Jobcard Number", "value": "{job_number}"},
+      {"name": "Part Code", "value": "{part_code}"},
+      {"name": "BatchNo", "value": ""},
+      {"name": "FileDate", "value": "{file_date}"}
+    ]
+  }
+}

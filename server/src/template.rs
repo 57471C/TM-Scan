@@ -53,6 +53,9 @@ pub struct Classification {
     /// `top` matches keywords in the first lines only. Absent means the whole document.
     #[serde(default)]
     pub position: Option<String>,
+    /// `any` matches when one keyword is present. Absent means every keyword.
+    #[serde(default, rename = "match")]
+    pub match_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -152,6 +155,17 @@ pub struct Output {
     pub path: String,
     #[serde(default)]
     pub rename: Option<String>,
+    /// One header row and one value row written beside the PDF. Absent means no CSV.
+    #[serde(default)]
+    pub csv: Option<CsvOutput>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct CsvOutput {
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -415,14 +429,35 @@ fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> Ext
     if field.extract == "employee_label" {
         return noted_value(extract_employee_label(field, text));
     }
-    let Some(after) = find_anchor_end(text, &field.anchor) else {
-        return ExtractedField {
-            value: None,
-            confidence: 0.0,
-        };
+    let value = extract_from_anchor(field, text, boxes, &field.anchor);
+    if !value.is_empty() {
+        return noted_value(value);
+    }
+    if let Some(fallback) = field
+        .fallback
+        .as_deref()
+        .map(str::trim)
+        .filter(|anchor| !anchor.is_empty())
+    {
+        let value = extract_from_anchor(field, text, boxes, fallback);
+        if !value.is_empty() {
+            return noted_value(value);
+        }
+    }
+    noted_value(String::new())
+}
+
+fn extract_from_anchor(
+    field: &Field,
+    text: &str,
+    boxes: &[crate::ocr::OcrBox],
+    anchor: &str,
+) -> String {
+    let Some(after) = find_anchor_end(text, anchor) else {
+        return String::new();
     };
-    let value = match field.extract.as_str() {
-        "numerals" if is_doc_id_anchor(&field.anchor) => {
+    match field.extract.as_str() {
+        "numerals" if is_doc_id_anchor(anchor) => {
             extract_doc_id_number(text, after, field.min_digits, field.max_digits)
         }
         "numerals" => extract_numerals(text, after, field.min_digits, field.max_digits),
@@ -431,8 +466,7 @@ fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> Ext
         "label_order" => extract_label_order(text, after, boxes),
         "next_line" => extract_next_line(text, after),
         _ => extract_rest_of_line(text, after),
-    };
-    noted_value(value)
+    }
 }
 
 fn noted_value(value: String) -> ExtractedField {
@@ -609,6 +643,9 @@ pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> Strin
     }
     if out.contains("{dd-Mm-yyyy}") {
         out = out.replace("{dd-Mm-yyyy}", &today_dd_mm_yyyy());
+    }
+    if out.contains("{file_date}") {
+        out = out.replace("{file_date}", &today_dd_mm_yyyy());
     }
     if out.contains("{ddmmyy}") {
         out = out.replace("{ddmmyy}", &today_ddmmyy());
@@ -860,6 +897,41 @@ pub(crate) fn planned_archive_name(template: &Template, sidecar: &ReviewSidecar)
     Some(new_name)
 }
 
+/// Header plus one data row. `{PDFfilename}` is the PDF's current file name.
+/// Returns nothing when the template has no CSV, or the columns and values differ in length.
+pub(crate) fn render_output_csv(
+    template: &Template,
+    sidecar: &ReviewSidecar,
+    pdf_filename: &str,
+) -> Option<String> {
+    let csv = template.output.csv.as_ref()?;
+    if csv.columns.is_empty() || csv.columns.len() != csv.values.len() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(2);
+    lines.push(csv.columns.iter().map(|cell| csv_cell(cell)).collect::<Vec<_>>().join(","));
+    let row = csv
+        .values
+        .iter()
+        .map(|value| csv_cell(&expand_csv_value(value, sidecar, pdf_filename)))
+        .collect::<Vec<_>>()
+        .join(",");
+    lines.push(row);
+    Some(format!("{}\n", lines.join("\n")))
+}
+
+fn expand_csv_value(value: &str, sidecar: &ReviewSidecar, pdf_filename: &str) -> String {
+    expand_output_value(&value.replace("{PDFfilename}", pdf_filename), sidecar)
+}
+
+fn csv_cell(value: &str) -> String {
+    if value.contains('"') || value.contains(',') || value.contains('\n') || value.contains('\r') {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
 fn strip_pdf_extension(name: &str) -> String {
     if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".pdf") {
         name[..name.len() - 4].to_string()
@@ -983,6 +1055,26 @@ pub(crate) fn apply_swp_lookup(
     if let Some(area) = work_area.and_then(clean_swp_label) {
         put_note_field(sidecar, "WorkArea", area);
     }
+    sidecar.status = status;
+    sidecar.overall_confidence = confidence;
+}
+
+/// Part code from a lookup. An empty value stays blank and does not change match status.
+pub(crate) fn apply_part_code(sidecar: &mut ReviewSidecar, part_code: Option<&str>) {
+    let status = sidecar.status.clone();
+    let confidence = sidecar.overall_confidence;
+    let value = part_code
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let present = value.is_some();
+    sidecar.fields.insert(
+        "part_code".to_string(),
+        ExtractedField {
+            value,
+            confidence: if present { 1.0 } else { 0.0 },
+        },
+    );
     sidecar.status = status;
     sidecar.overall_confidence = confidence;
 }
@@ -1624,11 +1716,30 @@ fn keyword_hits(template: &Template, haystack: &str, top: &str) -> Option<usize>
     } else {
         haystack
     };
-    if keywords.iter().all(|keyword| source.contains(keyword)) {
+    let hits = keywords
+        .iter()
+        .filter(|keyword| source.contains(keyword.as_str()))
+        .count();
+    if matches_any_keyword(template) {
+        if hits == 0 {
+            None
+        } else {
+            Some(hits)
+        }
+    } else if hits == keywords.len() {
         Some(keywords.len())
     } else {
         None
     }
+}
+
+fn matches_any_keyword(template: &Template) -> bool {
+    template
+        .classification
+        .match_mode
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("any"))
 }
 
 fn matches_at_top(template: &Template) -> bool {
@@ -1997,12 +2108,14 @@ mod tests {
                     .map(|keyword| (*keyword).to_string())
                     .collect(),
                 position: None,
+                match_mode: None,
             },
             fields,
             output: Output {
                 output_type: "csv".into(),
                 path: String::new(),
                 rename: None,
+                csv: None,
             },
             confidence_threshold: 0.5,
             filehold: FileHold::default(),
@@ -2291,12 +2404,14 @@ mod tests {
             classification: Classification {
                 keywords: vec![],
                 position: None,
+                match_mode: None,
             },
             fields: vec![],
             output: Output {
                 output_type: "csv".into(),
                 path: "".into(),
                 rename: None,
+                csv: None,
             },
             confidence_threshold: 0.5,
             filehold: FileHold::default(),
@@ -2889,5 +3004,124 @@ mod tests {
         )
         .unwrap();
         assert!(!example.delete_blank_pages);
+    }
+
+    #[test]
+    fn production_jobcard_matches_either_label_and_auto_processes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../templates/production-jobcard.json");
+        let template: Template =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(template.id, "production-jobcard");
+        assert!(!template.require_review);
+        assert!(template.split.is_none());
+        assert!((template.confidence_threshold - 0.5).abs() < f64::EPSILON);
+        assert_eq!(
+            template.filehold.folder_path,
+            "a Triple M/Scanned Files/Production"
+        );
+        assert_eq!(template.filehold.schema_name, "ScanProduction");
+
+        let number = "Job Number: 17975654\nJob Qty 350";
+        let jobno = "JobNo 1234567";
+        let short = "Job Number 12345";
+        let long = "Job Number 123456789";
+        assert_eq!(
+            classify(&[template.clone()], number, &[]).unwrap().template.id,
+            "production-jobcard"
+        );
+        assert!(classify(&[template.clone()], jobno, &[]).is_some());
+        assert!(classify(&[template.clone()], "Safe Work Procedure", &[]).is_none());
+        assert!(classify(&[swp_template(), template.clone()], "SWPD: 20261207", &[]).is_some());
+        assert_eq!(
+            classify(&[swp_template(), template.clone()], number, &[])
+                .unwrap()
+                .template
+                .id,
+            "production-jobcard"
+        );
+
+        let sidecar = ReviewSidecar::from_template(
+            &template,
+            number,
+            String::new(),
+            "1.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            sidecar.fields["job_number"].value.as_deref(),
+            Some("17975654")
+        );
+        assert_eq!(sidecar.status, "matched");
+        assert!(routes_to_processed(&template, &sidecar));
+        let mut blank = ReviewSidecar::from_template(
+            &template,
+            number,
+            String::new(),
+            "1.pdf",
+            "ocr",
+            vec![],
+        );
+        apply_part_code(&mut blank, None);
+        assert_eq!(blank.fields["part_code"].value, None);
+        assert_eq!(blank.status, "matched");
+        assert_eq!(blank.overall_confidence, sidecar.overall_confidence);
+        assert!(routes_to_processed(&template, &blank));
+        let mut coded = ReviewSidecar::from_template(
+            &template,
+            number,
+            String::new(),
+            "1.pdf",
+            "ocr",
+            vec![],
+        );
+        apply_part_code(&mut coded, Some("4AHTRA0980L"));
+        assert_eq!(
+            coded.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980L")
+        );
+        assert_eq!(coded.overall_confidence, sidecar.overall_confidence);
+
+        assert_eq!(
+            ReviewSidecar::from_template(&template, jobno, String::new(), "1.pdf", "ocr", vec![])
+                .fields["job_number"]
+                .value
+                .as_deref(),
+            Some("1234567")
+        );
+        assert!(ReviewSidecar::from_template(&template, short, String::new(), "1.pdf", "ocr", vec![])
+            .fields["job_number"]
+            .value
+            .is_none());
+        assert!(ReviewSidecar::from_template(&template, long, String::new(), "1.pdf", "ocr", vec![])
+            .fields["job_number"]
+            .value
+            .is_none());
+        assert!(!routes_to_processed(
+            &template,
+            &ReviewSidecar::from_template(&template, short, String::new(), "1.pdf", "ocr", vec![])
+        ));
+
+        assert_eq!(
+            planned_archive_name(&template, &coded).as_deref(),
+            Some("17975654.pdf")
+        );
+        let csv = render_output_csv(&template, &coded, "17975654.pdf").unwrap();
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next().unwrap(),
+            "ImportType,ImportFileName,DocumentSchema,Document Name,Jobcard Number,Part Code,BatchNo,FileDate,Auto-filing Destination"
+        );
+        let row = lines.next().unwrap();
+        assert!(row.contains(
+            r"Document,\\abbyy\abbyyexport\GeneralScans\17975654.pdf,ScanProduction,17975654,17975654,4AHTRA0980L,"
+        ));
+        assert!(row.contains(",a Triple M/Scanned Files/Production/"));
+        assert!(row.contains(&expand_output_value("{file_date}", &coded)));
+        assert!(!row.contains("{part_code}"));
+        assert!(!row.contains("{PDFfilename}"));
+        let blank_csv = render_output_csv(&template, &blank, "17975654.pdf").unwrap();
+        assert!(blank_csv.contains(",17975654,,"));
     }
 }
