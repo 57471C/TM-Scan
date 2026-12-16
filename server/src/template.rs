@@ -276,22 +276,28 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-fn today_ddmmyyyy() -> String {
+fn today_parts() -> (i64, u32, u32) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let days = (now.as_secs() / 86_400) as i64;
-    let (year, month, day) = civil_from_days(days);
+    civil_from_days(days)
+}
+
+fn today_ddmmyyyy() -> String {
+    let (year, month, day) = today_parts();
     format!("{day:02}/{month:02}/{year:04}")
+}
+
+/// Today's UTC date as `dd-MM-yyyy`. AccountsAP FileDate uses this, not the sticker.
+fn today_dd_mm_yyyy() -> String {
+    let (year, month, day) = today_parts();
+    format!("{day:02}-{month:02}-{year:04}")
 }
 
 /// Today's UTC date as `ddmmyy`. The training plan rename uses this, not the sticker.
 fn today_ddmmyy() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let days = (now.as_secs() / 86_400) as i64;
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = today_parts();
     format!("{day:02}{month:02}{:02}", year.rem_euclid(100))
 }
 
@@ -492,7 +498,8 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
     sidecar.status == "matched" && sidecar.overall_confidence > template.confidence_threshold
 }
 
-/// `{today}` stays the UTC date used by AccountsAP.
+/// `{today}` is today's UTC date as `dd/mm/yyyy`.
+/// `{dd-Mm-yyyy}` is today's UTC date as `dd-MM-yyyy`. AccountsAP FileDate uses it.
 /// `{ddmmyy}` is today's UTC date as six digits. The training plan rename uses it.
 /// `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker (`swpd`).
 /// FileHold's date import reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
@@ -501,6 +508,9 @@ pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> Strin
     let mut out = value.replace("{PDFfilename}", saved_pdf);
     if out.contains("{today}") {
         out = out.replace("{today}", &today_ddmmyyyy());
+    }
+    if out.contains("{dd-Mm-yyyy}") {
+        out = out.replace("{dd-Mm-yyyy}", &today_dd_mm_yyyy());
     }
     if out.contains("{ddmmyy}") {
         out = out.replace("{ddmmyy}", &today_ddmmyy());
@@ -2272,7 +2282,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/Accounts_AccountsAP.json");
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("\"rename\": \"{vendor}-{order}.PDF\""));
-        assert!(text.contains("{today}"));
+        assert!(text.contains("{dd-Mm-yyyy}"));
         assert!(!text.contains("HR-WHS"));
         assert!(!text.contains("ddmmyyyy"));
         let template: Template = serde_json::from_str(&text).unwrap();
@@ -2293,7 +2303,7 @@ mod tests {
         assert_eq!(parts.folder_path, "A Triple M/Scanned Files/Accounts");
         let metadata = format!(
             "{{\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
-            today_ddmmyyyy()
+            today_dd_mm_yyyy()
         );
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
     }

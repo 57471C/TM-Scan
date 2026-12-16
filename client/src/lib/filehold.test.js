@@ -73,6 +73,7 @@ test('SWP FileHold fields use the sticker date and the renamed stem', () => {
   assert.equal(expandOutputValue('{yyyy-mm-dd}', sidecar({ swpd: '20260229' })), '');
   assert.equal(expandOutputValue('{dd-mm-yyyy}', sidecar({ swpd: '20260229' })), '');
   assert.equal(expandOutputValue('{today}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '08/12/2026');
+  assert.equal(expandOutputValue('{dd-Mm-yyyy}', sidecar({ swpd: '20261207' }), new Date('2026-12-08T23:30:00.000Z')), '08-12-2026');
   assert.equal(expandOutputValue('{ddmmyy}', sidecar({}), new Date('2026-12-08T23:30:00.000Z')), '081226');
   assert.equal(expandOutputValue('keep {PDFfilename}', sidecar({})), 'keep {PDFfilename}');
 });
@@ -125,7 +126,7 @@ test('AccountsAP metadata omits nothing that is listed and skips an empty list',
         schemaName: 'ScanAccounts',
         metadataFields: [
           { name: 'Key Word Search', value: '{vendor}' },
-          { name: 'FileDate', value: '{today}' }
+          { name: 'FileDate', value: '{dd-Mm-yyyy}' }
         ]
       }
     },
@@ -136,7 +137,7 @@ test('AccountsAP metadata omits nothing that is listed and skips an empty list',
   assert.equal(request.archiveName, 'BAYFORD-500560.PDF');
   assert.equal(
     request.metadata,
-    '{"Key Word Search":"BAYFORD","FileDate":"14/12/2026"}'
+    '{"Key Word Search":"BAYFORD","FileDate":"14-12-2026"}'
   );
   const bare = fileholdRequest(
     {

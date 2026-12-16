@@ -65,7 +65,7 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(accounts.nodes.at(-1).columns.length, 2);
   assert.equal(accounts.nodes.at(-1).columns[0].header, 'Key Word Search');
   assert.equal(accounts.nodes.at(-1).columns[0].value, '{vendor}');
-  assert.equal(accounts.nodes.at(-1).columns[1].value, '{today}');
+  assert.equal(accounts.nodes.at(-1).columns[1].value, '{dd-Mm-yyyy}');
 });
 
 test('the catalog reads template files and skips junk', async () => {

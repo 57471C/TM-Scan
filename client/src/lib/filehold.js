@@ -40,7 +40,8 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
 }
 
 /**
- * `{today}` is the UTC date. `{ddmmyy}` is today's UTC date as six digits.
+ * `{today}` is the UTC date as `dd/mm/yyyy`. `{dd-Mm-yyyy}` is the UTC date as `dd-MM-yyyy`.
+ * `{ddmmyy}` is today's UTC date as six digits.
  * `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
  * FileHold reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
  * `{PDFfilename}` is left unchanged.
@@ -52,6 +53,7 @@ export function expandOutputValue(value, sidecar, now = new Date()) {
   const saved = '\u0001PDFfilename\u0001';
   let out = String(value ?? '').replaceAll('{PDFfilename}', saved);
   if (out.includes('{today}')) out = out.replaceAll('{today}', todayDdmmyyyy(now));
+  if (out.includes('{dd-Mm-yyyy}')) out = out.replaceAll('{dd-Mm-yyyy}', todayDdMmYyyy(now));
   if (out.includes('{ddmmyy}')) out = out.replaceAll('{ddmmyy}', todayDdmmyy(now));
   out = replaceSwpTokens(out, sidecar);
   const fields = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
@@ -96,6 +98,14 @@ function todayDdmmyyyy(now) {
   const month = String(now.getUTCMonth() + 1).padStart(2, '0');
   const year = String(now.getUTCFullYear());
   return `${day}/${month}/${year}`;
+}
+
+/** Today's UTC date as `dd-MM-yyyy`. AccountsAP FileDate uses this, not the sticker. */
+function todayDdMmYyyy(now) {
+  const day = String(now.getUTCDate()).padStart(2, '0');
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const year = String(now.getUTCFullYear());
+  return `${day}-${month}-${year}`;
 }
 
 /** @param {Date} now */

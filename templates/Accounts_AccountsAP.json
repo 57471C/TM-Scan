@@ -34,7 +34,7 @@
     "schemaName": "ScanAccounts",
     "metadataFields": [
       {"name": "Key Word Search", "value": "{vendor}"},
-      {"name": "FileDate", "value": "{today}"}
+      {"name": "FileDate", "value": "{dd-Mm-yyyy}"}
     ]
   },
   "confidence_threshold": 0.5
