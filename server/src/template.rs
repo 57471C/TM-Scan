@@ -3150,12 +3150,13 @@ mod tests {
     }
 
     #[test]
-    fn production_jobcard_matches_either_label_and_auto_processes() {
+    fn job_card_matches_either_label_and_auto_processes() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../templates/production-jobcard.json");
+            .join("../templates/Production_jobcard.json");
         let template: Template =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert_eq!(template.id, "production-jobcard");
+        assert_eq!(template.id, "Production_jobcard");
+        assert_eq!(template.name, "Production Job Card");
         assert!(!template.require_review);
         assert!(template.split.is_none());
         assert!((template.confidence_threshold - 0.5).abs() < f64::EPSILON);
@@ -3171,7 +3172,7 @@ mod tests {
         let long = "Job Number 123456789";
         assert_eq!(
             classify(&[template.clone()], number, &[]).unwrap().template.id,
-            "production-jobcard"
+            "Production_jobcard"
         );
         assert!(classify(&[template.clone()], jobno, &[]).is_some());
         assert!(classify(&[template.clone()], "Safe Work Procedure", &[]).is_none());
@@ -3181,7 +3182,7 @@ mod tests {
                 .unwrap()
                 .template
                 .id,
-            "production-jobcard"
+            "Production_jobcard"
         );
 
         let sidecar = ReviewSidecar::from_template(
@@ -3276,7 +3277,7 @@ mod tests {
     #[test]
     fn production_stock_matches_before_a_job_card_and_keeps_the_filename_token() {
         let stock = load_repo_template("Production_stock.json");
-        let job = load_repo_template("production-jobcard.json");
+        let job = load_repo_template("Production_jobcard.json");
         assert_eq!(stock.id, "Production_stock");
         assert_eq!(stock.name, "Stock Counts / Adjustments");
         assert!(!stock.require_review);
@@ -3296,8 +3297,8 @@ mod tests {
 
         let loaded = load_templates(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates").as_path()).unwrap();
         let stock_index = loaded.iter().position(|template| template.id == "Production_stock").unwrap();
-        let job_index = loaded.iter().position(|template| template.id == "production-jobcard").unwrap();
-        assert!(stock_index < job_index);
+        let job_index = loaded.iter().position(|template| template.id == "Production_jobcard").unwrap();
+        assert!(job_index < stock_index);
 
         let mixed = "\
 Stock Update List
@@ -3312,7 +3313,7 @@ Part Code: 4AHTRA0980L
         );
         assert_eq!(
             classify(&[stock.clone(), job.clone()], "Job Number 17975654", &[]).unwrap().template.id,
-            "production-jobcard"
+            "Production_jobcard"
         );
         for label in [
             "Stock Update List",

@@ -405,7 +405,7 @@ async fn process_pdf(
             swp_api::enrich_swp_sidecar(&mut sidecar).await;
         } else if template.id == "hr-trainingplan" {
             swp_api::enrich_staff_sidecar(&mut sidecar).await;
-        } else if template.id == "production-jobcard" {
+        } else if template.id == "Production_jobcard" {
             swp_api::enrich_production_sidecar(&mut sidecar).await;
         }
         // Production_stock reads part_code and document_name from the page in

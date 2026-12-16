@@ -150,7 +150,7 @@ const BOLT_BAG_ENDPOINT: &str = "GetBoltBagParts";
 
 /// Part code for a production job card. A failed lookup leaves `part_code` empty.
 pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
-    if sidecar.template_id.as_deref() != Some("production-jobcard") {
+    if sidecar.template_id.as_deref() != Some("Production_jobcard") {
         return;
     }
     template::apply_part_code(sidecar, None);
