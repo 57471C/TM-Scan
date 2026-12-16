@@ -690,7 +690,7 @@ function textFromList(fieldList, name) {
   return field?.value ?? '';
 }
 
-/** A page is possibly blank when its sidecar preview has fewer than 20 non-whitespace characters. */
+/** A page is possibly blank when its sidecar preview has fewer than 80 non-whitespace characters. */
 export function possiblyBlankDocument(doc) {
   const status = typeof doc?.status === 'string' ? doc.status : '';
   if (status === 'no sidecar' || status === 'invalid sidecar' || status === 'unreadable sidecar') return false;
@@ -698,7 +698,7 @@ export function possiblyBlankDocument(doc) {
   let count = 0;
   for (const ch of text) {
     if (!/\s/u.test(ch)) count += 1;
-    if (count >= 20) return false;
+    if (count >= 80) return false;
   }
   return true;
 }

@@ -362,8 +362,9 @@ test('a short exceptions preview is possibly blank and a missing sidecar is not'
   assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: '' }), true);
   assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: '   \n' }), true);
   assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: 'x'.repeat(19) }), true);
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: 'x'.repeat(79) }), true);
   assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: `x${' '.repeat(30)}y` }), true);
-  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: 'x'.repeat(20) }), false);
+  assert.equal(possiblyBlankDocument({ status: 'unmatched', ocr_preview: 'x'.repeat(80) }), false);
   assert.equal(possiblyBlankDocument({ status: 'no sidecar', ocr_preview: '' }), false);
   assert.equal(possiblyBlankDocument({ status: 'invalid sidecar', ocr_preview: '' }), false);
   assert.equal(possiblyBlankDocument({ status: 'unreadable sidecar', ocr_preview: '' }), false);
