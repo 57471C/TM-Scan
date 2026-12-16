@@ -14,12 +14,18 @@
 //!
 //! [`ocr_top_right_retries`] reads the upper-right AccountsAP barcode sticker.
 //! `process_pdf` uses it only after the full page matched no template.
+//!
+//! [`read_bottom_right_barcode`] decodes the JobCard barcode in the bottom-right
+//! corner. That path is only used when the matched template asks for it.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::ffi::{CStr, CString};
 use std::io::ErrorKind;
+use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,6 +46,12 @@ const STICKER_FALLBACK_WIDTH: u32 = 1700;
 const TOP_RIGHT_X_PERCENT: u32 = 65;
 const TOP_RIGHT_Y_PERCENT: u32 = 12;
 const TOP_RIGHT_H_PERCENT: u32 = 25;
+/// JobCard barcode on a landscape job card. 70% across and 72% down keeps the
+/// quiet zone and the word JobCard. 78% across clips the bars.
+const BOTTOM_RIGHT_X_PERCENT: u32 = 70;
+const BOTTOM_RIGHT_Y_PERCENT: u32 = 72;
+/// zbar grayscale fourcc `Y800`.
+const ZBAR_Y800: c_ulong = 0x3030_3859;
 const FALLBACK_PAGE_PX: (u32, u32) = (2480, 3506);
 /// Whitespace does not count. `pdftotext -layout` pads short pages with spaces.
 const MIN_TEXT_LAYER_CHARS: usize = 50;
@@ -306,6 +318,312 @@ fn top_right_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
         h = page_h - y;
     }
     (x, y, w, h.max(1))
+}
+
+/// Symbols from the bottom-right of page 1. An empty list means no barcode.
+/// A render or decoder failure is an error so the caller can keep the text extract.
+pub async fn read_bottom_right_barcode(path: &Path) -> Result<Vec<String>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || bottom_right_barcodes(&path))
+        .await
+        .context("Bottom-right barcode task panicked")?
+}
+
+fn bottom_right_barcodes(path: &Path) -> Result<Vec<String>> {
+    ensure_pdf_file(path)?;
+    let (page_w, page_h) = page_size_px(path);
+    let (x, y, w, h) = bottom_right_window(page_w, page_h);
+    tracing::info!(
+        "Bottom-right barcode crop for {:?}: x={} y={} w={} h={} (page {}x{})",
+        path,
+        x,
+        y,
+        w,
+        h,
+        page_w,
+        page_h
+    );
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let image = render_region_gray(path, &work, x, y, w, h)?;
+    let gray = read_pgm(&image)?;
+    decode_y800(&gray.bytes, gray.width, gray.height)
+}
+
+/// Crop rectangle in 300 DPI pixels: `(x, y, w, h)` from the bottom-right corner.
+fn bottom_right_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    let page_w = page_w.max(1);
+    let page_h = page_h.max(1);
+    let mut x = page_w.saturating_mul(BOTTOM_RIGHT_X_PERCENT) / 100;
+    if x >= page_w {
+        x = page_w - 1;
+    }
+    let mut y = page_h.saturating_mul(BOTTOM_RIGHT_Y_PERCENT) / 100;
+    if y >= page_h {
+        y = page_h - 1;
+    }
+    (
+        x,
+        y,
+        (page_w - x).max(1),
+        (page_h - y).max(1),
+    )
+}
+
+struct GrayImage {
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+}
+
+fn read_pgm(path: &Path) -> Result<GrayImage> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("Failed to read grayscale crop {}", path.display()))?;
+    parse_pgm(&raw).with_context(|| format!("Unreadable grayscale crop {}", path.display()))
+}
+
+fn parse_pgm(raw: &[u8]) -> Result<GrayImage> {
+    if raw.len() < 3 || &raw[..2] != b"P5" {
+        bail!("not a P5 grayscale image");
+    }
+    let mut index = 2;
+    let mut tokens = Vec::new();
+    while tokens.len() < 3 && index < raw.len() {
+        while index < raw.len() && raw[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index < raw.len() && raw[index] == b'#' {
+            while index < raw.len() && raw[index] != b'\n' {
+                index += 1;
+            }
+            continue;
+        }
+        let start = index;
+        while index < raw.len() && !raw[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if start == index {
+            break;
+        }
+        tokens.push(
+            std::str::from_utf8(&raw[start..index])
+                .context("PGM header is not text")?
+                .to_string(),
+        );
+    }
+    if tokens.len() != 3 {
+        bail!("PGM header is short");
+    }
+    let width: u32 = tokens[0].parse().context("PGM width")?;
+    let height: u32 = tokens[1].parse().context("PGM height")?;
+    let maxval: u32 = tokens[2].parse().context("PGM maxval")?;
+    if maxval != 255 {
+        bail!("PGM maxval {maxval} is not 8-bit");
+    }
+    if index >= raw.len() || !raw[index].is_ascii_whitespace() {
+        bail!("PGM raster is missing");
+    }
+    index += 1;
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .context("PGM size overflow")?;
+    if raw.len() - index < need {
+        bail!("PGM raster is short");
+    }
+    Ok(GrayImage {
+        width,
+        height,
+        bytes: raw[index..index + need].to_vec(),
+    })
+}
+
+fn render_region_gray(pdf: &Path, work: &Path, x: u32, y: u32, w: u32, h: u32) -> Result<PathBuf> {
+    let prefix = work.join("barcode");
+    let rendered = Command::new("pdftoppm")
+        .arg("-gray")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg("1")
+        .arg("-r")
+        .arg(RENDER_DPI)
+        .arg("-x")
+        .arg(x.to_string())
+        .arg("-y")
+        .arg(y.to_string())
+        .arg("-W")
+        .arg(w.to_string())
+        .arg("-H")
+        .arg(h.to_string())
+        .arg("-singlefile")
+        .arg(pdf)
+        .arg(&prefix)
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run pdftoppm (install poppler-utils)")?;
+    if !rendered.status.success() {
+        bail!(
+            "pdftoppm failed ({}): {}",
+            rendered.status,
+            command_output(&rendered)
+        );
+    }
+    let image = work.join("barcode.pgm");
+    if !image.is_file() {
+        bail!("pdftoppm did not write a grayscale crop at {}", image.display());
+    }
+    Ok(image)
+}
+
+#[link(name = "dl")]
+extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *mut c_char;
+}
+
+const RTLD_NOW: c_int = 2;
+
+type ScannerCreate = unsafe extern "C" fn() -> *mut c_void;
+type ScannerDestroy = unsafe extern "C" fn(*mut c_void);
+type ImageCreate = unsafe extern "C" fn() -> *mut c_void;
+type ImageDestroy = unsafe extern "C" fn(*mut c_void);
+type ImageSetFormat = unsafe extern "C" fn(*mut c_void, c_ulong);
+type ImageSetSize = unsafe extern "C" fn(*mut c_void, c_uint, c_uint);
+type ImageSetData = unsafe extern "C" fn(*mut c_void, *const c_void, c_ulong, *mut c_void);
+type ScanImage = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type FirstSymbol = unsafe extern "C" fn(*const c_void) -> *const c_void;
+type SymbolNext = unsafe extern "C" fn(*const c_void) -> *const c_void;
+type SymbolData = unsafe extern "C" fn(*const c_void) -> *const c_char;
+type SymbolDataLen = unsafe extern "C" fn(*const c_void) -> c_uint;
+type SetVerbosity = unsafe extern "C" fn(c_int);
+
+struct Zbar {
+    create_scanner: ScannerCreate,
+    destroy_scanner: ScannerDestroy,
+    create_image: ImageCreate,
+    destroy_image: ImageDestroy,
+    set_format: ImageSetFormat,
+    set_size: ImageSetSize,
+    set_data: ImageSetData,
+    scan: ScanImage,
+    first: FirstSymbol,
+    next: SymbolNext,
+    data: SymbolData,
+    data_len: SymbolDataLen,
+}
+
+fn zbar_api() -> Result<&'static Zbar> {
+    static API: OnceLock<Zbar> = OnceLock::new();
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    let loaded = load_zbar()?;
+    Ok(API.get_or_init(|| loaded))
+}
+
+fn load_zbar() -> Result<Zbar> {
+    let library = CString::new("libzbar.so.0").unwrap();
+    let handle = unsafe {
+        dlerror();
+        dlopen(library.as_ptr(), RTLD_NOW)
+    };
+    if handle.is_null() {
+        let detail = unsafe { dl_error_text() };
+        bail!("libzbar.so.0 is not available: {detail}");
+    }
+    unsafe {
+        let set_verbosity: SetVerbosity = zbar_symbol(handle, "zbar_set_verbosity")?;
+        set_verbosity(0);
+        Ok(Zbar {
+            create_scanner: zbar_symbol(handle, "zbar_image_scanner_create")?,
+            destroy_scanner: zbar_symbol(handle, "zbar_image_scanner_destroy")?,
+            create_image: zbar_symbol(handle, "zbar_image_create")?,
+            destroy_image: zbar_symbol(handle, "zbar_image_destroy")?,
+            set_format: zbar_symbol(handle, "zbar_image_set_format")?,
+            set_size: zbar_symbol(handle, "zbar_image_set_size")?,
+            set_data: zbar_symbol(handle, "zbar_image_set_data")?,
+            scan: zbar_symbol(handle, "zbar_scan_image")?,
+            first: zbar_symbol(handle, "zbar_image_first_symbol")?,
+            next: zbar_symbol(handle, "zbar_symbol_next")?,
+            data: zbar_symbol(handle, "zbar_symbol_get_data")?,
+            data_len: zbar_symbol(handle, "zbar_symbol_get_data_length")?,
+        })
+    }
+}
+
+unsafe fn zbar_symbol<T>(handle: *mut c_void, name: &str) -> Result<T> {
+    let c_name = CString::new(name).with_context(|| format!("symbol {name}"))?;
+    dlerror();
+    let ptr = dlsym(handle, c_name.as_ptr());
+    if ptr.is_null() {
+        bail!("libzbar symbol {name}: {}", dl_error_text());
+    }
+    assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+unsafe fn dl_error_text() -> String {
+    let err = dlerror();
+    if err.is_null() {
+        "unknown error".to_string()
+    } else {
+        CStr::from_ptr(err).to_string_lossy().into_owned()
+    }
+}
+
+fn decode_y800(bytes: &[u8], width: u32, height: u32) -> Result<Vec<String>> {
+    let need = (width as usize)
+        .checked_mul(height as usize)
+        .context("barcode crop is too large")?;
+    if width == 0 || height == 0 || bytes.len() < need {
+        bail!("barcode crop is empty");
+    }
+    let zbar = zbar_api()?;
+    unsafe {
+        let scanner = (zbar.create_scanner)();
+        if scanner.is_null() {
+            bail!("zbar could not create a scanner");
+        }
+        let image = (zbar.create_image)();
+        if image.is_null() {
+            (zbar.destroy_scanner)(scanner);
+            bail!("zbar could not create an image");
+        }
+        (zbar.set_format)(image, ZBAR_Y800);
+        (zbar.set_size)(image, width, height);
+        (zbar.set_data)(
+            image,
+            bytes.as_ptr().cast(),
+            need as c_ulong,
+            std::ptr::null_mut(),
+        );
+        let count = (zbar.scan)(scanner, image);
+        let mut values = Vec::new();
+        if count > 0 {
+            let mut symbol = (zbar.first)(image);
+            while !symbol.is_null() {
+                let data = (zbar.data)(symbol);
+                let len = (zbar.data_len)(symbol) as usize;
+                if !data.is_null() && len > 0 {
+                    let slice = std::slice::from_raw_parts(data.cast::<u8>(), len);
+                    if let Ok(text) = std::str::from_utf8(slice) {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            values.push(text.to_string());
+                        }
+                    }
+                }
+                symbol = (zbar.next)(symbol);
+            }
+        }
+        (zbar.destroy_image)(image);
+        (zbar.destroy_scanner)(scanner);
+        if count < 0 {
+            bail!("zbar could not scan the barcode crop");
+        }
+        Ok(values)
+    }
 }
 
 /// Word rows (level 5) from a Tesseract TSV. Blank words are dropped.
@@ -736,6 +1054,45 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         let (_x, y, _w, h) = sticker_window(&low, 2480, 3506);
         assert_eq!(y, 3340);
         assert_eq!(h, 3506 - 3340);
+    }
+
+    #[test]
+    fn bottom_right_window_covers_the_job_card_barcode() {
+        // 857.15 x 595.05 pt landscape job card at 300 DPI.
+        assert_eq!(bottom_right_window(3571, 2479), (2499, 1784, 1072, 695));
+        assert_eq!(bottom_right_window(1, 1), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn pgm_parser_reads_an_8_bit_raster() {
+        let mut raw = b"P5\n# comment\n2 2\n255\n".to_vec();
+        raw.extend_from_slice(&[0, 255, 128, 64]);
+        let image = parse_pgm(&raw).unwrap();
+        assert_eq!(image.width, 2);
+        assert_eq!(image.height, 2);
+        assert_eq!(image.bytes, vec![0, 255, 128, 64]);
+        assert!(parse_pgm(b"P5\n1 1\n65535\n\x00\x00").is_err());
+        assert!(parse_pgm(b"P5\n2 2\n255\n\x00").is_err());
+    }
+
+    #[tokio::test]
+    async fn bottom_right_barcode_reads_the_job_card_corner() {
+        let card = Path::new("/mnt/fh/InPut/Production/Exceptions/1.pdf");
+        if card.is_file() {
+            let values = read_bottom_right_barcode(card).await.unwrap();
+            assert_eq!(values, vec!["17975654".to_string()]);
+        }
+        let drawing = Path::new("/mnt/fh/OutPut/Production/17997912.pdf");
+        if drawing.is_file() {
+            let values = read_bottom_right_barcode(drawing).await.unwrap();
+            assert!(
+                values.iter().all(|value| {
+                    let digits = value.bytes().all(|byte| byte.is_ascii_digit());
+                    !digits || !(6..=8).contains(&value.len())
+                }),
+                "{values:?}"
+            );
+        }
     }
 
     #[test]

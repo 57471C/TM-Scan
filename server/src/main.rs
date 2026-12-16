@@ -87,6 +87,43 @@ fn log_match_path(path: &Path, match_path: &str, hit: Option<&template::Classifi
     );
 }
 
+/// Prefer a bottom-right JobCard barcode for job_number. A missing library,
+/// a failed render, or a payload that is not a job number leaves the text value.
+async fn apply_jobcard_barcode(
+    path: &Path,
+    template: &template::Template,
+    sidecar: &mut template::ReviewSidecar,
+) {
+    match ocr::read_bottom_right_barcode(path).await {
+        Ok(values) => {
+            if template::apply_bottom_right_barcode(template, sidecar, &values) {
+                let job = sidecar
+                    .fields
+                    .get("job_number")
+                    .and_then(|field| field.value.as_deref())
+                    .unwrap_or("");
+                tracing::info!("job_number from bottom-right barcode for {:?}: {job}", path);
+            } else if values.is_empty() {
+                tracing::info!(
+                    "Bottom-right barcode missing for {:?}; using text job number",
+                    path
+                );
+            } else {
+                tracing::info!(
+                    "Bottom-right barcode {values:?} is not a job number for {:?}; using text",
+                    path
+                );
+            }
+        }
+        Err(err) => {
+            tracing::error!(
+                "Bottom-right barcode read failed for {:?}: {err:#}; using text job number",
+                path
+            );
+        }
+    }
+}
+
 fn sidecar_for(
     template: Option<&template::Template>,
     extracted: ocr::ExtractedText,
@@ -387,6 +424,11 @@ async fn process_pdf(
     let mut sidecar = sidecar_for(matched, extracted, &source_file);
 
     if let Some(template) = matched {
+        if template::wants_bottom_right_barcode(template) {
+            // Text extraction already filled job_number. A readable JobCard
+            // barcode replaces it before rename and the Vision lookup.
+            apply_jobcard_barcode(path, template, &mut sidecar).await;
+        }
         match split_for_template(path, template).await {
             Ok(true) => return,
             Ok(false) => {}

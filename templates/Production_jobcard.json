@@ -23,7 +23,11 @@
       "min_digits": 6,
       "max_digits": 8,
       "direction": "right",
-      "required": true
+      "required": true,
+      "barcode": {
+        "region": "bottom-right",
+        "label": "JobCard"
+      }
     }
   ],
   "output": {

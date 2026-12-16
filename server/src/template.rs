@@ -131,6 +131,20 @@ pub struct Field {
     /// Second anchor used when the primary anchor has no in-range number.
     #[serde(default)]
     pub fallback: Option<String>,
+    /// Image barcode that overrides this field when the payload is in range.
+    /// Absent means the text or OCR extract is the only source.
+    #[serde(default)]
+    pub barcode: Option<FieldBarcode>,
+}
+
+/// Where to read an image barcode for one field.
+/// `region` `bottom-right` is the JobCard barcode on a production job card.
+/// The printed `label` records which mark that is. The decoder returns only the payload.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+pub struct FieldBarcode {
+    pub region: String,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -642,6 +656,73 @@ pub fn fill_missing_swp_fields(
     }
     .to_string();
     sidecar.overall_confidence = average_confidence(&sidecar.fields);
+}
+
+/// True when a field asks for the bottom-right image barcode.
+pub fn wants_bottom_right_barcode(template: &Template) -> bool {
+    template.fields.iter().any(field_uses_bottom_right_barcode)
+}
+
+fn field_uses_bottom_right_barcode(field: &Field) -> bool {
+    field.barcode.as_ref().is_some_and(|barcode| {
+        barcode.region.trim().eq_ignore_ascii_case("bottom-right")
+    })
+}
+
+/// Digits only, and inside the field's min and max length when those are set.
+fn barcode_job_number(
+    payload: &str,
+    min_digits: Option<usize>,
+    max_digits: Option<usize>,
+) -> Option<String> {
+    let text = payload.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let len = text.len();
+    if min_digits.is_some_and(|min| len < min) || max_digits.is_some_and(|max| len > max) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// Use the first bottom-right payload that looks like a job number.
+/// Returns false when nothing qualifies, and the text extract stays as it was.
+/// Call this before note fields such as part_code are added, so confidence
+/// stays the average of the template fields.
+pub fn apply_bottom_right_barcode(
+    template: &Template,
+    sidecar: &mut ReviewSidecar,
+    payloads: &[String],
+) -> bool {
+    let mut applied = false;
+    for field in &template.fields {
+        if !field_uses_bottom_right_barcode(field) {
+            continue;
+        }
+        let Some(value) = payloads.iter().find_map(|payload| {
+            barcode_job_number(payload, field.min_digits, field.max_digits)
+        }) else {
+            continue;
+        };
+        sidecar.fields.insert(field.name.clone(), noted_value(value));
+        applied = true;
+    }
+    if !applied {
+        return false;
+    }
+    let incomplete = template
+        .fields
+        .iter()
+        .any(|field| field.required && named_field_missing(&sidecar.fields, &field.name));
+    sidecar.status = if incomplete {
+        "matched_incomplete"
+    } else {
+        "matched"
+    }
+    .to_string();
+    sidecar.overall_confidence = average_confidence(&sidecar.fields);
+    true
 }
 
 /// Returns true if the document should auto-route to processed.
@@ -2083,6 +2164,7 @@ mod tests {
             min_digits: Some(min),
             max_digits: Some(max),
             fallback: None,
+            barcode: None,
         }
     }
 
@@ -2358,6 +2440,7 @@ mod tests {
             min_digits: None,
             max_digits: None,
             fallback: None,
+            barcode: None,
         }
     }
 
@@ -3277,6 +3360,77 @@ mod tests {
         assert!(!row.contains("{PDFfilename}"));
         let blank_csv = render_output_csv(&template, &blank, "17975654.pdf").unwrap();
         assert!(blank_csv.contains(",17975654,,"));
+    }
+
+    #[test]
+    fn job_card_barcode_is_the_primary_job_number() {
+        let template = load_repo_template("Production_jobcard.json");
+        let stock = load_repo_template("Production_stock.json");
+        assert!(wants_bottom_right_barcode(&template));
+        assert!(!wants_bottom_right_barcode(&stock));
+        let job = template
+            .fields
+            .iter()
+            .find(|field| field.name == "job_number")
+            .unwrap();
+        let barcode = job.barcode.as_ref().unwrap();
+        assert_eq!(barcode.region, "bottom-right");
+        assert_eq!(barcode.label.as_deref(), Some("JobCard"));
+        assert!(stock.fields.iter().all(|field| field.barcode.is_none()));
+
+        let text = "Job Number 11111111\nJob Qty 10";
+        let mut sidecar =
+            ReviewSidecar::from_template(&template, text, String::new(), "1.pdf", "text-layer", vec![]);
+        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("11111111"));
+        assert!(!apply_bottom_right_barcode(&template, &mut sidecar, &[]));
+        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("11111111"));
+        assert!(!apply_bottom_right_barcode(
+            &template,
+            &mut sidecar,
+            &["JobCard".into(), "12345".into(), "123456789".into()]
+        ));
+        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("11111111"));
+        assert_eq!(sidecar.status, "matched");
+
+        assert!(apply_bottom_right_barcode(
+            &template,
+            &mut sidecar,
+            &["nope".into(), "17975654".into()]
+        ));
+        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("17975654"));
+        assert_eq!(sidecar.fields["job_number"].confidence, 1.0);
+        assert_eq!(sidecar.status, "matched");
+        assert!(routes_to_processed(&template, &sidecar));
+        assert_eq!(
+            planned_archive_name(&template, &sidecar).as_deref(),
+            Some("17975654.pdf")
+        );
+
+        let mut missing =
+            ReviewSidecar::from_template(&template, "Job Number", String::new(), "1.pdf", "ocr", vec![]);
+        assert!(missing.fields["job_number"].value.is_none());
+        assert_eq!(missing.status, "matched_incomplete");
+        assert!(apply_bottom_right_barcode(&template, &mut missing, &[" 123456 ".into()]));
+        assert_eq!(missing.fields["job_number"].value.as_deref(), Some("123456"));
+        assert_eq!(missing.status, "matched");
+        assert!(routes_to_processed(&template, &missing));
+
+        let mut stock_sidecar = ReviewSidecar::from_template(
+            &stock,
+            "Batch No: 12345678",
+            String::new(),
+            "2.pdf",
+            "ocr",
+            vec![],
+        );
+        let before = stock_sidecar.fields["batch_no"].value.clone();
+        assert!(!apply_bottom_right_barcode(
+            &stock,
+            &mut stock_sidecar,
+            &["17975654".into()]
+        ));
+        assert_eq!(stock_sidecar.fields["batch_no"].value, before);
+        assert!(stock_sidecar.fields.get("job_number").is_none());
     }
 
     fn load_repo_template(name: &str) -> Template {
