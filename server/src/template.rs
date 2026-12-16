@@ -39,6 +39,9 @@ pub struct Template {
     /// Human verification is required before the document can be processed.
     #[serde(default)]
     pub require_review: bool,
+    /// After OCR, delete an unmatched page with fewer than 20 non-whitespace characters.
+    #[serde(default)]
+    pub delete_blank_pages: bool,
     /// Private intake, review, exceptions, and outbound. Absent templates use the share folders.
     #[serde(default)]
     pub paths: Option<TemplatePaths>,
@@ -1544,6 +1547,101 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
+/// A page shorter than this, counting only non-whitespace characters, is blank.
+const BLANK_PAGE_MIN_CHARS: usize = 20;
+
+/// True when this route should delete the PDF instead of filing an exception.
+/// Every template in the slice must opt in. A template match, or a staff id or
+/// vendor read from those templates, keeps the page.
+pub fn blank_page_should_delete(
+    templates: &[Template],
+    text: &str,
+    boxes: &[crate::ocr::OcrBox],
+    matched: bool,
+) -> bool {
+    if matched || templates.is_empty() {
+        return false;
+    }
+    if !templates.iter().all(|template| template.delete_blank_pages) {
+        return false;
+    }
+    if text.chars().filter(|ch| !ch.is_whitespace()).count() >= BLANK_PAGE_MIN_CHARS {
+        return false;
+    }
+    if classify(templates, text, boxes).is_some() {
+        return false;
+    }
+    !page_has_valid_staff_or_vendor(templates, text, boxes)
+}
+
+fn page_has_valid_staff_or_vendor(
+    templates: &[Template],
+    text: &str,
+    boxes: &[crate::ocr::OcrBox],
+) -> bool {
+    let vendor = barcode_vendor(text, boxes);
+    for template in templates {
+        if vendor.is_some() && has_vendor_field(template) {
+            return true;
+        }
+        for field in &template.fields {
+            if !is_staff_field(field) {
+                continue;
+            }
+            if extracted_present(&extract_field(field, text, boxes)) {
+                return true;
+            }
+            if staff_digit_token(text, field.min_digits, field.max_digits) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extracted_present(field: &ExtractedField) -> bool {
+    field
+        .value
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn has_vendor_field(template: &Template) -> bool {
+    template.fields.iter().any(|field| {
+        field.extract == "label_vendor" || field.name.eq_ignore_ascii_case("vendor")
+    })
+}
+
+fn is_staff_field(field: &Field) -> bool {
+    let name = field.name.trim();
+    name.eq_ignore_ascii_case("staff_id") || name.eq_ignore_ascii_case("staffid")
+}
+
+/// Left side of a `VENDOR-NUMBER` barcode. Empty when the page has no barcode.
+fn barcode_vendor(text: &str, boxes: &[crate::ocr::OcrBox]) -> Option<String> {
+    let token = first_word_numbers(text, boxes)?;
+    let vendor = token.split('-').next().unwrap_or("").trim();
+    if vendor.is_empty() {
+        None
+    } else {
+        Some(vendor.to_string())
+    }
+}
+
+/// A whitespace-delimited digit run inside the staff field's length limits.
+/// The template anchor is not required, so a short read that kept only the id stays.
+fn staff_digit_token(text: &str, min_digits: Option<usize>, max_digits: Option<usize>) -> bool {
+    text.split_whitespace().any(|token| {
+        let core = token.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        if core.is_empty() || !core.chars().all(|ch| ch.is_ascii_digit()) {
+            return false;
+        }
+        let len = core.chars().count();
+        min_digits.map(|min| len >= min).unwrap_or(true)
+            && max_digits.map(|max| len <= max).unwrap_or(true)
+    })
+}
+
 pub async fn write_review_sidecar(pdf_path: &Path, sidecar: &ReviewSidecar) -> Result<PathBuf> {
     let path = pdf_path.with_extension("json");
     let mut body = serde_json::to_vec_pretty(sidecar).context("Failed to encode sidecar")?;
@@ -1810,6 +1908,7 @@ mod tests {
             filehold: FileHold::default(),
             split: None,
             require_review,
+            delete_blank_pages: false,
             paths: None,
         }
     }
@@ -2102,6 +2201,7 @@ mod tests {
             filehold: FileHold::default(),
             split: None,
             require_review: true,
+            delete_blank_pages: false,
             paths: None,
         };
         let sidecar = ReviewSidecar {
@@ -2553,5 +2653,116 @@ mod tests {
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("\"Work Area \""));
         assert!(planned_archive_name(&training, &note_sidecar(&[])).is_none());
+    }
+
+    fn with_blank_delete(mut template: Template) -> Template {
+        template.delete_blank_pages = true;
+        template
+    }
+
+    #[test]
+    fn blank_page_deletes_only_short_unmatched_pages_without_staff_or_vendor() {
+        let swp = with_blank_delete(swp_template());
+        let accounts = with_blank_delete(accounts_fields_template());
+        let training = with_blank_delete(training_template());
+        let off = swp_template();
+
+        assert!(!blank_page_should_delete(&[off], "   \n", &[], false));
+        assert!(blank_page_should_delete(&[swp.clone()], "   \n", &[], false));
+        assert!(blank_page_should_delete(
+            &[swp.clone()],
+            &"x".repeat(19),
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(
+            &[swp.clone()],
+            &"x".repeat(20),
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(&[], "x", &[], false));
+        assert!(!blank_page_should_delete(
+            &[swp.clone(), swp_template()],
+            "noise",
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(&[swp.clone()], "????", &[], true));
+
+        assert!(!blank_page_should_delete(&[swp.clone()], "SWPD", &[], false));
+        assert!(!blank_page_should_delete(
+            &[accounts.clone()],
+            "BAYFORD-500560",
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(
+            &[accounts.clone()],
+            "",
+            &[ocr_box("BAYFORD-500560")],
+            false
+        ));
+        assert!(!blank_page_should_delete(
+            &[training.clone()],
+            "TRAINING PLAN",
+            &[],
+            false
+        ));
+
+        assert!(!blank_page_should_delete(&[swp.clone()], "4130", &[], false));
+        assert!(!blank_page_should_delete(
+            &[swp.clone()],
+            "4130.",
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(&[training.clone()], "4130", &[], false));
+        assert!(!blank_page_should_delete(
+            &[training.clone()],
+            "Employee Label 3710extra",
+            &[],
+            false
+        ));
+        assert!(blank_page_should_delete(&[accounts.clone()], "4130", &[], false));
+        assert!(blank_page_should_delete(&[swp.clone()], "12", &[], false));
+        assert!(blank_page_should_delete(&[swp.clone()], "12345", &[], false));
+        assert!(blank_page_should_delete(&[swp.clone()], "????", &[], false));
+        assert!(blank_page_should_delete(
+            &[swp.clone()],
+            "BAYFORD-500560",
+            &[],
+            false
+        ));
+
+        let mut vendor_only = accounts_fields_template();
+        vendor_only.id = "invoice".into();
+        vendor_only.classification.keywords.clear();
+        vendor_only.delete_blank_pages = true;
+        assert!(!blank_page_should_delete(
+            &[vendor_only],
+            "BAYFORD-500560",
+            &[],
+            false
+        ));
+    }
+
+    #[test]
+    fn shipped_templates_set_delete_blank_pages() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates");
+        for name in [
+            "WHS_SWP.json",
+            "Accounts_AccountsAP.json",
+            "HR_TrainingPlan.json",
+        ] {
+            let template: Template =
+                serde_json::from_str(&std::fs::read_to_string(root.join(name)).unwrap()).unwrap();
+            assert!(template.delete_blank_pages, "{name}");
+        }
+        let example: Template = serde_json::from_str(
+            &std::fs::read_to_string(root.join("example.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!example.delete_blank_pages);
     }
 }

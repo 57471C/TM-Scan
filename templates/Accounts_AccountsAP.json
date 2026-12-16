@@ -10,6 +10,7 @@
     "exceptions": "/mnt/fh/InPut/Accounts/Exceptions",
     "outbound": "/mnt/fh/OutPut/Accounts"
   },
+  "delete_blank_pages": true,
   "fields": [
     {
       "name": "vendor",

@@ -220,6 +220,21 @@ async fn maybe_rename(
     }
 }
 
+async fn delete_blank_page(path: &Path) {
+    for companion in [path.with_extension("json"), path.with_extension("csv")] {
+        match tokio::fs::remove_file(&companion).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::error!("Blank page delete failed for {:?}: {}", companion, err),
+        }
+    }
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => tracing::info!("blank page deleted: {:?}", path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::error!("Blank page delete failed for {:?}: {}", path, err),
+    }
+}
+
 async fn process_pdf(
     path: &PathBuf,
     review: &PathBuf,
@@ -234,8 +249,10 @@ async fn process_pdf(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
 
+    let mut page_read = false;
     let mut extracted = match ocr::ocr_pdf(path).await {
         Ok(extracted) => {
+            page_read = true;
             tracing::info!(
                 "Extracted text ({} chars) for {:?}",
                 extracted.text.len(),
@@ -262,6 +279,7 @@ async fn process_pdf(
         );
         match ocr::ocr_pdf_force_ocr(path).await {
             Ok(ocr) => {
+                page_read = true;
                 tracing::info!(
                     "Extracted text ({} chars) for {:?} via ocr-fallback",
                     ocr.text.len(),
@@ -309,6 +327,18 @@ async fn process_pdf(
                 tracing::error!("Top-right sticker retry failed for {:?}: {:#}", path, e);
             }
         }
+    }
+
+    if page_read
+        && template::blank_page_should_delete(
+            templates,
+            &extracted.text,
+            &extracted.boxes,
+            hit.is_some(),
+        )
+    {
+        delete_blank_page(path).await;
+        return;
     }
 
     let matched = hit.as_ref().map(|hit| hit.template);
