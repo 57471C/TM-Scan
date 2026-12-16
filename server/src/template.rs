@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Every `*.json` file in this directory is a template. It is not a config path.
 pub const TEMPLATE_DIR: &str = "/mnt/fh/InPut/-Template";
@@ -178,10 +178,23 @@ pub struct ReviewSidecar {
     /// The upload was accepted. A later poll only retries the move into archive.
     #[serde(default, skip_serializing_if = "is_false")]
     pub filehold_sent: bool,
+    /// Failed uploads since the file was created or a manual retry cleared the count.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub filehold_attempts: u32,
+    /// Earliest UTC time the next upload may run. Absent when a retry can run now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filehold_next_retry_at: Option<String>,
+    /// Automatic retries are paused until a manual retry clears this flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub filehold_failed: bool,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl ReviewSidecar {
@@ -203,6 +216,9 @@ impl ReviewSidecar {
             ocr_boxes,
             filehold_error: None,
             filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         }
     }
 
@@ -243,6 +259,9 @@ impl ReviewSidecar {
             ocr_boxes,
             filehold_error: None,
             filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         }
     }
 }
@@ -263,6 +282,82 @@ fn format_iso8601_utc(unix_secs: u64, millis: u32) -> String {
     let second = tod % 60;
     let millis = millis.min(999);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+pub(crate) fn system_time_to_iso8601(time: SystemTime) -> String {
+    let elapsed = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    format_iso8601_utc(elapsed.as_secs(), elapsed.subsec_millis())
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ` or the same form with 1–3 fractional digits.
+/// A value this cannot read does not block the next upload.
+pub(crate) fn parse_iso8601_utc(value: &str) -> Option<SystemTime> {
+    let body = value.trim().strip_suffix('Z')?;
+    let (date, time) = body.split_once('T')?;
+    let mut dates = date.split('-');
+    let year: i64 = dates.next()?.parse().ok()?;
+    let month: u32 = dates.next()?.parse().ok()?;
+    let day: u32 = dates.next()?.parse().ok()?;
+    if dates.next().is_some() {
+        return None;
+    }
+    let (clock, fraction) = match time.split_once('.') {
+        Some((clock, fraction)) => (clock, Some(fraction)),
+        None => (time, None),
+    };
+    let mut clocks = clock.split(':');
+    let hour: u32 = clocks.next()?.parse().ok()?;
+    let minute: u32 = clocks.next()?.parse().ok()?;
+    let second: u32 = clocks.next()?.parse().ok()?;
+    if clocks.next().is_some() || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let millis = match fraction {
+        None => 0,
+        Some(raw) => {
+            if raw.is_empty() || raw.len() > 3 || !raw.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            let padded = format!("{raw:0<3}");
+            padded.parse::<u32>().ok()?
+        }
+    };
+    let days = days_from_civil(year, month, day)?;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3_600)?
+        .checked_add(u64::from(minute) * 60)?
+        .checked_add(u64::from(second))?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_millis(u64::from(millis)))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + u64::from(doy);
+    Some(era * 146_097 + doe as i64 - 719_468)
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -1075,12 +1170,8 @@ fn extract_doc_id_number(
 /// last word of the fallback (NUMBER). Digit groups split by spaces, such as "41 82",
 /// are joined and kept only when the result is still inside the digit limits.
 fn extract_employee_label(field: &Field, text: &str) -> String {
-    if let Some(number) = number_near_label(
-        text,
-        &field.anchor,
-        field.min_digits,
-        field.max_digits,
-    ) {
+    if let Some(number) = number_near_label(text, &field.anchor, field.min_digits, field.max_digits)
+    {
         return number;
     }
     let Some(fallback) = field
@@ -1104,7 +1195,10 @@ fn number_near_label(
     max_digits: Option<usize>,
 ) -> Option<String> {
     let after = find_anchor_end(text, anchor)?;
-    let line_start = text[..after].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let line_start = text[..after]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
     let mut lines = text[line_start..].lines();
     let same = lines.next().unwrap_or("");
     if let Some(number) = first_bounded_number(same, min_digits, max_digits) {
@@ -1465,7 +1559,9 @@ fn barcode_hit<'a>(
     text: &str,
     boxes: &[crate::ocr::OcrBox],
 ) -> Option<Classified<'a>> {
-    let template = templates.iter().find(|template| template.id == "AccountsAP")?;
+    let template = templates
+        .iter()
+        .find(|template| template.id == "AccountsAP")?;
     let token = first_word_numbers(text, boxes)?;
     Some(Classified {
         template,
@@ -1523,7 +1619,11 @@ fn keyword_hits(template: &Template, haystack: &str, top: &str) -> Option<usize>
     if keywords.is_empty() {
         return None;
     }
-    let source = if matches_at_top(template) { top } else { haystack };
+    let source = if matches_at_top(template) {
+        top
+    } else {
+        haystack
+    };
     if keywords.iter().all(|keyword| source.contains(keyword)) {
         Some(keywords.len())
     } else {
@@ -1949,6 +2049,9 @@ mod tests {
             ocr_boxes: vec![],
             filehold_error: None,
             filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         };
         assert!(!routes_to_processed(bare.template, &sidecar));
 
@@ -2072,12 +2175,7 @@ mod tests {
         assert_eq!(beats_swp.via, VIA_BARCODE);
         assert!(swp_template().require_review);
 
-        assert!(classify(
-            &templates,
-            "ACCOURISAT «BAYFORD-500560s—i«w",
-            &[]
-        )
-        .is_none());
+        assert!(classify(&templates, "ACCOURISAT «BAYFORD-500560s—i«w", &[]).is_none());
         assert_eq!(
             classify(&templates, "AccountsAP\ninvoice only", &[])
                 .unwrap()
@@ -2095,8 +2193,11 @@ mod tests {
         let attempts = crate::ocr::ocr_top_right_retries(path).await.unwrap();
         let templates = vec![accounts_fields_template(), swp_template()];
         for attempt in &attempts {
-            let Some(hit) = classify(&templates, &attempt.extracted.text, &attempt.extracted.boxes)
-            else {
+            let Some(hit) = classify(
+                &templates,
+                &attempt.extracted.text,
+                &attempt.extracted.boxes,
+            ) else {
                 continue;
             };
             assert_eq!(hit.template.id, "AccountsAP");
@@ -2216,6 +2317,9 @@ mod tests {
             ocr_boxes: vec![],
             filehold_error: None,
             filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         };
         assert!(!routes_to_processed(&template, &sidecar));
     }
@@ -2233,6 +2337,9 @@ mod tests {
             ocr_boxes: vec![],
             filehold_error: None,
             filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         }
     }
 
@@ -2286,6 +2393,9 @@ mod tests {
             ocr_boxes: vec![],
             filehold_error: None,
             filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         }
     }
 
@@ -2324,7 +2434,8 @@ mod tests {
 
     #[test]
     fn swp_output_uses_the_sticker_date_not_today() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/WHS_SWP.json");
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/WHS_SWP.json");
         let template: Template =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert!(template.require_review);
@@ -2361,7 +2472,14 @@ mod tests {
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("07-12-2026"));
         assert!(!metadata.contains("07/12/2026"));
-        for key in ["DocName", "EmployeeName", "WorkArea", "doc_id", "staff_id", "swpd"] {
+        for key in [
+            "DocName",
+            "EmployeeName",
+            "WorkArea",
+            "doc_id",
+            "staff_id",
+            "swpd",
+        ] {
             assert!(!metadata.contains(&format!("\"{key}\"")));
         }
 
@@ -2378,8 +2496,8 @@ mod tests {
 
     #[test]
     fn accounts_ap_placeholders_ignore_the_swp_sticker() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates/Accounts_AccountsAP.json");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../templates/Accounts_AccountsAP.json");
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("\"rename\": \"{vendor}-{order}.PDF\""));
         assert!(text.contains("{dd-Mm-yyyy}"));
@@ -2400,7 +2518,7 @@ mod tests {
         assert_eq!(parts.document_name, "BAYFORD-500560");
         assert_eq!(parts.archive_name, "BAYFORD-500560.PDF");
         assert_eq!(parts.schema_name, "ScanAccounts");
-        assert_eq!(parts.folder_path, "A Triple M/Scanned Files/Accounts");
+        assert_eq!(parts.folder_path, "a Triple M/Scanned Files/Accounts");
         let metadata = format!(
             "{{\"Key Word Search\":\"BAYFORD\",\"FileDate\":\"{}\"}}",
             today_dd_mm_yyyy()
@@ -2411,7 +2529,7 @@ mod tests {
     #[test]
     fn metadata_json_escapes_quotes_and_blanks_a_bad_sticker_date() {
         let mut template = accounts_template();
-        template.filehold.folder_path = "A Triple M/Scanned Files/Accounts".into();
+        template.filehold.folder_path = "a Triple M/Scanned Files/Accounts".into();
         template.filehold.schema_name = "ScanAccounts".into();
         template.output.rename = Some("{vendor}-{order}.PDF".into());
         template.filehold.metadata_fields = vec![
@@ -2604,7 +2722,10 @@ mod tests {
         assert_eq!(routes.len(), 2);
         let shared = select_templates(&templates, &routes[0].template_indexes);
         assert_eq!(
-            shared.iter().map(|template| template.id.as_str()).collect::<Vec<_>>(),
+            shared
+                .iter()
+                .map(|template| template.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["AccountsAP", "swp"]
         );
         assert!(classify(&shared, text, &[]).is_none());
@@ -2621,10 +2742,14 @@ mod tests {
         );
         assert!(classify(&private_templates, "SWPD: 20261207\n3710 DocID 469", &[]).is_none());
         assert_eq!(
-            classify(&private_templates, "training   plan\nEmployee Label\n4130", &[])
-                .unwrap()
-                .template
-                .id,
+            classify(
+                &private_templates,
+                "training   plan\nEmployee Label\n4130",
+                &[]
+            )
+            .unwrap()
+            .template
+            .id,
             "hr-trainingplan"
         );
 

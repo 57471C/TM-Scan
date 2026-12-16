@@ -59,7 +59,7 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(line(accounts, 'field', 'Max digits', 'order'), '—');
   assert.equal(line(accounts, 'route', 'Require review'), 'false');
   assert.equal(line(accounts, 'route', 'Destination'), 'processed');
-  assert.equal(line(accounts, 'output', 'Folder'), 'A Triple M/Scanned Files/Accounts');
+  assert.equal(line(accounts, 'output', 'Folder'), 'a Triple M/Scanned Files/Accounts');
   assert.equal(line(accounts, 'output', 'Schema'), 'ScanAccounts');
   assert.equal(line(accounts, 'output', 'Rename'), '{vendor}-{order}.PDF');
   assert.equal(accounts.nodes.at(-1).columns.length, 2);

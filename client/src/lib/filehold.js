@@ -80,7 +80,7 @@ export function fileHoldResult(status, body, token) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const record = /** @type {Record<string, unknown>} */ (parsed);
     if (typeof record.status !== 'string' || record.status === 'ok') return null;
-    return message || 'FileHold upload was refused';
+    return message || cleanPublicMessage(record.status, token) || 'FileHold upload was refused';
   }
   if (message) return message;
   if (Number.isInteger(status) && status >= 100 && status <= 599) return `FileHold upload failed (HTTP ${status})`;
@@ -322,7 +322,19 @@ function parseJson(body) {
 function jsonMessage(parsed, token) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
   const record = /** @type {Record<string, unknown>} */ (parsed);
-  for (const key of ['message', 'error', 'Message', 'title']) {
+  for (const key of ['message', 'error', 'Message', 'title', 'Error', 'detail', 'Detail', 'Title']) {
+    const clean = cleanPublicMessage(record[key], token);
+    if (clean) return clean;
+  }
+  return jsonDataMessage(record.data, token);
+}
+
+/** String `data`, or `message` / `error` inside a `data` object. */
+function jsonDataMessage(data, token) {
+  if (typeof data === 'string') return cleanPublicMessage(data, token);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return '';
+  const record = /** @type {Record<string, unknown>} */ (data);
+  for (const key of ['message', 'error']) {
     const clean = cleanPublicMessage(record[key], token);
     if (clean) return clean;
   }

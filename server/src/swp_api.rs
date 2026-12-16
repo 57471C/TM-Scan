@@ -427,12 +427,7 @@ pub(crate) async fn upload_filehold_document(
         .map_err(|_| "FileHold upload failed".to_string())?;
     write_private(&body_path, &body).map_err(|_| "FileHold upload failed".to_string())?;
     let output = Command::new("curl")
-        .args(upload_curl_args(
-            &url,
-            &header_path,
-            &body_path,
-            &out_path,
-        ))
+        .args(upload_curl_args(&url, &header_path, &body_path, &out_path))
         .stdin(Stdio::null())
         .output()
         .map_err(|_| "FileHold upload failed".to_string())?;
@@ -442,7 +437,8 @@ pub(crate) async fn upload_filehold_document(
     if !output.status.success() {
         return Err("FileHold upload failed".to_string());
     }
-    let code = String::from_utf8(output.stdout).map_err(|_| "FileHold upload failed".to_string())?;
+    let code =
+        String::from_utf8(output.stdout).map_err(|_| "FileHold upload failed".to_string())?;
     let bytes = std::fs::read(&out_path).unwrap_or_default();
     if let Some(message) = filehold_failure(code.trim(), &bytes, &config.token) {
         return Err(message);
@@ -529,7 +525,9 @@ fn upload_header_bytes(token: &str, boundary: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(token.len() + boundary.len() + 96);
     bytes.extend_from_slice(b"X-Api-Key: ");
     bytes.extend_from_slice(token.as_bytes());
-    bytes.extend_from_slice(b"\nAccept: application/json\nContent-Type: multipart/form-data; boundary=");
+    bytes.extend_from_slice(
+        b"\nAccept: application/json\nContent-Type: multipart/form-data; boundary=",
+    );
     bytes.extend_from_slice(boundary.as_bytes());
     bytes.extend_from_slice(b"\n");
     bytes
@@ -577,37 +575,86 @@ fn filehold_failure(code: &str, body: &[u8], token: &str) -> Option<String> {
         .as_ref()
         .and_then(Value::as_object)
         .and_then(|obj| json_message(obj, token));
-    if http_success(code) {
+    let failure = if http_success(code) {
         let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
             return None;
         };
-        return match obj.get("status").and_then(Value::as_str) {
-            Some("ok") | None => None,
-            Some(_) => Some(message.unwrap_or_else(|| "FileHold upload was refused".to_string())),
-        };
-    }
-    if let Some(message) = message {
-        return Some(message);
-    }
-    if code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_digit()) {
+        match obj.get("status").and_then(Value::as_str) {
+            Some("ok") | None => return None,
+            Some(status) => Some(
+                message
+                    .or_else(|| clean_public_message(status, token))
+                    .unwrap_or_else(|| "FileHold upload was refused".to_string()),
+            ),
+        }
+    } else if let Some(message) = message {
+        Some(message)
+    } else if code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_digit()) {
         Some(format!("FileHold upload failed (HTTP {code})"))
     } else {
         Some("FileHold upload failed".to_string())
+    };
+    if failure.is_some() {
+        let snippet = filehold_body_snippet(body, token);
+        tracing::error!("FileHold response HTTP {code}: {snippet}");
     }
+    failure
 }
 
 fn json_message(obj: &Map<String, Value>, token: &str) -> Option<String> {
-    for key in ["message", "error", "Message", "title"] {
-        if let Some(text) = obj.get(key).and_then(Value::as_str) {
-            if let Some(clean) = clean_public_message(text, token) {
-                return Some(clean);
-            }
+    for key in [
+        "message", "error", "Message", "title", "Error", "detail", "Detail", "Title",
+    ] {
+        if let Some(clean) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| clean_public_message(text, token))
+        {
+            return Some(clean);
+        }
+    }
+    let Some(data) = obj.get("data") else {
+        return None;
+    };
+    if let Some(text) = data.as_str() {
+        return clean_public_message(text, token);
+    }
+    let Some(nested) = data.as_object() else {
+        return None;
+    };
+    for key in ["message", "error"] {
+        if let Some(clean) = nested
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|text| clean_public_message(text, token))
+        {
+            return Some(clean);
         }
     }
     None
 }
 
 fn clean_public_message(text: &str, token: &str) -> Option<String> {
+    let out = public_text(text, token, 240);
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Response text safe to write to the server log. The API token is removed
+/// before the 500-character cap so a token that straddles the cut is not kept.
+fn filehold_body_snippet(body: &[u8], token: &str) -> String {
+    let text = String::from_utf8_lossy(body);
+    let snippet = public_text(&text, token, 500);
+    if !token.is_empty() && snippet.contains(token) {
+        return String::new();
+    }
+    snippet
+}
+
+fn public_text(text: &str, token: &str, limit: usize) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         if !ch.is_control() {
@@ -617,12 +664,7 @@ fn clean_public_message(text: &str, token: &str) -> Option<String> {
     if !token.is_empty() {
         out = out.replace(token, "");
     }
-    let out = out.trim();
-    if out.is_empty() {
-        None
-    } else {
-        Some(out.chars().take(240).collect())
-    }
+    out.trim().chars().take(limit).collect()
 }
 
 fn ok_data(payload: &Value) -> Option<&Map<String, Value>> {
@@ -726,7 +768,10 @@ mod tests {
         assert_eq!(mode, 0o600);
         let boundary = "tmscanboundary";
         let fields = vec![
-            ("folderPath", "Human Resources/Scanned Personnel Records/4130".to_string()),
+            (
+                "folderPath",
+                "Human Resources/Scanned Personnel Records/4130".to_string(),
+            ),
             ("schemaName", "HR-WHS".to_string()),
             ("documentName", "4130-Procedure-07122026".to_string()),
             ("metadata", "{\"Employee Number\":\"4130\"}".to_string()),
@@ -770,9 +815,71 @@ mod tests {
             Some("bad")
         );
         assert_eq!(
-            filehold_failure("200", br#"{"status":"refused","message":"super-secret-token"}"#, token)
-                .as_deref(),
+            filehold_failure(
+                "200",
+                br#"{"status":"refused","message":"super-secret-token"}"#,
+                token
+            )
+            .as_deref(),
+            Some("refused")
+        );
+        assert_eq!(
+            filehold_failure("200", br#"{"status":"Folder not found"}"#, token).as_deref(),
+            Some("Folder not found")
+        );
+        assert_eq!(
+            filehold_failure(
+                "200",
+                br#"{"status":"error","data":"Could not create folder 4207"}"#,
+                token
+            )
+            .as_deref(),
+            Some("Could not create folder 4207")
+        );
+        assert_eq!(
+            filehold_failure(
+                "200",
+                br#"{"status":"error","data":{"message":"Could not create folder 4208"}}"#,
+                token
+            )
+            .as_deref(),
+            Some("Could not create folder 4208")
+        );
+        assert_eq!(
+            filehold_failure(
+                "200",
+                br#"{"status":"error","detail":"Folder not found"}"#,
+                token
+            )
+            .as_deref(),
+            Some("Folder not found")
+        );
+        assert_eq!(
+            filehold_failure(
+                "200",
+                format!(r#"{{"status":"{token}"}}"#).as_bytes(),
+                token
+            )
+            .as_deref(),
             Some("FileHold upload was refused")
+        );
+        assert_eq!(
+            filehold_failure(
+                "200",
+                format!(r#"{{"status":"{token}","data":"{token}"}}"#).as_bytes(),
+                token
+            )
+            .as_deref(),
+            Some("FileHold upload was refused")
+        );
+        assert_eq!(
+            filehold_failure(
+                "200",
+                format!(r#"{{"status":"error","data":"folder {token}"}}"#).as_bytes(),
+                token
+            )
+            .as_deref(),
+            Some("folder")
         );
         assert_eq!(
             filehold_failure("500", br#"{"message":"folder missing"}"#, token).as_deref(),
@@ -789,12 +896,7 @@ mod tests {
             Some("FileHold upload failed (HTTP 302)")
         );
         assert!(empty.is_none());
-        let omitted = multipart_body(
-            boundary,
-            &fields[..3],
-            "doc.pdf",
-            pdf,
-        );
+        let omitted = multipart_body(boundary, &fields[..3], "doc.pdf", pdf);
         assert!(!String::from_utf8_lossy(&omitted).contains("name=\"metadata\""));
         let stored = std::fs::read(&header).unwrap();
         assert!(stored
@@ -819,5 +921,20 @@ mod tests {
         assert_eq!(config.doc_endpoint, DEFAULT_DOC);
         let broken = serde_json::json!({ "token": "bad\ntoken" });
         assert!(parse_stored_config(&broken.to_string()).is_none());
+    }
+
+    #[test]
+    fn filehold_body_snippet_redacts_the_token_and_strips_controls() {
+        let token = "super-secret-token";
+        let body = format!("\u{0001}{token}\nkept");
+        assert_eq!(filehold_body_snippet(body.as_bytes(), token), "kept");
+        assert!(!filehold_body_snippet(body.as_bytes(), token).contains(token));
+        let long = format!("{}{token}", "x".repeat(490));
+        let snippet = filehold_body_snippet(long.as_bytes(), token);
+        assert_eq!(snippet.chars().count(), 490);
+        assert!(!snippet.contains(token));
+        assert!(!snippet.chars().any(|ch| ch.is_control()));
+        let capped = filehold_body_snippet("y".repeat(800).as_bytes(), token);
+        assert_eq!(capped.chars().count(), 500);
     }
 }

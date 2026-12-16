@@ -122,7 +122,7 @@ test('AccountsAP metadata omits nothing that is listed and skips an empty list',
       id: 'AccountsAP',
       output: { rename: '{vendor}-{order}.PDF' },
       filehold: {
-        folderPath: 'A Triple M/Scanned Files/Accounts',
+        folderPath: 'a Triple M/Scanned Files/Accounts',
         schemaName: 'ScanAccounts',
         metadataFields: [
           { name: 'Key Word Search', value: '{vendor}' },
@@ -157,7 +157,7 @@ test('metadata JSON escapes quotes and a bad sticker date is blank', () => {
       id: 'AccountsAP',
       output: { rename: '{vendor}-{order}.PDF' },
       filehold: {
-        folderPath: 'A Triple M/Scanned Files/Accounts',
+        folderPath: 'a Triple M/Scanned Files/Accounts',
         schemaName: 'ScanAccounts',
         metadataFields: [
           { name: 'Document Description', value: '{DocName}' },
@@ -184,7 +184,7 @@ test('metadata JSON escapes quotes and a bad sticker date is blank', () => {
       id: 'AccountsAP',
       output: { rename: '{vendor}-{order}.PDF' },
       filehold: {
-        folderPath: 'A Triple M/Scanned Files/Accounts',
+        folderPath: 'a Triple M/Scanned Files/Accounts',
         schemaName: 'ScanAccounts',
         metadataFields: [
           { name: 'Document Description', value: '{DocName}' },
@@ -202,10 +202,26 @@ test('FileHold errors hide the API token', () => {
   const token = 'super-secret-token';
   assert.equal(fileHoldResult(200, '{"status":"ok"}', token), null);
   assert.equal(fileHoldResult(201, '', token), null);
-  assert.equal(fileHoldResult(200, '{"status":"refused","message":"super-secret-token"}', token), 'FileHold upload was refused');
+  assert.equal(fileHoldResult(200, '{"status":"refused","message":"super-secret-token"}', token), 'refused');
   assert.equal(fileHoldResult(500, '{"message":"folder missing"}', token), 'folder missing');
   assert.equal(fileHoldResult(401, 'nope', token), 'FileHold upload failed (HTTP 401)');
   assert.equal(fileHoldResult(200, `{"status":"error","message":"bad ${token}"}`, token), 'bad');
+  assert.equal(fileHoldResult(200, '{"status":"Folder not found"}', token), 'Folder not found');
+  assert.equal(
+    fileHoldResult(200, '{"status":"error","data":"Could not create folder 4207"}', token),
+    'Could not create folder 4207'
+  );
+  assert.equal(
+    fileHoldResult(200, '{"status":"error","data":{"message":"Could not create folder 4208"}}', token),
+    'Could not create folder 4208'
+  );
+  assert.equal(fileHoldResult(200, '{"status":"error","detail":"Folder not found"}', token), 'Folder not found');
+  assert.equal(fileHoldResult(200, `{"status":"${token}"}`, token), 'FileHold upload was refused');
+  assert.equal(
+    fileHoldResult(200, `{"status":"${token}","data":"${token}"}`, token),
+    'FileHold upload was refused'
+  );
+  assert.equal(fileHoldResult(200, `{"status":"error","data":"folder ${token}"}`, token), 'folder');
 });
 
 test('the upload posts multipart fields and the API key header', async () => {

@@ -13,8 +13,15 @@ const SIDECAR_KEYS = [
   'processed_at',
   'extraction_method',
   'ocr_boxes',
-  'filehold_error'
+  'filehold_error',
+  'filehold_sent',
+  'filehold_attempts',
+  'filehold_next_retry_at',
+  'filehold_failed'
 ];
+
+/** Matches the scanner cap: one try plus four backed-off retries. */
+export const FILEHOLD_ATTEMPT_CAP = 5;
 
 /**
  * A PDF basename. Rejects path separators and `..` so a query value cannot
@@ -464,8 +471,52 @@ export function summarizeDocument(filename, sidecar, sidecarState) {
     ocr_preview: source && typeof source.ocr_preview === 'string' ? source.ocr_preview : '',
     ocr_boxes: parseOcrBoxes(source?.ocr_boxes),
     filehold_error: cleanFileHoldError(source?.filehold_error),
+    filehold_sent: source?.filehold_sent === true,
+    filehold_attempts: cleanFileHoldAttempts(source?.filehold_attempts),
+    filehold_next_retry_at: cleanFileHoldRetryAt(source?.filehold_next_retry_at),
+    filehold_failed: source?.filehold_failed === true,
     fieldList
   };
+}
+
+/**
+ * Queue and detail label for a FileHold upload that has failed at least once.
+ * An empty state means the document is not waiting on a retry.
+ * @param {{ filehold_attempts?: unknown, filehold_failed?: unknown, filehold_error?: unknown } | null | undefined} doc
+ */
+export function fileholdRetryStatus(doc) {
+  const cap = FILEHOLD_ATTEMPT_CAP;
+  const attempts = cleanFileHoldAttempts(doc?.filehold_attempts);
+  const error = cleanFileHoldError(doc?.filehold_error);
+  const paused = doc?.filehold_failed === true || attempts >= cap;
+  if (!paused && attempts === 0 && !error) {
+    return { state: '', label: '', attempts: 0, cap };
+  }
+  if (paused) {
+    const shown = attempts > 0 ? Math.min(attempts, cap) : cap;
+    return { state: 'paused', label: `Upload paused (${shown}/${cap})`, attempts: shown, cap };
+  }
+  return {
+    state: 'retrying',
+    label: attempts > 0 ? `Retrying (${attempts}/${cap})` : 'Retrying',
+    attempts,
+    cap
+  };
+}
+
+/** @param {unknown} value */
+function cleanFileHoldAttempts(value) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0 || n > 1000) return 0;
+  return n;
+}
+
+/** @param {unknown} value */
+function cleanFileHoldRetryAt(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(text)) return '';
+  return text;
 }
 
 /** @param {unknown} value */
@@ -590,7 +641,12 @@ export function tableRow(doc) {
     staff_id: doc.staff_id,
     doc_id: doc.doc_id,
     swpd: doc.swpd,
-    processed_at: doc.processed_at
+    processed_at: doc.processed_at,
+    filehold_error: doc.filehold_error || '',
+    filehold_sent: doc.filehold_sent === true,
+    filehold_attempts: cleanFileHoldAttempts(doc.filehold_attempts),
+    filehold_next_retry_at: doc.filehold_next_retry_at || '',
+    filehold_failed: doc.filehold_failed === true
   };
 }
 
@@ -607,6 +663,10 @@ export function documentDetail(folder, doc) {
     ocr_boxes: doc.ocr_boxes || [],
     fields: doc.fields,
     filehold_error: doc.filehold_error || '',
+    filehold_sent: doc.filehold_sent === true,
+    filehold_attempts: cleanFileHoldAttempts(doc.filehold_attempts),
+    filehold_next_retry_at: doc.filehold_next_retry_at || '',
+    filehold_failed: doc.filehold_failed === true,
     pdfUrl: fileHref(folder, doc.filename)
   };
 }

@@ -12,6 +12,48 @@ use tokio::time::{sleep, Duration};
 const OCR_PREVIEW_CHARS: usize = 2000;
 /// New PDFs OCR'd from one intake folder before FileHold runs. OCR stays one file at a time.
 const PDFS_PER_PASS: usize = 10;
+/// One immediate attempt plus four backed-off retries. The next failure pauses automatic retries.
+const MAX_FILEHOLD_ATTEMPTS: u32 = 5;
+
+/// Wait after failure 1, 2, 3, and 4. Failure 5 reaches the cap and does not schedule another wait.
+fn filehold_retry_delay(attempts: u32) -> Option<Duration> {
+    let secs = match attempts {
+        1 => 10,
+        2 => 60,
+        3 => 300,
+        4 => 1_800,
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+fn filehold_retry_waiting(sidecar: &template::ReviewSidecar, now: std::time::SystemTime) -> bool {
+    let Some(text) = sidecar.filehold_next_retry_at.as_deref() else {
+        return false;
+    };
+    match template::parse_iso8601_utc(text) {
+        Some(at) => at > now,
+        None => false,
+    }
+}
+
+fn record_filehold_failure(
+    sidecar: &mut template::ReviewSidecar,
+    message: String,
+    now: std::time::SystemTime,
+) {
+    sidecar.filehold_attempts = sidecar.filehold_attempts.saturating_add(1);
+    sidecar.filehold_error = Some(message);
+    if sidecar.filehold_attempts >= MAX_FILEHOLD_ATTEMPTS {
+        sidecar.filehold_failed = true;
+        sidecar.filehold_next_retry_at = None;
+        return;
+    }
+    sidecar.filehold_failed = false;
+    sidecar.filehold_next_retry_at = filehold_retry_delay(sidecar.filehold_attempts)
+        .and_then(|delay| now.checked_add(delay))
+        .map(template::system_time_to_iso8601);
+}
 
 fn is_pdf(path: &Path) -> bool {
     path.extension()
@@ -411,14 +453,23 @@ async fn process_pdf(
 }
 
 /// Post processed PDFs that have not been sent. A success moves the PDF and
-/// sidecar to archive. A non-2xx response or a timeout leaves them in processed.
+/// sidecar to archive. A failure stays in processed until its backoff elapses.
+/// After five failures, automatic retries pause until a manual retry.
 async fn send_processed(
     processed: &Path,
     exceptions: &Path,
     archive: &Path,
     templates: &[template::Template],
 ) {
-    send_processed_with(processed, exceptions, archive, templates, &LiveUpload).await;
+    send_processed_with(
+        processed,
+        exceptions,
+        archive,
+        templates,
+        &LiveUpload,
+        std::time::SystemTime::now(),
+    )
+    .await;
 }
 
 trait FileHoldUpload {
@@ -449,6 +500,7 @@ async fn send_processed_with(
     archive: &Path,
     templates: &[template::Template],
     upload: &impl FileHoldUpload,
+    now: std::time::SystemTime,
 ) {
     let mut pdfs = Vec::new();
     let mut entries = match tokio::fs::read_dir(processed).await {
@@ -471,7 +523,7 @@ async fn send_processed_with(
     }
     pdfs.sort();
     for pdf in pdfs {
-        send_one(&pdf, exceptions, archive, templates, upload).await;
+        send_one(&pdf, exceptions, archive, templates, upload, now).await;
     }
 }
 
@@ -481,6 +533,7 @@ async fn send_one(
     archive: &Path,
     templates: &[template::Template],
     upload: &impl FileHoldUpload,
+    now: std::time::SystemTime,
 ) {
     let json_path = pdf.with_extension("json");
     let bytes = match tokio::fs::read(&json_path).await {
@@ -526,10 +579,16 @@ async fn send_one(
         }
         return;
     }
+    if sidecar.filehold_failed || filehold_retry_waiting(&sidecar, now) {
+        return;
+    }
     match upload.upload(pdf, template, &sidecar).await {
         Ok(()) => {
             sidecar.filehold_sent = true;
             sidecar.filehold_error = None;
+            sidecar.filehold_attempts = 0;
+            sidecar.filehold_next_retry_at = None;
+            sidecar.filehold_failed = false;
             if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
                 tracing::error!(
                     "FileHold accepted {:?}, but the sidecar could not be marked sent: {:#}",
@@ -551,11 +610,16 @@ async fn send_one(
         }
         Err(message) => {
             tracing::error!("FileHold upload failed for {:?}: {message}", pdf);
-            if sidecar.filehold_error.as_deref() != Some(message.as_str()) {
-                sidecar.filehold_error = Some(message);
-                if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
-                    tracing::error!("Could not record FileHold error for {:?}: {:#}", pdf, err);
-                }
+            record_filehold_failure(&mut sidecar, message, now);
+            if sidecar.filehold_failed {
+                tracing::warn!(
+                    "FileHold automatic retries paused for {:?} after {} failed attempts; waiting for a manual retry",
+                    pdf,
+                    sidecar.filehold_attempts
+                );
+            }
+            if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
+                tracing::error!("Could not record FileHold error for {:?}: {:#}", pdf, err);
             }
         }
     }
@@ -994,6 +1058,9 @@ mod tests {
                 ocr_boxes: vec![],
                 filehold_error: None,
                 filehold_sent: false,
+                filehold_attempts: 0,
+                filehold_next_retry_at: None,
+                filehold_failed: false,
             }
         }
 
@@ -1102,7 +1169,18 @@ mod tests {
             ocr_boxes: vec![],
             filehold_error: None,
             filehold_sent: sent,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
         }
+    }
+
+    fn clock(secs: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    fn read_sidecar(path: &std::path::Path) -> super::template::ReviewSidecar {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     }
 
     fn write_pair(dir: &std::path::Path, name: &str, sidecar: &super::template::ReviewSidecar) {
@@ -1127,6 +1205,7 @@ mod tests {
             &archive,
             &[load_template("Accounts_AccountsAP.json")],
             &upload,
+            clock(1_700_000_000),
         )
         .await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
@@ -1156,12 +1235,14 @@ mod tests {
             calls: std::sync::Mutex::new(0),
         };
         let templates = [load_template("Accounts_AccountsAP.json")];
+        let start = clock(1_700_000_000);
         super::send_processed_with(
             &processed,
             &root.join("exceptions"),
             &archive,
             &templates,
             &upload,
+            start,
         )
         .await;
         super::send_processed_with(
@@ -1170,6 +1251,7 @@ mod tests {
             &archive,
             &templates,
             &upload,
+            start + std::time::Duration::from_secs(10),
         )
         .await;
         assert_eq!(*upload.calls.lock().unwrap(), 2);
@@ -1179,10 +1261,16 @@ mod tests {
             serde_json::from_slice(&std::fs::read(processed.join("BAYFORD-500560.json")).unwrap())
                 .unwrap();
         assert!(!saved.filehold_sent);
+        assert!(!saved.filehold_failed);
+        assert_eq!(saved.filehold_attempts, 2);
         assert_eq!(
             saved.filehold_error.as_deref(),
             Some("FileHold upload timed out")
         );
+        let next =
+            super::template::parse_iso8601_utc(saved.filehold_next_retry_at.as_deref().unwrap())
+                .unwrap();
+        assert_eq!(next, start + std::time::Duration::from_secs(70));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1202,6 +1290,7 @@ mod tests {
             &archive,
             &[load_template("Accounts_AccountsAP.json")],
             &upload,
+            clock(1_700_000_000),
         )
         .await;
         assert_eq!(*upload.calls.lock().unwrap(), 0);
@@ -1230,6 +1319,7 @@ mod tests {
             &archive,
             &[load_template("example.json")],
             &upload,
+            clock(1_700_000_000),
         )
         .await;
         assert_eq!(*upload.calls.lock().unwrap(), 0);
@@ -1267,6 +1357,323 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    struct NamedUpload {
+        fail: String,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl super::FileHoldUpload for NamedUpload {
+        fn upload<'a>(
+            &'a self,
+            pdf: &'a std::path::Path,
+            _template: &'a super::template::Template,
+            _sidecar: &'a super::template::ReviewSidecar,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            let name = pdf
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            self.calls.lock().expect("calls").push(name.clone());
+            let fail = self.fail.clone();
+            Box::pin(async move {
+                if name == fail {
+                    Err("FileHold upload failed (HTTP 500)".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    struct CountingUpload {
+        fail_times: u32,
+        calls: std::sync::Mutex<u32>,
+    }
+
+    impl super::FileHoldUpload for CountingUpload {
+        fn upload<'a>(
+            &'a self,
+            _pdf: &'a std::path::Path,
+            _template: &'a super::template::Template,
+            _sidecar: &'a super::template::ReviewSidecar,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            let mut calls = self.calls.lock().expect("calls");
+            *calls += 1;
+            let failed = *calls <= self.fail_times;
+            Box::pin(async move {
+                if failed {
+                    Err("FileHold upload failed (HTTP 500)".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn backoff_skips_a_waiting_file_and_still_uploads_the_ready_one() {
+        let root = scratch("backoff");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        let now = clock(1_700_000_000);
+        let mut waiting = invoice_sidecar(false);
+        waiting.filehold_attempts = 1;
+        waiting.filehold_error = Some("FileHold upload failed (HTTP 500)".into());
+        waiting.filehold_next_retry_at = Some(super::template::system_time_to_iso8601(
+            now + std::time::Duration::from_secs(10),
+        ));
+        write_pair(&processed, "a-waiting.PDF", &waiting);
+        write_pair(&processed, "b-ready.PDF", &invoice_sidecar(false));
+        let upload = NamedUpload {
+            fail: "a-waiting.PDF".into(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now,
+        )
+        .await;
+        assert_eq!(upload.calls.lock().unwrap().as_slice(), ["b-ready.PDF"]);
+        assert!(processed.join("a-waiting.PDF").exists());
+        assert!(archive.join("b-ready.PDF").exists());
+        let still = read_sidecar(&processed.join("a-waiting.json"));
+        assert_eq!(still.filehold_attempts, 1);
+
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now + std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            upload.calls.lock().unwrap().as_slice(),
+            ["b-ready.PDF", "a-waiting.PDF"]
+        );
+        assert!(processed.join("a-waiting.PDF").exists());
+        assert_eq!(
+            read_sidecar(&processed.join("a-waiting.json")).filehold_attempts,
+            2
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_retry_cap_pauses_automatic_uploads() {
+        let root = scratch("cap");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        write_pair(&processed, "BAYFORD-500560.PDF", &invoice_sidecar(false));
+        let upload = CountingUpload {
+            fail_times: 100,
+            calls: std::sync::Mutex::new(0),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        let start = clock(1_700_000_000);
+        assert_eq!(
+            super::template::parse_iso8601_utc(&super::template::system_time_to_iso8601(start)),
+            Some(start)
+        );
+        let delays = [10_u64, 60, 300, 1_800];
+        let mut now = start;
+        for (index, delay) in delays.iter().enumerate() {
+            super::send_processed_with(
+                &processed,
+                &root.join("exceptions"),
+                &archive,
+                &templates,
+                &upload,
+                now,
+            )
+            .await;
+            let saved = read_sidecar(&processed.join("BAYFORD-500560.json"));
+            assert_eq!(saved.filehold_attempts, (index as u32) + 1);
+            assert!(!saved.filehold_failed);
+            assert_eq!(
+                saved.filehold_error.as_deref(),
+                Some("FileHold upload failed (HTTP 500)")
+            );
+            let next = super::template::parse_iso8601_utc(
+                saved.filehold_next_retry_at.as_deref().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(next, now + std::time::Duration::from_secs(*delay));
+            now = next;
+        }
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now,
+        )
+        .await;
+        let paused = read_sidecar(&processed.join("BAYFORD-500560.json"));
+        assert_eq!(paused.filehold_attempts, 5);
+        assert!(paused.filehold_failed);
+        assert!(paused.filehold_next_retry_at.is_none());
+        assert_eq!(*upload.calls.lock().unwrap(), 5);
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now + std::time::Duration::from_secs(86_400),
+        )
+        .await;
+        assert_eq!(*upload.calls.lock().unwrap(), 5);
+        assert!(processed.join("BAYFORD-500560.PDF").exists());
+        assert!(!archive.join("BAYFORD-500560.PDF").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clearing_retry_fields_resumes_the_next_upload() {
+        let root = scratch("manual");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        let mut paused = invoice_sidecar(false);
+        paused.filehold_attempts = 5;
+        paused.filehold_failed = true;
+        paused.filehold_error = Some("FileHold upload failed (HTTP 500)".into());
+        write_pair(&processed, "BAYFORD-500560.PDF", &paused);
+        let upload = CountingUpload {
+            fail_times: 0,
+            calls: std::sync::Mutex::new(0),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        let now = clock(1_700_000_000);
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now,
+        )
+        .await;
+        assert_eq!(*upload.calls.lock().unwrap(), 0);
+        assert!(processed.join("BAYFORD-500560.PDF").exists());
+
+        let mut cleared = read_sidecar(&processed.join("BAYFORD-500560.json"));
+        cleared.filehold_attempts = 0;
+        cleared.filehold_next_retry_at = None;
+        cleared.filehold_failed = false;
+        cleared.filehold_error = None;
+        let json = serde_json::to_vec_pretty(&cleared).unwrap();
+        std::fs::write(processed.join("BAYFORD-500560.json"), json).unwrap();
+
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now,
+        )
+        .await;
+        assert_eq!(*upload.calls.lock().unwrap(), 1);
+        assert!(archive.join("BAYFORD-500560.PDF").exists());
+        let saved = read_sidecar(&archive.join("BAYFORD-500560.json"));
+        assert!(saved.filehold_sent);
+        assert_eq!(saved.filehold_attempts, 0);
+        assert!(!saved.filehold_failed);
+        assert!(saved.filehold_error.is_none());
+        assert!(saved.filehold_next_retry_at.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_old_sidecar_without_retry_fields_still_uploads() {
+        let root = scratch("legacy");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        std::fs::write(processed.join("BAYFORD-500560.PDF"), b"%PDF-1.4\n").unwrap();
+        std::fs::write(
+            processed.join("BAYFORD-500560.json"),
+            br#"{
+  "template_id": "AccountsAP",
+  "status": "approved",
+  "ocr_preview": "",
+  "fields": {
+    "vendor": { "value": "BAYFORD", "confidence": 1.0 },
+    "order": { "value": "500560", "confidence": 1.0 }
+  },
+  "overall_confidence": 1.0,
+  "source_file": "scan.pdf",
+  "processed_at": "2026-12-01T00:00:00.000Z",
+  "extraction_method": "text-layer",
+  "ocr_boxes": []
+}
+"#,
+        )
+        .unwrap();
+        let upload = CountingUpload {
+            fail_times: 0,
+            calls: std::sync::Mutex::new(0),
+        };
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &[load_template("Accounts_AccountsAP.json")],
+            &upload,
+            clock(1_700_000_000),
+        )
+        .await;
+        assert_eq!(*upload.calls.lock().unwrap(), 1);
+        assert!(archive.join("BAYFORD-500560.PDF").exists());
+        let saved = read_sidecar(&archive.join("BAYFORD-500560.json"));
+        assert!(saved.filehold_sent);
+        assert_eq!(saved.filehold_attempts, 0);
+        assert!(!saved.filehold_failed);
+        assert!(saved.filehold_next_retry_at.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_sent_sidecar_moves_to_archive_even_when_retry_fields_say_wait() {
+        let root = scratch("sent-retry");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        let mut sidecar = invoice_sidecar(true);
+        sidecar.filehold_attempts = 5;
+        sidecar.filehold_failed = true;
+        sidecar.filehold_error = Some("FileHold upload failed (HTTP 500)".into());
+        sidecar.filehold_next_retry_at = Some("2999-01-01T00:00:00.000Z".into());
+        write_pair(&processed, "BAYFORD-500560.PDF", &sidecar);
+        let upload = CountingUpload {
+            fail_times: 100,
+            calls: std::sync::Mutex::new(0),
+        };
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &[load_template("Accounts_AccountsAP.json")],
+            &upload,
+            clock(1_700_000_000),
+        )
+        .await;
+        assert_eq!(*upload.calls.lock().unwrap(), 0);
+        assert!(archive.join("BAYFORD-500560.PDF").exists());
+        assert!(archive.join("BAYFORD-500560.json").exists());
+        assert!(!processed.join("BAYFORD-500560.PDF").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn an_invalid_sidecar_moves_to_exceptions_and_is_not_uploaded() {
         let root = scratch("bad-sidecar");
@@ -1282,12 +1689,20 @@ mod tests {
         std::fs::write(processed.join("TAKEN-4.PDF"), b"%PDF-1.4\n").unwrap();
         std::fs::write(processed.join("TAKEN-4.json"), b"").unwrap();
         write_pair(&processed, "BAYFORD-500560.PDF", &invoice_sidecar(false));
-        let upload = ScriptedUpload {
-            results: std::sync::Mutex::new(vec![Ok(())]),
+        let upload = CountingUpload {
+            fail_times: 0,
             calls: std::sync::Mutex::new(0),
         };
         let templates = [load_template("Accounts_AccountsAP.json")];
-        super::send_processed_with(&processed, &exceptions, &archive, &templates, &upload).await;
+        super::send_processed_with(
+            &processed,
+            &exceptions,
+            &archive,
+            &templates,
+            &upload,
+            clock(1_700_000_000),
+        )
+        .await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         for name in [
             "EMPTY-1.PDF",
@@ -1308,7 +1723,15 @@ mod tests {
         assert!(processed.join("TAKEN-4.PDF").exists());
         assert!(processed.join("TAKEN-4.json").exists());
         assert!(archive.join("BAYFORD-500560.PDF").exists());
-        super::send_processed_with(&processed, &exceptions, &archive, &templates, &upload).await;
+        super::send_processed_with(
+            &processed,
+            &exceptions,
+            &archive,
+            &templates,
+            &upload,
+            clock(1_700_000_100),
+        )
+        .await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         assert!(processed.join("TAKEN-4.PDF").exists());
         let _ = std::fs::remove_dir_all(&root);

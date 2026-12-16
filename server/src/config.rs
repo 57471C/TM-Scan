@@ -478,5 +478,4 @@ mod tests {
         assert!(cfg.archive.is_dir());
         let _ = fs::remove_dir_all(&base);
     }
-
 }

@@ -140,6 +140,10 @@ test('assignTemplateSidecar sets template_id, status matched_incomplete, initial
       extraction_method: 'ocr',
       source_file: 'scan-001.pdf',
       filehold_error: 'stale error',
+      filehold_sent: true,
+      filehold_attempts: 5,
+      filehold_next_retry_at: '2099-01-01T00:00:00.000Z',
+      filehold_failed: true,
       fields: { swpd: { value: '20261214', confidence: 0.9 } }
     },
     {
@@ -162,6 +166,10 @@ test('assignTemplateSidecar sets template_id, status matched_incomplete, initial
   assert.equal(updated.ocr_preview, 'crooked SWP text');
   assert.equal(updated.ocr_boxes.length, 1);
   assert.equal(updated.filehold_error, undefined);
+  assert.equal(updated.filehold_sent, undefined);
+  assert.equal(updated.filehold_attempts, undefined);
+  assert.equal(updated.filehold_next_retry_at, undefined);
+  assert.equal(updated.filehold_failed, undefined);
   assert.deepEqual(updated.fields.swpd, { value: '20261214', confidence: 0.9 });
   assert.deepEqual(updated.fields.doc_id, { value: null, confidence: 0 });
   assert.deepEqual(updated.fields.staff_id, { value: null, confidence: 0 });

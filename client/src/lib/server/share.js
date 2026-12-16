@@ -844,6 +844,82 @@ export async function retryDetectDocuments({ root, filenames, user }) {
   return { retried, failed };
 }
 
+const FILEHOLD_RETRY_KEYS = ['filehold_attempts', 'filehold_next_retry_at', 'filehold_failed', 'filehold_error'];
+
+/**
+ * Drop upload backoff so the scanner's next poll can post the PDF again.
+ * `filehold_sent` stays, so an accepted upload still only retries the archive move.
+ * @param {any} sidecar
+ */
+export function clearFileHoldRetry(sidecar) {
+  const next = { ...(sidecar && typeof sidecar === 'object' && !Array.isArray(sidecar) ? sidecar : {}) };
+  for (const key of FILEHOLD_RETRY_KEYS) delete next[key];
+  return next;
+}
+
+/**
+ * Reset FileHold retry state on one processed PDF, including a template outbound folder.
+ * @param {{ root: string | Record<string, string>, filename: string, user: { username: string, templates?: string[] } }} input
+ */
+async function retryProcessedDocument({ root, filename, user }) {
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+  const templates = await templatesForFolder(root, 'processed');
+  const located = await findFolderFile(root, 'processed', name, templates, user);
+  if (!located) throw new ShareError('Document not found', 404);
+
+  const info = await realFileInside(located.path);
+  if (!info) throw new ShareError('Document not found', 404);
+  const jsonPath = sidecarPath(located.path);
+  const read = await readSidecar(jsonPath);
+  if (read.state !== 'ok' || !read.sidecar || typeof read.sidecar !== 'object' || Array.isArray(read.sidecar)) {
+    throw new ShareError('Sidecar JSON could not be read');
+  }
+
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
+  if (!canSeeDocument(user, summary, 'processed') && !located.outbound) {
+    throw new ShareError('Document not found', 404);
+  }
+
+  const next = clearFileHoldRetry(read.sidecar);
+  await writeFile(jsonPath, `${JSON.stringify(next, null, 2)}\n`);
+  return { filename: name };
+}
+
+/**
+ * Queue processed documents for another FileHold attempt.
+ * The browser does not call FileHold. The scanner uploads on its next poll.
+ * @param {{ root: string | Record<string, string>, filenames: string[], user: { username: string, templates?: string[] } }} input
+ */
+export async function retryProcessedDocuments({ root, filenames, user }) {
+  /** @type {string[]} */
+  const unique = [];
+  const seen = new Set();
+  for (const raw of filenames || []) {
+    const name = safePdfName(String(raw || ''));
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  if (unique.length === 0) throw new ShareError('Choose a document to retry');
+  if (unique.length > 200) throw new ShareError('Too many documents selected');
+
+  /** @type {string[]} */
+  const retried = [];
+  /** @type {string[]} */
+  const failed = [];
+  for (const name of unique) {
+    try {
+      const result = await retryProcessedDocument({ root, filename: name, user });
+      retried.push(result.filename);
+    } catch {
+      failed.push(name);
+    }
+  }
+  if (retried.length === 0) throw new ShareError('Document not found', 404);
+  return { retried, failed };
+}
+
 /**
  * @param {string | Record<string, string>} root
  * @param {string} folder

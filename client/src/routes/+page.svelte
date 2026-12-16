@@ -2,7 +2,7 @@
   import { enhance } from '$app/forms';
   import { goto } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import { applyLookupNames, isStaffLookupReview, isSwpReview, lookupPlan } from '$lib/swpApi.js';
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
@@ -100,6 +100,7 @@
   let assigning = false;
   let selectedAssignTemplate = '';
   let moving = false;
+  let retrying = false;
   let detecting = false;
   let moveError = '';
   let theme = 'dark';
@@ -350,6 +351,8 @@
 
   $: visibleNames = pagedDocuments.map((doc) => doc.filename);
   $: selectedCount = visibleNames.filter((name) => checked.includes(name)).length;
+  $: retryableNames = (data.documents || []).filter((doc) => fileholdRetryStatus(doc).state).map((doc) => doc.filename);
+  $: selectedRetryNames = visibleNames.filter((name) => checked.includes(name) && retryableNames.includes(name));
   $: allChecked = visibleNames.length > 0 && selectedCount === visibleNames.length;
   $: someChecked = selectedCount > 0 && !allChecked;
   $: if (selectAllEl) selectAllEl.indeterminate = someChecked;
@@ -357,15 +360,17 @@
     checked = checked.filter((name) => visibleNames.includes(name));
   }
 
-  function toggleVisible() {
-    checked = allChecked ? [] : [...visibleNames];
+  function syncSelectAll() {
+    if (!selectAllEl) return;
+    selectAllEl.checked = allChecked;
+    selectAllEl.indeterminate = someChecked;
   }
 
-  /** @param {string} filename */
-  function toggleOne(filename) {
-    checked = checked.includes(filename)
-      ? checked.filter((name) => name !== filename)
-      : [...checked, filename];
+  function toggleVisible() {
+    checked = allChecked ? [] : [...visibleNames];
+    // Chromium restores the clicked checkbox after click listeners run.
+    // The row boxes update from state; the header box has to be set again after that.
+    requestAnimationFrame(syncSelectAll);
   }
 
   /** @param {string} filename */
@@ -418,6 +423,44 @@
       moveError = 'Could not move these documents';
     } finally {
       moving = false;
+    }
+  }
+
+  /** @param {string[]} files */
+  async function retryFiles(files) {
+    const names = (files || []).filter((name) => typeof name === 'string' && name);
+    if (names.length === 0 || data.folder !== 'processed' || retrying) return;
+    retrying = true;
+    moveError = '';
+    try {
+      const response = await fetch('/api/retry', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ files: names })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not queue these documents';
+        return;
+      }
+      const retried = Array.isArray(body.retried) ? body.retried.filter((name) => typeof name === 'string') : [];
+      const failed = Array.isArray(body.failed) ? body.failed : [];
+      if (retried.length === 0) {
+        moveError = 'Could not queue these documents';
+        return;
+      }
+      const params = new URLSearchParams({ folder: 'processed' });
+      if (retried.length === 1) params.set('retried', retried[0]);
+      else params.set('retriedCount', String(retried.length));
+      if (failed.length > 0) params.set('retryFailed', String(failed.length));
+      const open = data.selected?.filename || '';
+      if (open) params.set('doc', open);
+      checked = checked.filter((name) => !retried.includes(name));
+      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+    } catch {
+      moveError = 'Could not queue these documents';
+    } finally {
+      retrying = false;
     }
   }
 
@@ -787,6 +830,7 @@
       ? data.selected.filehold_error
       : '';
   $: fileholdError = approveError || storedFileHoldError;
+  $: selectedRetry = data.folder === 'processed' ? fileholdRetryStatus(data.selected) : { state: '', label: '', attempts: 0, cap: 5 };
   $: selectedIndex = data.selected
     ? (data.documents || []).findIndex((doc) => doc.filename === data.selected?.filename)
     : -1;
@@ -1124,6 +1168,17 @@
       >
         <h2 class="type-section-title capitalize text-zinc-900 dark:text-zinc-100">{data.folder}</h2>
         <div class="flex flex-wrap items-center gap-3">
+          {#if data.folder === 'processed' && retryableNames.length > 0}
+            <button
+              class="motion-btn rounded-md border border-amber-300 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 disabled:cursor-wait disabled:opacity-60 dark:border-amber-900 dark:text-amber-200 dark:hover:bg-amber-950"
+              type="button"
+              data-retry-failed
+              disabled={retrying}
+              on:click={() => retryFiles(retryableNames)}
+            >
+              {retrying ? 'Queuing…' : 'Retry failed'}
+            </button>
+          {/if}
           {#if selectedCount > 0}
             <div class="motion-banner flex items-center gap-2">
               {#if data.folder === 'review'}
@@ -1135,6 +1190,17 @@
                   on:click={moveSelected}
                 >
                   {moving ? 'Moving…' : 'Move to processed'}
+                </button>
+              {/if}
+              {#if data.folder === 'processed' && selectedRetryNames.length > 0}
+                <button
+                  class="motion-btn rounded-md border border-amber-300 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 disabled:cursor-wait disabled:opacity-60 dark:border-amber-900 dark:text-amber-200 dark:hover:bg-amber-950"
+                  type="button"
+                  data-retry-selected
+                  disabled={retrying}
+                  on:click={() => retryFiles(selectedRetryNames)}
+                >
+                  {retrying ? 'Queuing…' : 'Retry selected'}
                 </button>
               {/if}
               {#if data.folder === 'exceptions'}
@@ -1298,6 +1364,7 @@
                 {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
                 {@const docStatus = rowStatus(doc)}
+                {@const retry = data.folder === 'processed' ? fileholdRetryStatus(doc) : { state: '', label: '' }}
                 <tr
                   data-doc={doc.filename}
                   data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
@@ -1313,8 +1380,8 @@
                       type="checkbox"
                       aria-label="Select {doc.filename}"
                       data-select={doc.filename}
-                      checked={checked.includes(doc.filename)}
-                      on:click|preventDefault={() => toggleOne(doc.filename)}
+                      value={doc.filename}
+                      bind:group={checked}
                     />
                   </td>
                   <td class="overflow-hidden px-2 py-1 font-medium" title={doc.filename}>
@@ -1347,6 +1414,15 @@
                           class="type-chip inline-flex max-w-full shrink-0 truncate rounded-full bg-amber-100 px-2 py-0.5 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-950 dark:text-amber-200 dark:ring-amber-800"
                           data-possibly-blank
                         >Possibly blank</span>
+                      {/if}
+                      {#if retry.state}
+                        <span
+                          class="type-chip inline-flex max-w-full shrink-0 truncate rounded-full px-2 py-0.5 {retry.state === 'paused'
+                            ? 'bg-rose-100 text-rose-800 ring-1 ring-rose-300 dark:bg-rose-950 dark:text-rose-300 dark:ring-rose-800'
+                            : 'bg-amber-100 text-amber-900 ring-1 ring-amber-300 dark:bg-amber-950 dark:text-amber-200 dark:ring-amber-800'}"
+                          data-filehold-retry={retry.state}
+                          title={retry.label}
+                        >{retry.label}</span>
                       {/if}
                     </span>
                   </td>
@@ -1634,9 +1710,17 @@
                     {/each}
                   {/if}
 
-                  {#if fileholdError}
+                  {#if fileholdError || selectedRetry.label}
                     <p class="motion-banner rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert" data-filehold-error>
-                      {fileholdError}
+                      {#if selectedRetry.label}
+                        <span class="block font-medium" data-filehold-retry={selectedRetry.state}>{selectedRetry.label}</span>
+                      {/if}
+                      {#if selectedRetry.state === 'retrying' && data.selected?.filehold_next_retry_at}
+                        <span class="mt-0.5 block text-xs">Next attempt {formatTimestamp(data.selected.filehold_next_retry_at)}.</span>
+                      {/if}
+                      {#if fileholdError}
+                        <span class="mt-0.5 block">{fileholdError}</span>
+                      {/if}
                     </p>
                   {/if}
                 </div>
@@ -1778,6 +1862,18 @@
                         {assigning ? 'Moving to review…' : 'Assign & move to review'}
                       </button>
                     </form>
+                  {:else if data.folder === 'processed' && selectedRetry.state}
+                    <button
+                      class="motion-btn btn-tactile flex w-full items-center justify-center rounded-md bg-amber-600 px-3 py-2 text-sm font-medium text-white hover:bg-amber-500 disabled:cursor-wait disabled:opacity-60"
+                      type="button"
+                      data-retry-upload
+                      disabled={retrying}
+                      title="Clears the wait. The scanner uploads this PDF on its next poll."
+                      on:click={() => retryFiles([data.selected.filename])}
+                    >
+                      {retrying ? 'Queuing…' : 'Retry upload'}
+                    </button>
+                    <p class="mt-1.5 text-center text-xs text-zinc-600 dark:text-zinc-400">Queues the next scanner poll. This page does not call FileHold.</p>
                   {:else}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">Approve is available for documents in the review folder.</p>
                   {/if}

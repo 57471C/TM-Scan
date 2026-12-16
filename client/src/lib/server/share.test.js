@@ -15,6 +15,8 @@ import {
   moveDocument,
   moveDocuments,
   openPdf,
+  retryProcessedDocuments,
+  clearFileHoldRetry,
   intakeDirectoryForException,
   retryDetectDocuments,
   visibleDocument
@@ -122,7 +124,17 @@ test('workspace lists visible pdfs and hides other templates', async () => {
 test('approve moves the pdf and sidecar to processed without calling FileHold', async () => {
   const root = await makeShare();
   try {
-    await putReview(root, 'scan.pdf', sidecar());
+    await putReview(
+      root,
+      'scan.pdf',
+      sidecar({
+        filehold_error: 'stale',
+        filehold_sent: true,
+        filehold_attempts: 4,
+        filehold_next_retry_at: '2099-01-01T00:00:00.000Z',
+        filehold_failed: true
+      })
+    );
     const now = new Date('2026-12-08T12:30:00.000Z');
     const result = await approveDocument({
       root,
@@ -139,6 +151,10 @@ test('approve moves the pdf and sidecar to processed without calling FileHold', 
     assert.equal(saved.fields.doc_id.value, '32');
     assert.equal(saved.processed_at, '2026-12-08T12:30:00.000Z');
     assert.equal(saved.filehold_error, undefined);
+    assert.equal(saved.filehold_sent, undefined);
+    assert.equal(saved.filehold_attempts, undefined);
+    assert.equal(saved.filehold_next_retry_at, undefined);
+    assert.equal(saved.filehold_failed, undefined);
     assert.equal(await readFile(path.join(root, 'processed', '1426-Procedure-20261012.pdf'), 'utf8'), '%PDF-1.4\n');
     await assert.rejects(readFile(path.join(root, 'processed', 'swp.csv')));
 
@@ -1014,6 +1030,142 @@ test('filename template ids follow folder grants and archive stays admin-only', 
     await rm(root, { recursive: true, force: true });
     await rm(output, { recursive: true, force: true });
     await rm(input, { recursive: true, force: true });
+  }
+});
+
+test('clearFileHoldRetry drops backoff fields and keeps an accepted upload', () => {
+  const next = clearFileHoldRetry({
+    template_id: 'swp',
+    status: 'approved',
+    filehold_error: 'FileHold upload timed out',
+    filehold_attempts: 5,
+    filehold_next_retry_at: '2099-01-01T00:00:00.000Z',
+    filehold_failed: true,
+    filehold_sent: true
+  });
+  assert.equal(next.template_id, 'swp');
+  assert.equal(next.status, 'approved');
+  assert.equal(next.filehold_sent, true);
+  assert.equal(next.filehold_error, undefined);
+  assert.equal(next.filehold_attempts, undefined);
+  assert.equal(next.filehold_next_retry_at, undefined);
+  assert.equal(next.filehold_failed, undefined);
+});
+
+test('retry resets a processed sidecar the user can see and refuses the rest', async () => {
+  const root = await makeShare();
+  const output = await mkdtemp(path.join(tmpdir(), 'tm-scan-retry-'));
+  const accountsDir = path.join(output, 'Accounts');
+  const whsDir = path.join(output, 'WHS');
+  const accountsUser = { username: 'accounts', templates: ['AccountsAP'], admin: false };
+  const share = {
+    root,
+    intake: path.join(root, 'intake'),
+    review: path.join(root, 'review'),
+    exceptions: path.join(root, 'exceptions'),
+    processed: path.join(root, 'processed'),
+    templates: path.join(root, 'templates'),
+    outputRoot: output
+  };
+  const failed = {
+    ...sidecar({ status: 'approved', source_file: 'scan.pdf' }),
+    filehold_error: 'FileHold upload timed out',
+    filehold_attempts: 2,
+    filehold_next_retry_at: '2099-01-01T00:00:00.000Z',
+    filehold_failed: false,
+    filehold_sent: false
+  };
+  try {
+    await mkdir(accountsDir);
+    await mkdir(whsDir);
+    await writeFile(
+      path.join(root, 'templates', 'AccountsAP.json'),
+      `${JSON.stringify({ id: 'AccountsAP', name: 'Accounts AP Invoice', fields: [], paths: { outbound: accountsDir } })}\n`
+    );
+    await writeFile(
+      path.join(root, 'templates', 'swp.json'),
+      `${JSON.stringify({ ...swpTemplate, paths: { outbound: whsDir } }, null, 2)}\n`
+    );
+    await writeFile(path.join(root, 'processed', 'scan.pdf'), '%PDF-1.4 scan\n');
+    await writeFile(path.join(root, 'processed', 'scan.json'), `${JSON.stringify(failed, null, 2)}\n`);
+    await writeFile(path.join(accountsDir, 'invoice.pdf'), '%PDF-1.4 invoice\n');
+    await writeFile(
+      path.join(accountsDir, 'invoice.json'),
+      `${JSON.stringify({
+        ...sidecar({ template_id: 'AccountsAP', status: 'approved', source_file: 'invoice.pdf', fields: {} }),
+        filehold_error: 'FileHold upload was refused',
+        filehold_attempts: 5,
+        filehold_failed: true,
+        filehold_next_retry_at: '2099-01-01T00:00:00.000Z'
+      })}\n`
+    );
+    await putReview(root, 'queue.pdf', sidecar({ source_file: 'queue.pdf' }));
+
+    const before = await loadWorkspace(share, 'processed', admin);
+    const listed = before.documents.find((doc) => doc.filename === 'scan.pdf');
+    assert.equal(listed.filehold_attempts, 2);
+    assert.equal(listed.filehold_error, 'FileHold upload timed out');
+    assert.equal(listed.filehold_failed, false);
+    assert.equal(listed.filehold_next_retry_at, '2099-01-01T00:00:00.000Z');
+
+    await assert.rejects(
+      () => retryProcessedDocuments({ root: share, filenames: ['../scan.pdf'], user: admin }),
+      (error) => error instanceof ShareError && /choose a document/i.test(error.message)
+    );
+    await assert.rejects(
+      () => retryProcessedDocuments({ root: share, filenames: ['scan.pdf'], user: staffUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    await assert.rejects(
+      () => retryProcessedDocuments({ root: share, filenames: ['invoice.pdf'], user: swpUser }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    await assert.rejects(
+      () => retryProcessedDocuments({ root: share, filenames: ['queue.pdf'], user: admin }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+    const untouched = JSON.parse(await readFile(path.join(root, 'processed', 'scan.json'), 'utf8'));
+    assert.equal(untouched.filehold_attempts, 2);
+    const hiddenInvoice = JSON.parse(await readFile(path.join(accountsDir, 'invoice.json'), 'utf8'));
+    assert.equal(hiddenInvoice.filehold_failed, true);
+
+    const accounts = await retryProcessedDocuments({
+      root: share,
+      filenames: ['invoice.pdf', 'invoice.pdf', 'missing.pdf'],
+      user: accountsUser
+    });
+    assert.deepEqual(accounts.retried, ['invoice.pdf']);
+    assert.deepEqual(accounts.failed, ['missing.pdf']);
+    const invoice = JSON.parse(await readFile(path.join(accountsDir, 'invoice.json'), 'utf8'));
+    assert.equal(invoice.template_id, 'AccountsAP');
+    assert.equal(invoice.filehold_error, undefined);
+    assert.equal(invoice.filehold_attempts, undefined);
+    assert.equal(invoice.filehold_next_retry_at, undefined);
+    assert.equal(invoice.filehold_failed, undefined);
+    assert.equal(await readFile(path.join(accountsDir, 'invoice.pdf'), 'utf8'), '%PDF-1.4 invoice\n');
+
+    const result = await retryProcessedDocuments({
+      root: share,
+      filenames: ['scan.pdf', 'scan.pdf'],
+      user: admin
+    });
+    assert.deepEqual(result.retried, ['scan.pdf']);
+    assert.deepEqual(result.failed, []);
+    const saved = JSON.parse(await readFile(path.join(root, 'processed', 'scan.json'), 'utf8'));
+    assert.equal(saved.status, 'approved');
+    assert.equal(saved.template_id, 'swp');
+    assert.equal(saved.filehold_error, undefined);
+    assert.equal(saved.filehold_attempts, undefined);
+    assert.equal(saved.filehold_next_retry_at, undefined);
+    assert.equal(saved.filehold_failed, undefined);
+    assert.equal(await readFile(path.join(root, 'processed', 'scan.pdf'), 'utf8'), '%PDF-1.4 scan\n');
+    const after = await visibleDocument(share, 'processed', 'scan.pdf', admin);
+    assert.equal(after.filehold_attempts, 0);
+    assert.equal(after.filehold_error, '');
+    assert.equal(after.filehold_failed, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(output, { recursive: true, force: true });
   }
 });
 

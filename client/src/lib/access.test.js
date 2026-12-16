@@ -17,6 +17,9 @@ import {
   safePdfName,
   parseOcrBoxes,
   summarizeDocument,
+  documentDetail,
+  fileholdRetryStatus,
+  tableRow,
   approveHref,
   nextQueueFilename,
   templateFlowHref,
@@ -255,6 +258,78 @@ test('summarize reads the sidecar columns and approval confirms edited fields', 
   assert.equal(withApi.fields.EmployeeName.value, 'Ada');
   assert.equal(withApi.fields.WorkArea, undefined);
   assert.equal(withApi.fields.staff_id.value, '1426');
+});
+
+test('FileHold retry fields are shown on processed rows and cleared on approve', () => {
+  const doc = summarizeDocument(
+    'invoice.pdf',
+    {
+      template_id: 'AccountsAP',
+      status: 'approved',
+      fields: {},
+      filehold_error: 'FileHold upload timed out',
+      filehold_attempts: 2,
+      filehold_next_retry_at: '2026-12-16T01:02:03.000Z',
+      filehold_failed: false,
+      filehold_sent: false
+    },
+    'ok'
+  );
+  assert.equal(doc.filehold_error, 'FileHold upload timed out');
+  assert.equal(doc.filehold_attempts, 2);
+  assert.equal(doc.filehold_next_retry_at, '2026-12-16T01:02:03.000Z');
+  assert.equal(doc.filehold_failed, false);
+  assert.equal(doc.filehold_sent, false);
+  const row = tableRow(doc);
+  assert.equal(row.filehold_attempts, 2);
+  assert.equal(row.filehold_failed, false);
+  assert.equal(fileholdRetryStatus(row).state, 'retrying');
+  assert.equal(fileholdRetryStatus(row).label, 'Retrying (2/5)');
+  const detail = documentDetail('processed', doc);
+  assert.equal(detail.filehold_error, 'FileHold upload timed out');
+  assert.equal(detail.filehold_next_retry_at, '2026-12-16T01:02:03.000Z');
+  assert.equal(fileholdRetryStatus({ filehold_attempts: 5, filehold_failed: true, filehold_error: 'refused' }).label, 'Upload paused (5/5)');
+  assert.equal(fileholdRetryStatus({ filehold_attempts: 5, filehold_failed: true, filehold_error: 'refused' }).state, 'paused');
+  assert.equal(fileholdRetryStatus({ filehold_error: 'FileHold upload timed out' }).label, 'Retrying');
+  assert.equal(fileholdRetryStatus({ status: 'approved' }).state, '');
+
+  const messy = summarizeDocument(
+    'invoice.pdf',
+    {
+      template_id: 'AccountsAP',
+      status: 'approved',
+      filehold_attempts: -3,
+      filehold_failed: 'yes',
+      filehold_next_retry_at: 'tomorrow'
+    },
+    'ok'
+  );
+  assert.equal(messy.filehold_attempts, 0);
+  assert.equal(messy.filehold_failed, false);
+  assert.equal(messy.filehold_next_retry_at, '');
+  assert.equal(fileholdRetryStatus(messy).state, '');
+
+  const approved = applyFieldEdits(
+    {
+      template_id: 'swp',
+      status: 'matched',
+      fields: { staff_id: { value: '1426', confidence: 1 } },
+      filehold_error: 'stale',
+      filehold_sent: true,
+      filehold_attempts: 4,
+      filehold_next_retry_at: '2099-01-01T00:00:00.000Z',
+      filehold_failed: true
+    },
+    { staff_id: '1426' },
+    '2026-12-16T00:00:00.000Z'
+  );
+  assert.equal(approved.status, 'approved');
+  assert.equal(approved.filehold_error, undefined);
+  assert.equal(approved.filehold_sent, undefined);
+  assert.equal(approved.filehold_attempts, undefined);
+  assert.equal(approved.filehold_next_retry_at, undefined);
+  assert.equal(approved.filehold_failed, undefined);
+  assert.equal(approved.fields.staff_id.value, '1426');
 });
 
 test('approve advances to the next queue row and clears the last one', () => {

@@ -31,7 +31,7 @@
     "rename": "{vendor}-{order}.PDF"
   },
   "filehold": {
-    "folderPath": "A Triple M/Scanned Files/Accounts",
+    "folderPath": "a Triple M/Scanned Files/Accounts",
     "schemaName": "ScanAccounts",
     "metadataFields": [
       {"name": "Key Word Search", "value": "{vendor}"},

@@ -1,4 +1,10 @@
-const SIDECAR_META_IGNORE = new Set(['filehold_error', 'filehold_sent']);
+const SIDECAR_META_IGNORE = new Set([
+  'filehold_error',
+  'filehold_sent',
+  'filehold_attempts',
+  'filehold_next_retry_at',
+  'filehold_failed'
+]);
 
 /**
  * Resolve trimmed string value for a field from live drafts or the sidecar list.

@@ -56,6 +56,18 @@ function noticeFor(url, folder) {
     const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be moved.` : '';
     return `Moved ${relocatedCount} documents from review to processed. Each PDF, JSON, and CSV was moved.${extra}`;
   }
+  const retriedCount = Number(url.searchParams.get('retriedCount') || '');
+  if (Number.isInteger(retriedCount) && retriedCount > 1) {
+    const failed = Number(url.searchParams.get('retryFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be queued.` : '';
+    return `Queued ${retriedCount} documents to retry FileHold upload.${extra}`;
+  }
+  const retriedName = safePdfName(url.searchParams.get('retried') || '');
+  if (retriedName) {
+    const failed = Number(url.searchParams.get('retryFailed') || '0');
+    const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be queued.` : '';
+    return `Queued ${retriedName} to retry FileHold upload. The scanner sends it on the next poll.${extra}`;
+  }
   const detectedCount = Number(url.searchParams.get('detectedCount') || '');
   if (Number.isInteger(detectedCount) && detectedCount > 1) {
     const failed = Number(url.searchParams.get('detectFailed') || '0');
