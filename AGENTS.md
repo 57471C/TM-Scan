@@ -3,6 +3,7 @@
 ## Architecture
 
 - **Server** (Rust): runs on the Linux Mint box at `/home/terry/TM-Scan/server`. Watches the SMB share for PDFs, extracts text, matches templates, and writes sidecars. Each poll posts PDFs waiting in `processed/` to FileHold and moves accepted ones to `archive/`.
+- Intake processes up to `max_concurrent` PDFs at once (`server/config.json`, default 4). Each PDF is OCR'd and matched on its own. A failure still goes to `exceptions/` and other in-flight PDFs continue. The move and rename into review, processed, or exceptions stay one at a time.
 - **Client** (SvelteKit): in `client/`. Review UI. Dev server must be reachable over VPN via hostname `marker`.
 - **Data**: lives on the SMB share mounted at `/mnt/k_drive/Temp/TM-Scan/` (`intake/`, `review/`, `exceptions/`, `processed/`, `archive/`, `templates/`).
 

@@ -7,6 +7,10 @@ fn default_poll_interval_secs() -> u64 {
     5
 }
 
+fn default_max_concurrent() -> usize {
+    4
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
     pub intake: PathBuf,
@@ -21,6 +25,10 @@ pub struct Config {
     pub exceptions: PathBuf,
     #[serde(default = "default_poll_interval_secs")]
     pub poll_interval_secs: u64,
+    /// Intake PDFs processed at the same time. Omitted means 4.
+    /// Zero is raised to 1 so a poll cannot wait on an empty semaphore.
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
     /// Optional FileHold share. When this is an absolute path and `input`,
     /// `review`, `exceptions`, and `output` exist under it, those replace
     /// intake, review, exceptions, and processed. Empty keeps the JSON paths.
@@ -52,6 +60,10 @@ impl Config {
     /// same parent directory as intake, so the default stays on that share.
     /// A set FileHold base replaces those folders only when its subfolders exist.
     fn apply_defaults(&mut self) {
+        if self.max_concurrent == 0 {
+            tracing::warn!("max_concurrent 0 is not usable; processing 1 PDF at a time");
+            self.max_concurrent = 1;
+        }
         if self.exceptions.as_os_str().is_empty() {
             self.exceptions = default_exceptions_dir(&self.intake);
         }
@@ -246,6 +258,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.poll_interval_secs, 12);
+    }
+
+    #[test]
+    fn max_concurrent_defaults_to_4_when_omitted() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "intake": "/intake",
+                "review": "/review",
+                "processed": "/processed"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_concurrent, 4);
+    }
+
+    #[test]
+    fn max_concurrent_reads_an_explicit_value() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "intake": "/intake",
+                "review": "/review",
+                "processed": "/processed",
+                "max_concurrent": 2
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_concurrent, 2);
+    }
+
+    #[test]
+    fn max_concurrent_zero_becomes_one() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{
+                "intake": "/intake",
+                "review": "/review",
+                "processed": "/processed",
+                "max_concurrent": 0
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_concurrent, 0);
+        cfg.apply_defaults();
+        assert_eq!(cfg.max_concurrent, 1);
     }
 
     #[test]

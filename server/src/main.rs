@@ -11,10 +11,14 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::{sleep, Duration};
 
-/// Set by SIGTERM or SIGINT. Checked between PDFs, never in the middle of one.
+/// Set by SIGTERM or SIGINT. Checked before another PDF starts.
+/// PDFs already in progress are left to finish.
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 fn stop_requested() -> bool {
@@ -43,10 +47,10 @@ fn watch_stop_signals() {
         };
         tokio::select! {
             _ = terminate.recv() => {
-                tracing::info!("SIGTERM received; finishing the current PDF");
+                tracing::info!("SIGTERM received; finishing work already in progress");
             }
             _ = interrupt.recv() => {
-                tracing::info!("SIGINT received; finishing the current PDF");
+                tracing::info!("SIGINT received; finishing work already in progress");
             }
         }
         request_stop();
@@ -73,7 +77,7 @@ async fn pause_while(flag: &AtomicBool, duration: Duration) -> bool {
 }
 
 const OCR_PREVIEW_CHARS: usize = 2000;
-/// New PDFs OCR'd from one intake folder before FileHold runs. OCR stays one file at a time.
+/// New PDFs taken from one intake folder before FileHold runs.
 const PDFS_PER_PASS: usize = 10;
 /// One immediate attempt plus four backed-off retries. The next failure pauses automatic retries.
 const MAX_FILEHOLD_ATTEMPTS: u32 = 5;
@@ -556,6 +560,10 @@ async fn maybe_rename(
     }
 }
 
+/// One intake move or rename at a time, so two PDFs cannot claim the same name.
+/// OCR, matching, and the SWP lookup do not take this lock.
+static DESTINATION_MOVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn delete_blank_page(path: &Path) {
     for companion in [path.with_extension("json"), path.with_extension("csv")] {
         match tokio::fs::remove_file(&companion).await {
@@ -825,23 +833,26 @@ async fn process_pdf(
         "exceptions" => exceptions,
         _ => review,
     };
-    let Some(dest_name) = clash_free_file_name(dest_dir, name) else {
-        tracing::error!("No free filename for {:?} in {}", name, dest_dir.display());
-        return;
+    let final_path = {
+        let _destination = DESTINATION_MOVE.lock().await;
+        let Some(dest_name) = clash_free_file_name(dest_dir, name) else {
+            tracing::error!("No free filename for {:?} in {}", name, dest_dir.display());
+            return;
+        };
+        let dest = dest_dir.join(dest_name);
+        if let Err(e) = tokio::fs::rename(path, &dest).await {
+            tracing::error!("Move failed for {:?}: {}", path, e);
+            return;
+        }
+        tracing::info!("Moved to {}: {:?}", place, dest);
+
+        match template::write_review_sidecar(&dest, &sidecar).await {
+            Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
+            Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
+        }
+
+        maybe_rename(&dest, matched, &sidecar).await
     };
-    let dest = dest_dir.join(dest_name);
-    if let Err(e) = tokio::fs::rename(path, &dest).await {
-        tracing::error!("Move failed for {:?}: {}", path, e);
-        return;
-    }
-    tracing::info!("Moved to {}: {:?}", place, dest);
-
-    match template::write_review_sidecar(&dest, &sidecar).await {
-        Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
-        Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
-    }
-
-    let final_path = maybe_rename(&dest, matched, &sidecar).await;
     write_template_csv(&final_path, matched, &sidecar).await;
     let final_name = final_path
         .file_name()
@@ -1203,8 +1214,8 @@ async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
 }
 
 /// One scanner holds this for its whole life. The kernel drops it when the
-/// process exits. Settings Stop asks that process to finish the current PDF
-/// and exit, which releases the lock.
+/// process exits. Settings Stop asks that process to finish PDFs already in
+/// progress and exit, which releases the lock.
 mod scanner_lock {
     use std::fs::{File, OpenOptions, TryLockError};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -1331,9 +1342,10 @@ async fn main() -> Result<()> {
         base_label
     );
     tracing::info!(
-        "{} templates loaded; poll interval {}s",
+        "{} templates loaded; poll interval {}s; processing up to {} intake PDFs at once",
         templates.len(),
-        cfg.poll_interval_secs
+        cfg.poll_interval_secs,
+        cfg.max_concurrent
     );
     for t in &templates {
         tracing::info!("  template: {} ({}) split={:?}", t.id, t.name, t.split);
@@ -1382,6 +1394,7 @@ async fn main() -> Result<()> {
                 &seen,
                 &mut current,
                 route.outbound != cfg.processed,
+                cfg.max_concurrent,
             )
             .await;
         }
@@ -1410,6 +1423,7 @@ async fn main() -> Result<()> {
                 &seen,
                 &mut current,
                 route.outbound != cfg.processed,
+                cfg.max_concurrent,
             )
             .await;
         }
@@ -1529,14 +1543,119 @@ fn select_intake_batch(
     (batch, current)
 }
 
+/// Run `work` for each item with at most `limit` items in flight.
+/// Stop leaves items not yet started. A panic in one item does not cancel the rest.
+async fn run_limited<T, F, Fut>(items: Vec<T>, limit: usize, intake: &Path, work: F)
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let limit = limit.max(1);
+    let slots = Arc::new(Semaphore::new(limit));
+    let mut running = JoinSet::new();
+    for item in items {
+        if stop_requested() {
+            tracing::info!("Stop requested; leaving the rest of {}", intake.display());
+            break;
+        }
+        let Ok(permit) = slots.clone().acquire_owned().await else {
+            break;
+        };
+        if stop_requested() {
+            tracing::info!("Stop requested; leaving the rest of {}", intake.display());
+            break;
+        }
+        let job = work(item);
+        running.spawn(async move {
+            let _permit = permit;
+            job.await;
+        });
+    }
+    while let Some(finished) = running.join_next().await {
+        if let Err(err) = finished {
+            tracing::error!("Intake task failed: {err}");
+        }
+    }
+}
+
+/// OCR, match, and file one PDF. A panic still moves a PDF left in intake to exceptions.
+async fn run_intake_pdf(
+    path: PathBuf,
+    review: PathBuf,
+    processed: PathBuf,
+    exceptions: PathBuf,
+    templates: Arc<Vec<template::Template>>,
+    private_outbound: bool,
+) {
+    let source = path.clone();
+    let failed_exceptions = exceptions.clone();
+    let joined = tokio::spawn(async move {
+        process_pdf(
+            &path,
+            &review,
+            &processed,
+            &exceptions,
+            templates.as_slice(),
+            private_outbound,
+        )
+        .await;
+    })
+    .await;
+    if let Err(err) = joined {
+        tracing::error!("Processing failed for {:?}: {err}", source);
+        move_failed_intake_pdf(&source, &failed_exceptions).await;
+    }
+}
+
+/// A panicked task left this PDF in intake. File it under exceptions.
+async fn move_failed_intake_pdf(pdf: &Path, exceptions: &Path) {
+    if !entry_exists(pdf) {
+        return;
+    }
+    let _destination = DESTINATION_MOVE.lock().await;
+    if !entry_exists(pdf) {
+        return;
+    }
+    let source_name = pdf
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    match relocate_outbound_pair(pdf, exceptions).await {
+        Ok(dest_name) => {
+            tracing::error!("Moved {:?} to exceptions after processing failed", pdf);
+            if !source_name.is_empty() {
+                metrics::record(&source_name, &dest_name, None, "exceptions").await;
+                documents::note_bare(
+                    "intake",
+                    &source_name,
+                    "exceptions",
+                    &dest_name,
+                    "processing failed",
+                )
+                .await;
+            }
+        }
+        Err(err) => tracing::error!(
+            "Could not move {:?} to exceptions after processing failed: {err}",
+            pdf
+        ),
+    }
+}
+
 async fn scan_intake(
     route: &template::IntakeRoute,
     templates: &[template::Template],
     seen: &HashSet<PathBuf>,
     current: &mut HashSet<PathBuf>,
     private_outbound: bool,
+    max_concurrent: usize,
 ) {
-    let active = template::select_templates(templates, &route.template_indexes);
+    let active = Arc::new(template::select_templates(
+        templates,
+        &route.template_indexes,
+    ));
     let Some(mut entries) = read_intake_dir(&route.intake).await else {
         return;
     };
@@ -1565,24 +1684,19 @@ async fn scan_intake(
             waiting
         );
     }
-    for path in &batch {
-        if stop_requested() {
-            tracing::info!(
-                "Stop requested; leaving the rest of {}",
-                route.intake.display()
-            );
-            break;
+    let review = route.review.clone();
+    let outbound = route.outbound.clone();
+    let exceptions = route.exceptions.clone();
+    run_limited(batch, max_concurrent, &route.intake, move |path| {
+        let review = review.clone();
+        let outbound = outbound.clone();
+        let exceptions = exceptions.clone();
+        let active = Arc::clone(&active);
+        async move {
+            run_intake_pdf(path, review, outbound, exceptions, active, private_outbound).await;
         }
-        process_pdf(
-            path,
-            &route.review,
-            &route.outbound,
-            &route.exceptions,
-            &active,
-            private_outbound,
-        )
-        .await;
-    }
+    })
+    .await;
     current.extend(next_seen);
 }
 
@@ -1639,6 +1753,72 @@ mod tests {
         assert!(current.contains(&seen_pdf));
         assert!(current.contains(&note));
         assert!(current.contains(&fresh));
+    }
+
+    #[tokio::test]
+    async fn intake_batch_runs_at_most_the_configured_number_and_keeps_going_after_a_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (release, wait) = tokio::sync::watch::channel(false);
+        let limit = 3usize;
+        super::run_limited(
+            vec![0u32, 1, 2, 3, 4, 5],
+            limit,
+            std::path::Path::new("intake"),
+            {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let finished = Arc::clone(&finished);
+                move |item| {
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    let finished = Arc::clone(&finished);
+                    let release = release.clone();
+                    let mut wait = wait.clone();
+                    async move {
+                        if item == 0 {
+                            panic!("pdf failed");
+                        }
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        if now >= limit {
+                            let _ = release.send(true);
+                        }
+                        tokio::time::timeout(Duration::from_secs(2), wait.wait_for(|open| *open))
+                            .await
+                            .expect("three PDFs should be in flight together")
+                            .expect("concurrency gate closed");
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        finished.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(peak.load(Ordering::SeqCst) <= limit);
+        assert_eq!(peak.load(Ordering::SeqCst), limit);
+        assert_eq!(finished.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_panicked_intake_pdf_is_moved_to_exceptions() {
+        let root = scratch("intake-fail");
+        let intake = root.join("intake");
+        std::fs::create_dir_all(&intake).unwrap();
+        let pdf = intake.join("bad.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        super::move_failed_intake_pdf(&pdf, &root.join("exceptions")).await;
+        assert!(!pdf.exists());
+        assert_eq!(
+            std::fs::read(root.join("exceptions").join("bad.pdf")).unwrap(),
+            b"%PDF-1.4\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
