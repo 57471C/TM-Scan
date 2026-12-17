@@ -657,6 +657,7 @@ async fn send_one(
             sidecar.filehold_attempts = 0;
             sidecar.filehold_next_retry_at = None;
             sidecar.filehold_failed = false;
+            sidecar.archived_at = Some(template::system_time_to_iso8601(now));
             if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
                 tracing::error!(
                     "FileHold accepted {:?}, but the sidecar could not be marked sent: {:#}",
@@ -723,11 +724,7 @@ async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
         if err.kind() != std::io::ErrorKind::NotFound {
             tracing::error!("CSV move failed {:?} -> {:?}: {}", src_csv, dest_csv, err);
         }
-    } else {
-        stamp_archived(&dest_csv);
     }
-    stamp_archived(&dest_pdf);
-    stamp_archived(&dest_json);
     tracing::info!(
         "Moved PDF {:?} and sidecar {:?} to {}",
         dest_pdf,
@@ -737,23 +734,11 @@ async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stamp_archived(path: &Path) {
-    let file = match std::fs::OpenOptions::new().write(true).open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            tracing::warn!("Could not stamp {:?}: {}", path, err);
-            return;
-        }
-    };
-    if let Err(err) = file.set_modified(std::time::SystemTime::now()) {
-        tracing::warn!("Could not stamp {:?}: {}", path, err);
-    }
-}
-
 const ARCHIVE_KEEP: Duration = Duration::from_secs(10 * 24 * 60 * 60);
 
-/// Delete files in archive whose modified time is older than 10 days.
-/// The clock starts when the send moves them here.
+/// Delete files in archive that are older than 10 days.
+/// `archived_at` on the sidecar is the clock. A file without that field uses
+/// its modified time, which is how archives written before the field still age out.
 async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
     let Some(cutoff) = now.checked_sub(ARCHIVE_KEEP) else {
         return;
@@ -784,7 +769,12 @@ async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
                 continue;
             }
         };
-        if modified >= cutoff {
+        let age = if modified < cutoff {
+            archived_instant(&path).await.unwrap_or(modified)
+        } else {
+            modified
+        };
+        if age >= cutoff {
             continue;
         }
         match tokio::fs::remove_file(&path).await {
@@ -792,6 +782,17 @@ async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
             Err(err) => tracing::error!("Could not delete {:?}: {}", path, err),
         }
     }
+}
+
+/// Archive time stored beside this file. PDFs and CSVs use the same-stem sidecar.
+async fn archived_instant(path: &Path) -> Option<std::time::SystemTime> {
+    let json_path = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("json") => path.to_path_buf(),
+        _ => path.with_extension("json"),
+    };
+    let bytes = tokio::fs::read(&json_path).await.ok()?;
+    let sidecar: template::ReviewSidecar = serde_json::from_slice(&bytes).ok()?;
+    template::parse_iso8601_utc(sidecar.archived_at.as_deref()?)
 }
 
 #[tokio::main]
@@ -1129,6 +1130,7 @@ mod tests {
                 filehold_attempts: 0,
                 filehold_next_retry_at: None,
                 filehold_failed: false,
+                archived_at: None,
             }
         }
 
@@ -1240,6 +1242,7 @@ mod tests {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         }
     }
 
@@ -1286,6 +1289,10 @@ mod tests {
                 .unwrap();
         assert!(saved.filehold_sent);
         assert!(saved.filehold_error.is_none());
+        assert_eq!(
+            super::template::parse_iso8601_utc(saved.archived_at.as_deref().unwrap()).unwrap(),
+            clock(1_700_000_000)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1422,6 +1429,33 @@ mod tests {
         assert!(!old_json.exists());
         assert!(fresh.exists());
         assert!(archive.join("keep-dir").is_dir());
+
+        let kept_pdf = archive.join("kept.pdf");
+        let kept_json = archive.join("kept.json");
+        let kept_csv = archive.join("kept.csv");
+        std::fs::write(&kept_pdf, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&kept_csv, b"row\n").unwrap();
+        let mut kept = invoice_sidecar(true);
+        kept.archived_at = Some(super::template::system_time_to_iso8601(now));
+        std::fs::write(&kept_json, serde_json::to_vec_pretty(&kept).unwrap()).unwrap();
+        for path in [&kept_pdf, &kept_json, &kept_csv] {
+            std::fs::File::open(path).unwrap().set_modified(old).unwrap();
+        }
+        let stale_pdf = archive.join("stale.pdf");
+        let stale_json = archive.join("stale.json");
+        std::fs::write(&stale_pdf, b"%PDF-1.4\n").unwrap();
+        let mut stale = invoice_sidecar(true);
+        stale.archived_at = Some(super::template::system_time_to_iso8601(old));
+        std::fs::write(&stale_json, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+        std::fs::File::open(&stale_pdf).unwrap().set_modified(old).unwrap();
+        std::fs::File::open(&stale_json).unwrap().set_modified(old).unwrap();
+
+        super::purge_archive(&archive, now).await;
+        assert!(kept_pdf.exists());
+        assert!(kept_json.exists());
+        assert!(kept_csv.exists());
+        assert!(!stale_pdf.exists());
+        assert!(!stale_json.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

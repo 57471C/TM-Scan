@@ -227,6 +227,10 @@ pub struct ReviewSidecar {
     /// Automatic retries are paused until a manual retry clears this flag.
     #[serde(default, skip_serializing_if = "is_false")]
     pub filehold_failed: bool,
+    /// UTC time FileHold accepted the upload. The 10-day purge reads this
+    /// instead of opening the archived file to change its modified time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -259,6 +263,7 @@ impl ReviewSidecar {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         }
     }
 
@@ -302,6 +307,7 @@ impl ReviewSidecar {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         };
         if template.id == "Production_stock" {
             apply_stock_document(&mut sidecar, text);
@@ -2433,6 +2439,7 @@ mod tests {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         };
         assert!(!routes_to_processed(bare.template, &sidecar));
 
@@ -2705,6 +2712,7 @@ mod tests {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         };
         assert!(!routes_to_processed(&template, &sidecar));
     }
@@ -2725,6 +2733,7 @@ mod tests {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         }
     }
 
@@ -2781,6 +2790,7 @@ mod tests {
             filehold_attempts: 0,
             filehold_next_retry_at: None,
             filehold_failed: false,
+            archived_at: None,
         }
     }
 
