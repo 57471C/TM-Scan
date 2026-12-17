@@ -173,6 +173,8 @@ kill_pids() {
   done
 }
 
+# Kill every tm-scan process. The scanner lock is released when its holder
+# exits, so this is what clears a stale lock before Restart starts again.
 stop_server() {
   local pids left
   pids=$(server_pids | join_pids)

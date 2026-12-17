@@ -3,7 +3,7 @@ mod ocr;
 mod swp_api;
 mod template;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -862,6 +862,85 @@ async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
     }
 }
 
+/// One scanner holds this for its whole life. The kernel drops it when the
+/// process exits, so Settings Stop/Restart clears a stale lock by killing
+/// every tm-scan process.
+mod scanner_lock {
+    use std::fs::{File, OpenOptions, TryLockError};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct Held {
+        _file: File,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct Busy {
+        pub(super) pid: Option<u32>,
+    }
+
+    #[derive(Debug)]
+    pub(super) enum Error {
+        Busy(Busy),
+        Io(std::io::Error),
+    }
+
+    /// Beside the config file, so every binary that loads that config shares it.
+    pub(super) fn path() -> PathBuf {
+        if let Ok(raw) = std::env::var("TM_SCAN_LOCK") {
+            let path = PathBuf::from(raw.trim());
+            if !path.as_os_str().is_empty() {
+                return path;
+            }
+        }
+        let raw = std::env::var("TM_SCAN_CONFIG").unwrap_or_else(|_| "config.json".to_string());
+        let config = PathBuf::from(raw.trim());
+        let config = if config.is_absolute() {
+            config
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(config)
+        };
+        let mut lock = config;
+        lock.set_file_name("tm-scan.lock");
+        lock
+    }
+
+    pub(super) fn acquire(path: &Path) -> Result<Held, Error> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(Error::Io)?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)
+            .map_err(Error::Io)?;
+        match file.try_lock() {
+            Ok(()) => {
+                file.set_len(0).map_err(Error::Io)?;
+                writeln!(file, "{}", std::process::id()).map_err(Error::Io)?;
+                file.flush().map_err(Error::Io)?;
+                Ok(Held { _file: file })
+            }
+            Err(TryLockError::WouldBlock) => Err(Error::Busy(Busy {
+                pid: read_pid(&mut file),
+            })),
+            Err(TryLockError::Error(err)) => Err(Error::Io(err)),
+        }
+    }
+
+    fn read_pid(file: &mut File) -> Option<u32> {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).ok()?;
+        text.split_whitespace().next()?.parse().ok()
+    }
+}
+
 /// Archive time stored beside this file. PDFs and CSVs use the same-stem sidecar.
 async fn archived_instant(path: &Path) -> Option<std::time::SystemTime> {
     let json_path = match path.extension().and_then(|ext| ext.to_str()) {
@@ -876,6 +955,24 @@ async fn archived_instant(path: &Path) -> Option<std::time::SystemTime> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
+
+    // Before the first intake scan and before the poll loop. A second process
+    // logs and returns without uploading.
+    let _scanner_lock = match scanner_lock::acquire(&scanner_lock::path()) {
+        Ok(held) => held,
+        Err(scanner_lock::Error::Busy(busy)) => {
+            match busy.pid {
+                Some(pid) => {
+                    tracing::info!("Another scanner is already running (pid {pid}); exiting")
+                }
+                None => tracing::info!("Another scanner is already running; exiting"),
+            }
+            return Ok(());
+        }
+        Err(scanner_lock::Error::Io(err)) => {
+            return Err(err).context("Could not take the scanner lock");
+        }
+    };
 
     let cfg = config::Config::load()?;
     let template_dir = PathBuf::from(template::TEMPLATE_DIR);
@@ -1995,5 +2092,41 @@ mod tests {
         assert!(processed.join("17998158.pdf").exists());
         assert!(processed.join("17998158.json").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scanner_lock_rejects_a_second_process_and_clears_when_the_holder_exits() {
+        let dir = std::env::temp_dir().join(format!(
+            "tm-scan-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tm-scan.lock");
+        // A pid left by a dead process is not a lock.
+        std::fs::write(&path, "1\n").unwrap();
+        let held = super::scanner_lock::acquire(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        match super::scanner_lock::acquire(&path) {
+            Err(super::scanner_lock::Error::Busy(busy)) => {
+                assert_eq!(busy.pid, Some(std::process::id()));
+            }
+            Ok(_) => panic!("second scanner acquired the lock"),
+            Err(super::scanner_lock::Error::Io(err)) => panic!("lock io error: {err}"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        drop(held);
+        let again = super::scanner_lock::acquire(&path).unwrap();
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

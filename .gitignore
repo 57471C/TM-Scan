@@ -10,6 +10,7 @@ server/.session_secret
 server/users.json
 server/swp-api.json
 server/swp-api.json.*.tmp
+server/tm-scan.lock
 
 .projectmem/events.jsonl
 .projectmem/watch.pid
