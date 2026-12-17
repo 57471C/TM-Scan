@@ -45,19 +45,52 @@ async function serverPids() {
   return found.sort();
 }
 
+function isClientProcess(exe, cmdline, cwd) {
+  const cmd = String(cmdline || '');
+  const dir = path.join(root, 'client');
+  if (cmd.includes('--port 8080') || cmd.includes('--port=8080') || cmd.includes(':8080')) return false;
+  if (cmd.includes('/LS-Marker/') || cmd.includes('/LS-Marker ') || String(cwd || '').includes('/LS-Marker') || String(exe || '').includes('/LS-Marker/')) {
+    return false;
+  }
+  const inClient = cwd === dir || String(cwd || '').startsWith(`${dir}${path.sep}`)
+    || cmd.includes(`${dir}/`) || cmd.endsWith(dir) || cmd.includes(`${dir} `)
+    || String(exe || '').startsWith(`${dir}/`);
+  if (!inClient) return false;
+  if (cmd.includes('npm run dev')) return true;
+  const exeBase = String(exe || '').replace(/ \(deleted\)$/, '').split('/').pop();
+  const argv0 = cmd.split(' ')[0].split('/').pop();
+  if (exeBase === 'vite' || exeBase === 'vite.js' || argv0 === 'vite' || argv0 === 'vite.js') return true;
+  if (cmd.includes('/vite.js') || cmd.includes('/vite/bin/vite') || cmd.includes('/.bin/vite') || cmd.includes('/node_modules/vite/')) {
+    return true;
+  }
+  if ((argv0 === 'sh' || argv0 === 'bash' || argv0 === 'dash') && /(^| )vite( |$)/.test(cmd)) return true;
+  return false;
+}
+
 async function clientPids() {
   const found = [];
   const entries = await readdir('/proc');
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
-    let cmd = '';
+    let exe = '';
+    let cmdline = '';
+    let cwd = '';
     try {
-      cmd = await readFile(`/proc/${name}/cmdline`);
+      exe = await readlink(`/proc/${name}/exe`);
     } catch {
-      continue;
+      exe = '';
     }
-    const text = cmd.toString().replaceAll('\0', ' ');
-    if (text.includes('/home/terry/TM-Scan/client/node_modules/.bin/vite')) found.push(name);
+    try {
+      cmdline = (await readFile(`/proc/${name}/cmdline`)).toString().replaceAll('\0', ' ');
+    } catch {
+      cmdline = '';
+    }
+    try {
+      cwd = await readlink(`/proc/${name}/cwd`);
+    } catch {
+      cwd = '';
+    }
+    if (isClientProcess(exe, cmdline, cwd)) found.push(name);
   }
   return found.sort();
 }
@@ -150,6 +183,80 @@ test('stop logs the killed pids and refuses to finish while one remains', async 
      printf 'exit %s\\n' $?`
   ]);
   assert.match(stuck.stdout, /stop-server: killed pids=3530986 still running pids=3530986/);
+  assert.match(stuck.stdout, /exit 1/);
+});
+
+test('a vite dev server matches npm, vite, and this client directory only', async () => {
+  const lib = path.join(root, 'scripts', 'lib.sh');
+  const client = path.join(root, 'client');
+  const result = await exec('bash', [
+    '-c',
+    `set -euo pipefail
+     source ${JSON.stringify(lib)}
+     check() { if is_client_process "$1" "$2" "$3"; then printf 'yes %s\\n' "$4"; else printf 'no %s\\n' "$4"; fi; }
+     check /usr/bin/node "npm run dev --host --port 5173 --strictPort" "$CLIENT_DIR" npm
+     check /usr/bin/dash "sh -c vite dev --host --port 5173 --strictPort" "$CLIENT_DIR" shell
+     check /usr/bin/node "node $CLIENT_DIR/node_modules/.bin/vite dev --host --port 5173 --strictPort" /tmp vite-bin
+     check "/tmp/vite (deleted)" vite "$CLIENT_DIR" replaced
+     check /usr/bin/node "npm run dev" /home/terry/TM-Dash other-npm
+     check /usr/bin/node "node /home/terry/TM-Dash/node_modules/.bin/vite dev" /home/terry/TM-Dash other-vite
+     check /usr/bin/node "npm run preview --host 0.0.0.0 --port 8080" /home/terry/LS-Marker marker
+     check /usr/bin/node "npm test" "$CLIENT_DIR" npm-test
+     check /usr/bin/node "node --test src/lib/server/admin.test.js" "$CLIENT_DIR" tests
+     check /usr/bin/grep "grep vite $CLIENT_DIR/package.json" "$CLIENT_DIR" mention`
+  ]);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /^yes npm$/m);
+  assert.match(result.stdout, /^yes shell$/m);
+  assert.match(result.stdout, /^yes vite-bin$/m);
+  assert.match(result.stdout, /^yes replaced$/m);
+  assert.match(result.stdout, /^no other-npm$/m);
+  assert.match(result.stdout, /^no other-vite$/m);
+  assert.match(result.stdout, /^no marker$/m);
+  assert.match(result.stdout, /^no npm-test$/m);
+  assert.match(result.stdout, /^no tests$/m);
+  assert.match(result.stdout, /^no mention$/m);
+  assert.equal(client.endsWith('/client'), true);
+});
+
+test('client stop logs the killed pids and refuses to finish while one remains', async () => {
+  const lib = path.join(root, 'scripts', 'lib.sh');
+  const logDir = await mkdtemp(path.join(tmpdir(), 'tm-scan-stop-client-'));
+  const gone = await exec('bash', [
+    '-c',
+    `set -euo pipefail
+     source ${JSON.stringify(lib)}
+     unset TM_SCAN_DRY_RUN
+     LOG_DIR=${JSON.stringify(logDir)}
+     client_pids() {
+       local n=0
+       [[ -f "$LOG_DIR/calls" ]] && n=$(cat "$LOG_DIR/calls")
+       n=$((n + 1))
+       printf '%s' "$n" > "$LOG_DIR/calls"
+       if [[ "$n" -le 2 ]]; then printf '3018805\\n3018818\\n3018819\\n'; fi
+     }
+     kill_pids() { cat >/dev/null; }
+     sleep() { :; }
+     stop_client
+     printf 'exit %s\\n' $?`
+  ]);
+  assert.match(gone.stdout, /stop-client: killed pids=3018805,3018818,3018819/);
+  assert.match(gone.stdout, /exit 0/);
+  assert.doesNotMatch(gone.stdout, /still running/);
+
+  const stuck = await exec('bash', [
+    '-c',
+    `set +e
+     source ${JSON.stringify(lib)}
+     unset TM_SCAN_DRY_RUN
+     LOG_DIR=${JSON.stringify(logDir)}
+     client_pids() { printf '3018819\\n'; }
+     kill_pids() { cat >/dev/null; }
+     sleep() { :; }
+     stop_client
+     printf 'exit %s\\n' $?`
+  ]);
+  assert.match(stuck.stdout, /stop-client: killed pids=3018819 still running pids=3018819/);
   assert.match(stuck.stdout, /exit 1/);
 });
 

@@ -96,24 +96,64 @@ server_pids() {
   done
 }
 
+# True when this process is the Vite dev server for this client, whoever started it.
+# The dev tree is `npm run dev`, `sh -c vite dev`, and `node …/vite`.
+# Another project's Vite, and port 8080, are left alone.
+is_client_process() {
+  local exe=$1
+  local cmd=$2
+  local cwd=$3
+  local base
+  if [[ "$cmd" == *"--port 8080"* || "$cmd" == *"--port=8080"* || "$cmd" == *":8080"* ]]; then
+    return 1
+  fi
+  if [[ "$cmd" == *"/LS-Marker/"* || "$cmd" == *"/LS-Marker "* || "$cwd" == *"/LS-Marker"* || "$exe" == *"/LS-Marker/"* ]]; then
+    return 1
+  fi
+  local here=0
+  if [[ "$cwd" == "$CLIENT_DIR" || "$cwd" == "$CLIENT_DIR"/* ]]; then
+    here=1
+  elif [[ "$cmd" == *"$CLIENT_DIR/"* || "$cmd" == *"$CLIENT_DIR "* || "$cmd" == *"$CLIENT_DIR" ]]; then
+    here=1
+  elif [[ "$exe" == "$CLIENT_DIR/"* || "$exe" == "$CLIENT_DIR "* ]]; then
+    here=1
+  fi
+  [[ "$here" == 0 ]] && return 1
+  if [[ "$cmd" == *"npm run dev"* ]]; then
+    return 0
+  fi
+  base=${exe% (deleted)}
+  base=${base##*/}
+  if [[ "$base" == "vite" || "$base" == "vite.js" ]]; then
+    return 0
+  fi
+  if [[ "$cmd" == *"/vite.js"* || "$cmd" == *"/vite/bin/vite"* || "$cmd" == *"/.bin/vite"* || "$cmd" == *"/node_modules/vite/"* ]]; then
+    return 0
+  fi
+  base=${cmd%% *}
+  base=${base##*/}
+  if [[ "$base" == "vite" || "$base" == "vite.js" ]]; then
+    return 0
+  fi
+  if [[ "$base" == "sh" || "$base" == "bash" || "$base" == "dash" ]]; then
+    if [[ "$cmd" == *"vite dev"* || "$cmd" == *" vite "* || "$cmd" == *" vite" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 client_pids() {
-  local dir pid cmd cwd
+  local dir pid exe cmd cwd state
   for dir in /proc/[0-9]*; do
     pid=${dir#/proc/}
     [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+    state=$(awk '/^State:/ { print $2; exit }' "$dir/status" 2>/dev/null || true)
+    [[ "$state" == "Z" ]] && continue
+    exe=$(readlink "$dir/exe" 2>/dev/null || true)
     cmd=$(read_cmdline "$dir/cmdline")
-    [[ -z "$cmd" ]] && continue
-    # Port 8080 belongs to another app. Never select it.
-    if [[ "$cmd" == *"--port 8080"* || "$cmd" == *"--port=8080"* || "$cmd" == *":8080"* ]]; then
-      continue
-    fi
-    if [[ "$cmd" == *"/LS-Marker/"* || "$cmd" == *"/LS-Marker "* ]]; then
-      continue
-    fi
     cwd=$(readlink "$dir/cwd" 2>/dev/null || true)
-    if [[ "$cmd" == *"$CLIENT_DIR"* && "$cmd" == *"vite"* ]]; then
-      printf '%s\n' "$pid"
-    elif [[ "$cwd" == "$CLIENT_DIR" && "$cmd" == *"vite"* ]]; then
+    if is_client_process "$exe" "$cmd" "$cwd"; then
       printf '%s\n' "$pid"
     fi
   done
@@ -215,8 +255,14 @@ stop_client() {
   done
   if [[ -n "${left:-}" ]]; then
     client_pids | kill_pids -KILL
+    sleep 0.2
+    left=$(client_pids | join_pids)
   fi
-  log_line "stop-client: stopped pids=$pids"
+  if [[ -n "${left:-}" ]]; then
+    log_line "stop-client: killed pids=$pids still running pids=$left"
+    return 1
+  fi
+  log_line "stop-client: killed pids=$pids"
 }
 
 start_client() {
