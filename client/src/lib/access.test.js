@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   accessLabel,
   applyFieldEdits,
@@ -12,6 +15,7 @@ import {
   fieldLabel,
   orderFields,
   reviewFormFields,
+  reviewTemplateFields,
   parseTemplate,
   parseUsers,
   safePdfName,
@@ -70,6 +74,130 @@ test('SWP API values stay in the review form and keep the sidecar text', () => {
   );
   assert.equal(training.find((field) => field.name === 'EmployeeName').value, 'Ada');
   assert.equal(training.find((field) => field.name === 'WorkArea').value, null);
+});
+
+test('a matched template shows every defined field when the sidecar omits one', () => {
+  const jobcard = parseTemplate({
+    id: 'Production_jobcard',
+    name: 'Production Job Card',
+    fields: [{ name: 'job_number', anchor: 'Job Number', required: true }],
+    output: { rename: '{job_number}.pdf' },
+    filehold: {
+      metadataFields: [
+        { name: 'Jobcard Number', value: '{job_number}' },
+        { name: 'Part Code', value: '{part_code}' },
+        { name: 'FileDate', value: '{file_date}' }
+      ]
+    }
+  });
+  assert.deepEqual(reviewTemplateFields(jobcard).map((field) => field.name), ['job_number', 'part_code']);
+
+  const missingPart = summarizeDocument(
+    '1_013.pdf',
+    {
+      template_id: 'Production_jobcard',
+      status: 'matched_incomplete',
+      fields: { job_number: { value: null, confidence: 0 } }
+    },
+    'ok'
+  );
+  const shown = orderFields(missingPart.fieldList, reviewTemplateFields(jobcard));
+  assert.deepEqual(shown.map((field) => field.name), ['job_number', 'part_code']);
+  assert.equal(shown.find((field) => field.name === 'part_code').value, null);
+  assert.equal(shown.find((field) => field.name === 'job_number').required, true);
+  assert.equal(shown.find((field) => field.name === 'part_code').required, false);
+
+  const emptyPart = summarizeDocument(
+    '1_011.pdf',
+    {
+      template_id: 'Production_jobcard',
+      status: 'matched_incomplete',
+      fields: {
+        job_number: { value: null, confidence: 0 },
+        part_code: { value: null, confidence: 0 }
+      }
+    },
+    'ok'
+  );
+  assert.deepEqual(
+    orderFields(emptyPart.fieldList, reviewTemplateFields(jobcard)).map((field) => [field.name, field.value]),
+    [
+      ['job_number', null],
+      ['part_code', null]
+    ]
+  );
+  assert.deepEqual(
+    reviewFormFields('Production_jobcard', shown).map((field) => field.name),
+    ['job_number', 'part_code']
+  );
+
+  const stock = parseTemplate({
+    id: 'Production_stock',
+    fields: [{ name: 'batch_no', anchor: 'Batch No:', required: true }],
+    output: { rename: '{document_name}.pdf' },
+    filehold: {
+      metadataFields: [
+        { name: 'Jobcard Number', value: '{job_number}' },
+        { name: 'Part Code', value: '{part_code}' },
+        { name: 'FileDate', value: '{file_date}' }
+      ]
+    }
+  });
+  assert.deepEqual(reviewTemplateFields(stock).map((field) => field.name), [
+    'batch_no',
+    'document_name',
+    'job_number',
+    'part_code'
+  ]);
+
+  const swpTemplate = parseTemplate({
+    id: 'swp',
+    fields: [
+      { name: 'swpd', required: true },
+      { name: 'doc_id', required: true },
+      { name: 'staff_id', required: true }
+    ],
+    output: { rename: '{StaffID}-{DocName}-{yyyymmdd}.pdf' },
+    filehold: {
+      metadataFields: [
+        { name: 'Document Description', value: '{DocName}' },
+        { name: 'Employee Number', value: '{staff_id}' },
+        { name: 'Employee Name', value: '{EmployeeName}' },
+        { name: 'Work Area', value: '{WorkArea}' },
+        { name: 'Key Word Search', value: '{filename}' },
+        { name: 'FileDate', value: '{yyyy-mm-dd}' }
+      ]
+    }
+  });
+  assert.deepEqual(reviewTemplateFields(swpTemplate).map((field) => field.name), [
+    'swpd',
+    'doc_id',
+    'staff_id',
+    'DocName',
+    'EmployeeName',
+    'WorkArea'
+  ]);
+
+  const accounts = parseTemplate({
+    id: 'AccountsAP',
+    fields: [
+      { name: 'vendor', required: true },
+      { name: 'order', required: true }
+    ],
+    output: { rename: '{vendor}-{order}.PDF' },
+    filehold: {
+      metadataFields: [
+        { name: 'Key Word Search', value: '{vendor}' },
+        { name: 'FileDate', value: '{dd-Mm-yyyy}' }
+      ]
+    }
+  });
+  assert.deepEqual(reviewTemplateFields(accounts).map((field) => field.name), ['vendor', 'order']);
+  assert.deepEqual(reviewTemplateFields(null), []);
+
+  const templatePath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../templates/Production_jobcard.json');
+  const shipped = parseTemplate(JSON.parse(readFileSync(templatePath, 'utf8')), 'Production_jobcard.json');
+  assert.deepEqual(reviewTemplateFields(shipped).map((field) => field.name), ['job_number', 'part_code']);
 });
 
 test('pdf names stay inside one folder', () => {

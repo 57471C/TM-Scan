@@ -10,6 +10,7 @@ import {
   isAdmin,
   orderFields,
   parseTemplate,
+  reviewTemplateFields,
   safeFieldName,
   safePdfName,
   summarizeDocument,
@@ -1135,7 +1136,7 @@ function withTemplate(doc, templates) {
     access_id: accessId,
     template: accessId || doc.template || '',
     template_name: template?.name || '',
-    fields: orderFields(doc.fieldList, template?.fields || [])
+    fields: orderFields(doc.fieldList, reviewTemplateFields(template))
   };
 }
 

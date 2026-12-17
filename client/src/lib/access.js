@@ -572,8 +572,81 @@ export function parseOcrBoxes(value) {
 }
 
 /**
+ * Placeholders the server fills from the clock, the sticker date, or the filename.
+ * They are not review inputs. `{StaffID}` is an alias of `staff_id`, not a second field.
+ */
+const GENERATED_PLACEHOLDERS = new Set([
+  'today',
+  'file_date',
+  'filename',
+  'pdffilename',
+  'yyyymmdd',
+  'yyyy-mm-dd',
+  'ddmmyyyy',
+  'dd-mm-yyyy',
+  'ddmmyy',
+  'dd/mm/yyyy'
+]);
+
+/** @param {string} name */
+function fieldKey(name) {
+  return String(name || '').toLowerCase().replace(/[_-]/g, '');
+}
+
+/**
+ * Review fields for one matched template.
+ * Defined fields come first. A `{name}` in the rename pattern or FileHold metadata
+ * is included so a missing sidecar key still shows an empty input.
+ * @param {{ fields?: { name?: string, required?: boolean, anchor?: string }[], output?: { rename?: string }, filehold?: { metadataFields?: { value?: string }[] } } | null | undefined} template
+ * @returns {{ name: string, required: boolean, anchor: string }[]}
+ */
+export function reviewTemplateFields(template) {
+  const defined = Array.isArray(template?.fields)
+    ? template.fields.flatMap((field) => {
+        if (!field || !safeFieldName(field.name)) return [];
+        return [{
+          name: field.name,
+          required: Boolean(field.required),
+          anchor: typeof field.anchor === 'string' ? field.anchor : ''
+        }];
+      })
+    : [];
+  const seen = new Set(defined.map((field) => fieldKey(field.name)));
+  /** @type {{ name: string, required: boolean, anchor: string }[]} */
+  const extras = [];
+  for (const name of placeholderFieldNames(template)) {
+    const key = fieldKey(name);
+    if (!safeFieldName(name) || seen.has(key) || GENERATED_PLACEHOLDERS.has(name.toLowerCase())) continue;
+    seen.add(key);
+    extras.push({ name, required: false, anchor: '' });
+  }
+  return [...defined, ...extras];
+}
+
+/** @param {{ output?: { rename?: string }, filehold?: { metadataFields?: { value?: string }[] } } | null | undefined} template */
+function placeholderFieldNames(template) {
+  /** @type {string[]} */
+  const texts = [];
+  if (typeof template?.output?.rename === 'string') texts.push(template.output.rename);
+  const metadata = template?.filehold?.metadataFields;
+  if (Array.isArray(metadata)) {
+    for (const field of metadata) {
+      if (field && typeof field.value === 'string') texts.push(field.value);
+    }
+  }
+  /** @type {string[]} */
+  const names = [];
+  for (const text of texts) {
+    for (const match of text.matchAll(/\{([A-Za-z][A-Za-z0-9_-]{0,63})\}/g)) {
+      names.push(match[1]);
+    }
+  }
+  return names;
+}
+
+/**
  * @param {{ name: string, value: string | null, confidence: number | null }[]} fieldList
- * @param {{ name: string, required?: boolean }[]} templateFields
+ * @param {{ name: string, required?: boolean, anchor?: string }[]} templateFields
  */
 export function orderFields(fieldList, templateFields) {
   const byName = new Map(fieldList.map((field) => [field.name, field]));
