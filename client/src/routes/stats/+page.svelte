@@ -204,7 +204,7 @@
                 >{tick.label}</text>
               {/each}
               {#each plot.dots as dot}
-                <circle cx={dot.x} cy={dot.y} r="3.5" fill={dot.color} fill-opacity="0.9">
+                <circle cx={dot.x} cy={dot.y} r="2.8" fill={dot.color} fill-opacity="0.9">
                   <title>{dot.title}</title>
                 </circle>
               {/each}
