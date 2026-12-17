@@ -4,12 +4,12 @@ import { isAdmin, userCanSeeTemplate } from './access.js';
 export const METRIC_STATUSES = ['intake', 'review', 'processed', 'exceptions', 'archived'];
 
 export const DURATION_BUCKETS = [
-  { id: 'under-1m', label: 'Under 1 min', maxMs: 60 * 1000 },
-  { id: '1m-5m', label: '1–5 min', maxMs: 5 * 60 * 1000 },
-  { id: '5m-30m', label: '5–30 min', maxMs: 30 * 60 * 1000 },
-  { id: '30m-2h', label: '30 min–2 h', maxMs: 2 * 60 * 60 * 1000 },
-  { id: '2h-24h', label: '2–24 h', maxMs: 24 * 60 * 60 * 1000 },
-  { id: 'over-24h', label: 'Over 24 h', maxMs: Infinity }
+  { id: 'under-1m', label: 'Under 1 min', maxMs: 60 * 1000, color: '#0284c7' },
+  { id: '1m-5m', label: '1–5 min', maxMs: 5 * 60 * 1000, color: '#0f766e' },
+  { id: '5m-30m', label: '5–30 min', maxMs: 30 * 60 * 1000, color: '#b45309' },
+  { id: '30m-2h', label: '30 min–2 h', maxMs: 2 * 60 * 60 * 1000, color: '#6d28d9' },
+  { id: '2h-24h', label: '2–24 h', maxMs: 24 * 60 * 60 * 1000, color: '#be123c' },
+  { id: 'over-24h', label: 'Over 24 h', maxMs: Infinity, color: '#a8a29e' }
 ];
 
 const PIE_COLORS = ['#0284c7', '#0f766e', '#b45309', '#be123c', '#6d28d9', '#3f6212', '#0369a1', '#57534e'];
@@ -161,6 +161,8 @@ export function summarizeMetrics(rows, now = new Date()) {
   /** @type {Map<string, number>} */
   const mixCounts = new Map();
   const durations = DURATION_BUCKETS.map((bucket) => ({ id: bucket.id, label: bucket.label, count: 0 }));
+  /** @type {{ at: number, durationMs: number }[]} */
+  const points = [];
   /** @type {Map<string, { templateId: string | null, total: number, success: number, exceptions: number }>} */
   const groups = new Map();
 
@@ -187,7 +189,10 @@ export function summarizeMetrics(rows, now = new Date()) {
     if (intakeMs == null) continue;
     const elapsed = processedMs - intakeMs;
     const bucket = DURATION_BUCKETS.findIndex((item) => elapsed < item.maxMs);
-    if (bucket >= 0) durations[bucket].count += 1;
+    if (bucket >= 0) {
+      durations[bucket].count += 1;
+      points.push({ at: processedMs, durationMs: Math.max(0, elapsed) });
+    }
   }
 
   const mix = [...mixCounts.entries()]
@@ -208,7 +213,9 @@ export function summarizeMetrics(rows, now = new Date()) {
     })
     .sort((a, b) => String(a.templateId || '').localeCompare(String(b.templateId || '')));
 
-  return { processed, mix, queues, durations, templates };
+  points.sort((a, b) => a.at - b.at || a.durationMs - b.durationMs);
+
+  return { processed, mix, queues, durations, templates, points };
 }
 
 /**
@@ -276,4 +283,102 @@ export function pieSlices(mix) {
     angle = end;
   });
   return colored;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** @param {number} ms */
+function dayLabel(ms) {
+  const date = new Date(ms);
+  return `${date.getDate()} ${MONTHS[date.getMonth()]}`;
+}
+
+/** @param {number} ms */
+function durationLabel(ms) {
+  const value = Math.max(0, ms);
+  if (value < 60 * 1000) return `${Math.round(value / 1000)}s`;
+  if (value < 60 * 60 * 1000) {
+    const minutes = value / (60 * 1000);
+    return `${minutes < 10 ? minutes.toFixed(1) : Math.round(minutes)} min`;
+  }
+  if (value < 48 * 60 * 60 * 1000) {
+    const hours = value / (60 * 60 * 1000);
+    return `${hours < 10 ? hours.toFixed(1) : Math.round(hours)} h`;
+  }
+  const days = value / DAY_MS;
+  return `${days < 10 ? days.toFixed(1) : Math.round(days)} d`;
+}
+
+/** @param {number} durationMs */
+function bucketIndex(durationMs) {
+  const elapsed = Math.max(0, durationMs);
+  const index = DURATION_BUCKETS.findIndex((bucket) => elapsed < bucket.maxMs);
+  return index < 0 ? DURATION_BUCKETS.length - 1 : index;
+}
+
+const Y_MIN_MS = 1000;
+const Y_MAX_MS = 24 * 60 * 60 * 1000;
+const Y_MARKS = [
+  { ms: Y_MIN_MS, label: '1s' },
+  { ms: 60 * 1000, label: '1m' },
+  { ms: 5 * 60 * 1000, label: '5m' },
+  { ms: 30 * 60 * 1000, label: '30m' },
+  { ms: 2 * 60 * 60 * 1000, label: '2h' },
+  { ms: Y_MAX_MS, label: '24h' }
+];
+
+/**
+ * Scatter layout for documents finished in the last 30 days.
+ * X is when processing finished, tightened to the dates that have dots.
+ * Y is duration on a log scale, shorter times toward the bottom.
+ * @param {{ at?: number, durationMs?: number }[]} points
+ * @param {number} nowMs
+ */
+export function durationPlot(points, nowMs) {
+  const width = 640;
+  const height = 228;
+  const left = 44;
+  const right = 12;
+  const top = 12;
+  const bottom = 28;
+  const plotWidth = width - left - right;
+  const plotHeight = height - top - bottom;
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const windowStart = now - 30 * DAY_MS;
+  const round = (value) => Math.round(value * 10) / 10;
+  const finite = (points || []).filter((point) => Number.isFinite(point?.at) && Number.isFinite(point?.durationMs));
+  const earliest = finite.reduce((min, point) => Math.min(min, point.at), now);
+  const start = Math.min(now, Math.max(windowStart, earliest));
+  const span = Math.max(now - start, 60 * 60 * 1000);
+  const xOf = (at) => round(left + Math.min(1, Math.max(0, (at - start) / span)) * plotWidth);
+  const yOf = (durationMs) => {
+    const value = Math.min(Y_MAX_MS, Math.max(Y_MIN_MS, durationMs));
+    const t = (Math.log(value) - Math.log(Y_MIN_MS)) / (Math.log(Y_MAX_MS) - Math.log(Y_MIN_MS));
+    return round(top + (1 - t) * plotHeight);
+  };
+  const yTicks = Y_MARKS.map((mark) => ({ y: yOf(mark.ms), label: mark.label }));
+  const dots = finite.map((point) => {
+    const index = bucketIndex(point.durationMs);
+    return {
+      x: xOf(point.at),
+      y: yOf(point.durationMs),
+      bucketId: DURATION_BUCKETS[index].id,
+      color: DURATION_BUCKETS[index].color,
+      title: `${durationLabel(point.durationMs)} · ${dayLabel(point.at)}`
+    };
+  });
+  const axisLabel = (ms) => (span >= 2 * DAY_MS ? dayLabel(ms) : `${dayLabel(ms)} ${hourLabel(ms)}`);
+  const xTicks = [
+    { x: left, at: start, anchor: 'start' },
+    { x: round(left + plotWidth / 2), at: start + span / 2, anchor: 'middle' },
+    { x: round(left + plotWidth), at: now, anchor: 'end' }
+  ].map((tick) => ({ ...tick, label: axisLabel(tick.at) }));
+  return { width, height, left, right, top, bottom, plotWidth, yTicks, xTicks, dots };
+}
+
+/** @param {number} ms */
+function hourLabel(ms) {
+  const date = new Date(ms);
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   databaseUrl,
+  durationPlot,
   metricFilename,
   metricTemplateIds,
   metricsLogText,
@@ -144,6 +145,10 @@ test('summarizeMetrics counts windows, queues, rates, and duration', () => {
   ]);
   assert.equal(summary.durations.find((bucket) => bucket.id === '5m-30m').count, 1);
   assert.equal(summary.durations.find((bucket) => bucket.id === '2h-24h').count, 1);
+  assert.deepEqual(
+    summary.points.map((point) => point.durationMs),
+    [3 * 60 * 60 * 1000, 20 * 60 * 1000]
+  );
   const swp = summary.templates.find((item) => item.templateId === 'swp');
   assert.equal(swp.total, 4);
   assert.equal(swp.success, 3);
@@ -153,6 +158,25 @@ test('summarizeMetrics counts windows, queues, rates, and duration', () => {
   const accounts = summary.templates.find((item) => item.templateId === 'AccountsAP');
   assert.equal(accounts.successRate, null);
   assert.equal(accounts.exceptionRate, 0);
+});
+
+test('the processing-time plot puts later documents to the right and longer ones higher', () => {
+  const at = now.getTime();
+  const plot = durationPlot(
+    [
+      { at: at - 30 * 24 * 60 * 60 * 1000, durationMs: 30 * 1000 },
+      { at, durationMs: 20 * 60 * 1000 }
+    ],
+    at
+  );
+  assert.equal(plot.dots.length, 2);
+  assert.ok(plot.dots[0].x < plot.dots[1].x);
+  assert.ok(plot.dots[1].y < plot.dots[0].y);
+  assert.equal(plot.dots[0].bucketId, 'under-1m');
+  assert.equal(plot.dots[1].bucketId, '5m-30m');
+  assert.equal(plot.xTicks.length, 3);
+  assert.equal(plot.yTicks.length, 6);
+  assert.equal(plot.dots[0].title.includes('s'), true);
 });
 
 test('a processed time exactly 24 hours ago still counts', () => {
