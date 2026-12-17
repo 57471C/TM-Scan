@@ -100,6 +100,14 @@ struct ProductionBarcode {
     payloads: Option<Vec<String>>,
 }
 
+struct RotatedTitle {
+    /// False when this intake does not classify Production_jobcard.
+    attempted: bool,
+    /// None when the read was skipped or failed. Some keeps the strip text so
+    /// a later sticker retry does not render the page again.
+    extracted: Option<ocr::ExtractedText>,
+}
+
 /// Bottom-right JobCard barcode for a Production intake page.
 /// Other intakes skip the render. A failed read leaves `payloads` empty so
 /// the sticker-crop retries can try again.
@@ -179,6 +187,68 @@ fn apply_jobcard_barcode_values(
             "Bottom-right barcode {values:?} is not a job number for {:?}; using text",
             path
         );
+    }
+}
+
+/// Right-edge title block for a Production intake page that the upright extract
+/// did not match. Other intakes skip the render. A failed read leaves
+/// `extracted` empty so the sticker-crop retries can try again.
+async fn read_rotated_title(path: &Path, templates: &[template::Template]) -> RotatedTitle {
+    if !intake_has_jobcard(templates) {
+        return RotatedTitle {
+            attempted: false,
+            extracted: None,
+        };
+    }
+    match ocr::ocr_rotated_right_strip(path).await {
+        Ok(extracted) => RotatedTitle {
+            attempted: true,
+            extracted: Some(extracted),
+        },
+        Err(err) => {
+            tracing::error!("Rotated title-block OCR failed for {:?}: {err:#}", path);
+            RotatedTitle {
+                attempted: true,
+                extracted: None,
+            }
+        }
+    }
+}
+
+/// When the rotated strip matches Production_jobcard, append its text and
+/// return the hit. Word boxes stay out of the page extract: they use rotated
+/// image coordinates, and the cell-below job-number read would pick the wrong box.
+fn take_rotated_title<'a>(
+    path: &Path,
+    templates: &'a [template::Template],
+    rotated: &RotatedTitle,
+    extracted: &mut ocr::ExtractedText,
+    page_read: &mut bool,
+) -> Option<template::Classified<'a>> {
+    let Some(strip) = rotated.extracted.as_ref() else {
+        return None;
+    };
+    if strip.text.chars().any(|ch| !ch.is_whitespace()) {
+        *page_read = true;
+    }
+    let hit = template::classify_jobcard_rotated(templates, &strip.text);
+    log_match_path(path, "rotated-title", hit.as_ref());
+    if hit.is_some() {
+        append_rotated_title(extracted, &strip.text);
+    }
+    hit
+}
+
+fn append_rotated_title(extracted: &mut ocr::ExtractedText, strip: &str) {
+    if strip.is_empty() {
+        return;
+    }
+    if !extracted.text.is_empty() {
+        extracted.text.push('\n');
+    }
+    extracted.text.push_str(strip);
+    if extracted.method == ocr::METHOD_TEXT_LAYER {
+        extracted.method = ocr::METHOD_OCR;
     }
 }
 
@@ -513,6 +583,25 @@ async fn process_pdf(
         hit
     };
 
+    // Upright text and the bottom-right barcode missed. Portrait drawings print
+    // the job number down the right edge, so read that strip on its side.
+    let mut rotated_title = RotatedTitle {
+        attempted: false,
+        extracted: None,
+    };
+    if hit.is_none() {
+        rotated_title = read_rotated_title(path, templates).await;
+        if let Some(rotated_hit) = take_rotated_title(
+            path,
+            templates,
+            &rotated_title,
+            &mut extracted,
+            &mut page_read,
+        ) {
+            hit = Some(rotated_hit);
+        }
+    }
+
     if hit.is_none() {
         match ocr::ocr_top_right_retries(path).await {
             Ok(attempts) => {
@@ -527,6 +616,19 @@ async fn process_pdf(
                         log_match_path(path, attempt.label, Some(&barcode_hit));
                         hit = Some(barcode_hit);
                         break;
+                    }
+                    if rotated_title.attempted && rotated_title.extracted.is_none() {
+                        rotated_title = read_rotated_title(path, templates).await;
+                        if let Some(rotated_hit) = take_rotated_title(
+                            path,
+                            templates,
+                            &rotated_title,
+                            &mut extracted,
+                            &mut page_read,
+                        ) {
+                            hit = Some(rotated_hit);
+                            break;
+                        }
                     }
                     let retry_hit = template::classify(
                         templates,
@@ -578,6 +680,16 @@ async fn process_pdf(
                 apply_jobcard_barcode_values(path, template, &mut sidecar, values);
             } else {
                 apply_jobcard_barcode(path, template, &mut sidecar).await;
+            }
+        }
+        if let Some(strip) = rotated_title.extracted.as_ref() {
+            if template::fill_job_number_from_rotated_title(template, &mut sidecar, &strip.text) {
+                let job = sidecar
+                    .fields
+                    .get("job_number")
+                    .and_then(|field| field.value.as_deref())
+                    .unwrap_or("");
+                tracing::info!("job_number from rotated title block for {:?}: {job}", path);
             }
         }
         match split_for_template(path, template).await {
@@ -1309,6 +1421,39 @@ mod tests {
     #[test]
     fn preview_keeps_short_text() {
         assert_eq!(ocr_preview("invoice"), "invoice");
+    }
+
+    #[test]
+    fn rotated_title_text_is_appended_without_its_boxes() {
+        let mut extracted = super::ocr::ExtractedText {
+            text: "DE-BURR".into(),
+            method: super::ocr::METHOD_TEXT_LAYER,
+            boxes: vec![],
+        };
+        super::append_rotated_title(&mut extracted, "Job Number 17997682\n");
+        assert_eq!(extracted.text, "DE-BURR\nJob Number 17997682\n");
+        assert_eq!(extracted.method, super::ocr::METHOD_OCR);
+        assert!(extracted.boxes.is_empty());
+        super::append_rotated_title(&mut extracted, "");
+        assert_eq!(extracted.text, "DE-BURR\nJob Number 17997682\n");
+
+        let mut ocr = super::ocr::ExtractedText {
+            text: String::new(),
+            method: super::ocr::METHOD_OCR,
+            boxes: vec![super::ocr::OcrBox {
+                text: "upright".into(),
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4,
+                page: 1,
+            }],
+        };
+        super::append_rotated_title(&mut ocr, "17997682");
+        assert_eq!(ocr.text, "17997682");
+        assert_eq!(ocr.method, super::ocr::METHOD_OCR);
+        assert_eq!(ocr.boxes.len(), 1);
+        assert_eq!(ocr.boxes[0].text, "upright");
     }
 
     #[test]

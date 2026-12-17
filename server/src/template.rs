@@ -740,6 +740,41 @@ pub fn apply_bottom_right_barcode(
     true
 }
 
+/// Fill job_number from a rotated title block when the label extract and the
+/// barcode both left it empty. The digits come from that strip only, so an
+/// unrelated 8-digit number on the upright page is ignored. A 6–8 digit value
+/// already taken from the label or the barcode stays.
+pub fn fill_job_number_from_rotated_title(
+    template: &Template,
+    sidecar: &mut ReviewSidecar,
+    rotated_text: &str,
+) -> bool {
+    if template.id != "Production_jobcard" {
+        return false;
+    }
+    if !named_field_missing(&sidecar.fields, "job_number") {
+        return false;
+    }
+    let Some(number) = first_eight_digit_run(rotated_text) else {
+        return false;
+    };
+    sidecar
+        .fields
+        .insert("job_number".to_string(), noted_value(number));
+    let incomplete = template
+        .fields
+        .iter()
+        .any(|field| field.required && named_field_missing(&sidecar.fields, &field.name));
+    sidecar.status = if incomplete {
+        "matched_incomplete"
+    } else {
+        "matched"
+    }
+    .to_string();
+    sidecar.overall_confidence = average_confidence(&sidecar.fields);
+    true
+}
+
 /// Returns true if the document should auto-route to processed.
 /// Returns false if require_review is set (human must approve first).
 pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool {
@@ -2179,6 +2214,36 @@ fn eight_digit_job_number(payload: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Classify a right-edge title block after it has been rotated upright.
+/// A Job Number / JobCard label wins. Otherwise the first bounded 8-digit run does.
+/// The upright page and the bottom-right barcode are not consulted here.
+pub fn classify_jobcard_rotated<'a>(
+    templates: &'a [Template],
+    text: &str,
+) -> Option<Classified<'a>> {
+    let template = templates
+        .iter()
+        .find(|template| template.id == "Production_jobcard")?;
+    if jobcard_label_in(text) {
+        return Some(Classified {
+            template,
+            keyword: "Job Number".to_string(),
+            via: VIA_TEXT,
+        });
+    }
+    let job = first_eight_digit_run(text)?;
+    Some(Classified {
+        template,
+        keyword: job,
+        via: VIA_TEXT,
+    })
+}
+
+/// First run of exactly eight digits. A longer digit run is not a match.
+fn first_eight_digit_run(text: &str) -> Option<String> {
+    first_bounded_number(text, Some(8), Some(8))
 }
 
 pub fn classify<'a>(
@@ -4089,6 +4154,167 @@ mod tests {
         ));
         assert_eq!(stock_sidecar.fields["batch_no"].value, before);
         assert!(stock_sidecar.fields.get("job_number").is_none());
+    }
+
+    #[test]
+    fn rotated_title_block_classifies_a_job_card() {
+        let job = load_repo_template("Production_jobcard.json");
+        let stock = load_repo_template("Production_stock.json");
+        let templates = [stock.clone(), job.clone()];
+
+        let labeled = classify_jobcard_rotated(&templates, "Job Number 17997682").unwrap();
+        assert_eq!(labeled.template.id, "Production_jobcard");
+        assert_eq!(labeled.keyword, "Job Number");
+        assert_eq!(labeled.via, VIA_TEXT);
+
+        let glued = classify_jobcard_rotated(&templates, "Jop;Number 17975516").unwrap();
+        assert_eq!(glued.template.id, "Production_jobcard");
+        assert_eq!(glued.keyword, "Job Number");
+        assert_eq!(glued.via, VIA_TEXT);
+
+        let card = classify_jobcard_rotated(&templates, "notes JobCard footer").unwrap();
+        assert_eq!(card.template.id, "Production_jobcard");
+        assert_eq!(card.via, VIA_TEXT);
+
+        let digits = classify_jobcard_rotated(&templates, "rev (17997682) sheet").unwrap();
+        assert_eq!(digits.template.id, "Production_jobcard");
+        assert_eq!(digits.keyword, "17997682");
+        assert_eq!(digits.via, VIA_TEXT);
+
+        assert!(classify_jobcard_rotated(&templates, "JobNotes").is_none());
+        assert!(classify_jobcard_rotated(&templates, "1234567").is_none());
+        assert!(classify_jobcard_rotated(&templates, "123456789").is_none());
+        assert!(classify_jobcard_rotated(&[stock.clone()], "Job Number 17997682").is_none());
+        assert!(classify_jobcard_rotated(&[stock], "17997682").is_none());
+    }
+
+    #[test]
+    fn rotated_title_fills_an_empty_job_number_from_the_strip_only() {
+        let template = load_repo_template("Production_jobcard.json");
+        let merged = ReviewSidecar::from_template(
+            &template,
+            "DE-BURR\nJob Number 17997682",
+            String::new(),
+            "drawing.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            merged.fields["job_number"].value.as_deref(),
+            Some("17997682")
+        );
+        assert_eq!(merged.status, "matched");
+
+        let mut seven = ReviewSidecar::from_template(
+            &template,
+            "Job Number 1234567",
+            String::new(),
+            "drawing.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(!fill_job_number_from_rotated_title(
+            &template,
+            &mut seven,
+            "Job Number 1234567\n99999999"
+        ));
+        assert_eq!(seven.fields["job_number"].value.as_deref(), Some("1234567"));
+
+        let mut card_only = ReviewSidecar::from_template(
+            &template,
+            "DE-BURR\nJobCard 17997682",
+            String::new(),
+            "drawing.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(card_only.fields["job_number"].value.is_none());
+        assert!(fill_job_number_from_rotated_title(
+            &template,
+            &mut card_only,
+            "JobCard 17997682"
+        ));
+        assert_eq!(
+            card_only.fields["job_number"].value.as_deref(),
+            Some("17997682")
+        );
+        assert_eq!(card_only.status, "matched");
+
+        let mut bare = ReviewSidecar::from_template(
+            &template,
+            "DE-BURR",
+            String::new(),
+            "drawing.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(bare.fields["job_number"].value.is_none());
+        assert!(fill_job_number_from_rotated_title(
+            &template,
+            &mut bare,
+            "border 17997682 drawn"
+        ));
+        assert_eq!(bare.fields["job_number"].value.as_deref(), Some("17997682"));
+        assert_eq!(bare.status, "matched");
+        assert!(!fill_job_number_from_rotated_title(
+            &template, &mut bare, "11111111"
+        ));
+        assert_eq!(bare.fields["job_number"].value.as_deref(), Some("17997682"));
+
+        let mut short = ReviewSidecar::from_template(
+            &template,
+            "drawing",
+            String::new(),
+            "drawing.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(!fill_job_number_from_rotated_title(
+            &template,
+            &mut short,
+            "123456789 1234567"
+        ));
+        assert!(short.fields["job_number"].value.is_none());
+        assert_eq!(short.status, "matched_incomplete");
+
+        let mut barcoded = ReviewSidecar::from_template(
+            &template,
+            "drawing",
+            String::new(),
+            "drawing.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(apply_bottom_right_barcode(
+            &template,
+            &mut barcoded,
+            &["17975654".into()]
+        ));
+        assert!(!fill_job_number_from_rotated_title(
+            &template,
+            &mut barcoded,
+            "17997682"
+        ));
+        assert_eq!(
+            barcoded.fields["job_number"].value.as_deref(),
+            Some("17975654")
+        );
+
+        let stock = load_repo_template("Production_stock.json");
+        let mut stock_side = ReviewSidecar::from_template(
+            &stock,
+            "Batch No: 12345678",
+            String::new(),
+            "stock.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(!fill_job_number_from_rotated_title(
+            &stock,
+            &mut stock_side,
+            "17997682"
+        ));
+        assert!(stock_side.fields.get("job_number").is_none());
     }
 
     fn load_repo_template(name: &str) -> Template {

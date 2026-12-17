@@ -19,6 +19,11 @@
 //! corner. On Production intake that read runs before keyword classification,
 //! and again on the sticker-crop retries when the first read failed. A matched
 //! job card still uses the payload as `job_number`.
+//!
+//! [`ocr_rotated_right_strip`] crops the right-hand strip and rotates it 90
+//! degrees counter-clockwise so a sideways title block reads left to right.
+//! `process_pdf` uses it only after the upright extract missed Production_jobcard,
+//! and again on the sticker-crop retries when that read failed.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -52,6 +57,9 @@ const TOP_RIGHT_H_PERCENT: u32 = 25;
 /// quiet zone and the word JobCard. 78% across clips the bars.
 const BOTTOM_RIGHT_X_PERCENT: u32 = 70;
 const BOTTOM_RIGHT_Y_PERCENT: u32 = 72;
+/// Portrait drawings print the title block down the right edge. The strip
+/// starts at 80% of the page width and runs the full height.
+const RIGHT_STRIP_X_PERCENT: u32 = 80;
 /// zbar grayscale fourcc `Y800`.
 const ZBAR_Y800: c_ulong = 0x3030_3859;
 const FALLBACK_PAGE_PX: (u32, u32) = (2480, 3506);
@@ -322,6 +330,19 @@ fn top_right_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
     (x, y, w, h.max(1))
 }
 
+/// Crop the right-hand strip of page 1, rotate it 90 degrees counter-clockwise,
+/// and read it with Tesseract. The title block on a portrait drawing runs down
+/// that edge; after the rotation it reads left to right.
+///
+/// The word boxes are in the rotated image, not the page. Callers keep the text
+/// and leave those boxes out of page-coordinate extracts.
+pub async fn ocr_rotated_right_strip(path: &Path) -> Result<ExtractedText> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || rotated_right_strip(&path))
+        .await
+        .context("Rotated title-block OCR task panicked")?
+}
+
 /// Symbols from the bottom-right of page 1. An empty list means no barcode.
 /// A render or decoder failure is an error so the caller can keep the text extract.
 pub async fn read_bottom_right_barcode(path: &Path) -> Result<Vec<String>> {
@@ -473,6 +494,92 @@ fn render_region_gray(pdf: &Path, work: &Path, x: u32, y: u32, w: u32, h: u32) -
         );
     }
     Ok(image)
+}
+
+fn rotated_right_strip(path: &Path) -> Result<ExtractedText> {
+    ensure_pdf_file(path)?;
+    let (page_w, page_h) = page_size_px(path);
+    let (x, y, w, h) = right_hand_window(page_w, page_h);
+    tracing::info!(
+        "Rotated title strip for {:?}: x={} y={} w={} h={} (page {}x{})",
+        path,
+        x,
+        y,
+        w,
+        h,
+        page_w,
+        page_h
+    );
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let image = render_region_gray(path, &work, x, y, w, h)?;
+    let gray = read_pgm(&image)?;
+    let rotated = rotate_gray_ccw(&gray)?;
+    let rotated_path = work.join("title.pgm");
+    write_pgm(&rotated_path, &rotated)?;
+    let (text, boxes) = tesseract_image(&rotated_path, &work, "6")?;
+    tracing::info!(
+        "Rotated title OCR for {:?}: {} chars, {} word boxes",
+        path,
+        text.len(),
+        boxes.len()
+    );
+    Ok(ExtractedText {
+        text,
+        method: METHOD_OCR,
+        boxes,
+    })
+}
+
+/// Rightmost 20% of the page, full height. `(x, y, w, h)` at 300 DPI.
+fn right_hand_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    let page_w = page_w.max(1);
+    let page_h = page_h.max(1);
+    let mut x = page_w.saturating_mul(RIGHT_STRIP_X_PERCENT) / 100;
+    if x >= page_w {
+        x = page_w - 1;
+    }
+    (x, 0, (page_w - x).max(1), page_h)
+}
+
+/// 90 degrees counter-clockwise. Pixel `(x, y)` moves to `(y, width - 1 - x)`.
+/// A title printed downward along the right edge then reads left to right.
+fn rotate_gray_ccw(image: &GrayImage) -> Result<GrayImage> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width == 0 || height == 0 {
+        bail!("empty grayscale image");
+    }
+    let need = width
+        .checked_mul(height)
+        .context("grayscale size overflow")?;
+    if image.bytes.len() < need {
+        bail!("grayscale raster is short");
+    }
+    let mut bytes = vec![0u8; need];
+    for y in 0..height {
+        for x in 0..width {
+            let src = y * width + x;
+            let nx = y;
+            let ny = width - 1 - x;
+            let dst = ny * height + nx;
+            bytes[dst] = image.bytes[src];
+        }
+    }
+    Ok(GrayImage {
+        width: image.height,
+        height: image.width,
+        bytes,
+    })
+}
+
+fn write_pgm(path: &Path, image: &GrayImage) -> Result<()> {
+    let mut raw = Vec::with_capacity(image.bytes.len() + 32);
+    raw.extend_from_slice(format!("P5\n{} {}\n255\n", image.width, image.height).as_bytes());
+    raw.extend_from_slice(&image.bytes);
+    std::fs::write(path, raw)
+        .with_context(|| format!("Failed to write rotated title {}", path.display()))?;
+    Ok(())
 }
 
 #[link(name = "dl")]
@@ -1061,6 +1168,74 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         // 857.15 x 595.05 pt landscape job card at 300 DPI.
         assert_eq!(bottom_right_window(3571, 2479), (2499, 1784, 1072, 695));
         assert_eq!(bottom_right_window(1, 1), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn right_hand_window_is_the_full_height_edge() {
+        let (x, y, w, h) = right_hand_window(2480, 3508);
+        assert_eq!(x, 2480 * 80 / 100);
+        assert_eq!(y, 0);
+        assert_eq!(w, 2480 - x);
+        assert_eq!(h, 3508);
+        assert_eq!(right_hand_window(1, 1), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn rotate_gray_ccw_turns_the_right_edge_upright() {
+        let square = GrayImage {
+            width: 2,
+            height: 2,
+            bytes: vec![1, 2, 3, 4],
+        };
+        let rotated = rotate_gray_ccw(&square).unwrap();
+        assert_eq!(rotated.width, 2);
+        assert_eq!(rotated.height, 2);
+        assert_eq!(rotated.bytes, vec![2, 4, 1, 3]);
+
+        let wide = GrayImage {
+            width: 3,
+            height: 2,
+            bytes: vec![1, 2, 3, 4, 5, 6],
+        };
+        let rotated = rotate_gray_ccw(&wide).unwrap();
+        assert_eq!(rotated.width, 2);
+        assert_eq!(rotated.height, 3);
+        assert_eq!(rotated.bytes, vec![3, 6, 2, 5, 1, 4]);
+
+        let empty = GrayImage {
+            width: 0,
+            height: 1,
+            bytes: vec![],
+        };
+        assert!(rotate_gray_ccw(&empty).is_err());
+    }
+
+    #[test]
+    fn write_pgm_round_trips_the_rotated_raster() {
+        let image = GrayImage {
+            width: 2,
+            height: 2,
+            bytes: vec![1, 2, 3, 4],
+        };
+        let rotated = rotate_gray_ccw(&image).unwrap();
+        let dir = temp_work_dir().unwrap();
+        let _cleanup = RemoveDir(dir.clone());
+        let path = dir.join("title.pgm");
+        write_pgm(&path, &rotated).unwrap();
+        let parsed = read_pgm(&path).unwrap();
+        assert_eq!(parsed.width, rotated.width);
+        assert_eq!(parsed.height, rotated.height);
+        assert_eq!(parsed.bytes, rotated.bytes);
+    }
+
+    #[tokio::test]
+    async fn rotated_right_strip_reads_the_sideways_job_number() {
+        let card = Path::new("/mnt/fh/InPut/Production/Exceptions/1_016.pdf");
+        if !card.is_file() {
+            return;
+        }
+        let extracted = ocr_rotated_right_strip(card).await.unwrap();
+        assert!(extracted.text.contains("17997682"), "{}", extracted.text);
     }
 
     #[test]
