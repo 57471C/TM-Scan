@@ -7,7 +7,7 @@
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/lib/access.test.js src/lib/clashName.test.js src/lib/fieldCapture.test.js src/lib/filehold.test.js src/lib/highlight.test.js src/lib/panes.test.js src/lib/paths.test.js src/lib/pdfZoom.test.js src/lib/queueFilter.test.js src/lib/queueSelection.test.js src/lib/queueSort.test.js src/lib/server/admin.test.js src/lib/server/regionOcr.test.js src/lib/server/share.test.js src/lib/server/shareConfig.test.js src/lib/server/swpApi.test.js src/lib/server/users.test.js src/lib/serverStatus.test.js src/lib/shareLayout.test.js src/lib/templateFlow.test.js src/lib/validation.test.js"
+    "test": "node --test src/lib/access.test.js src/lib/clashName.test.js src/lib/fieldCapture.test.js src/lib/filehold.test.js src/lib/highlight.test.js src/lib/panes.test.js src/lib/paths.test.js src/lib/pdfZoom.test.js src/lib/queueFilter.test.js src/lib/queueSelection.test.js src/lib/queueSort.test.js src/lib/server/admin.test.js src/lib/server/regionOcr.test.js src/lib/server/share.test.js src/lib/server/shareConfig.test.js src/lib/server/swpApi.test.js src/lib/server/users.test.js src/lib/serverStatus.test.js src/lib/shareLayout.test.js src/lib/templateFlow.test.js src/lib/validation.test.js src/lib/workspacePoll.test.js"
   },
   "devDependencies": {
     "@sveltejs/adapter-auto": "^3.0.0",

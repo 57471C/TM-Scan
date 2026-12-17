@@ -638,6 +638,52 @@ test('a FileHold share map reads input as intake and output as processed', async
   }
 });
 
+test('intake lists every template intake folder, including Production', async () => {
+  const root = await makeShare();
+  const production = await mkdtemp(path.join(tmpdir(), 'tm-scan-production-intake-'));
+  const accounts = await mkdtemp(path.join(tmpdir(), 'tm-scan-accounts-intake-'));
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'Production_jobcard.json'),
+      `${JSON.stringify({
+        id: 'Production_jobcard',
+        name: 'Production Job Card',
+        fields: [{ name: 'job_number', required: true }],
+        paths: { intake: production }
+      })}\n`
+    );
+    await writeFile(
+      path.join(root, 'templates', 'Accounts_AccountsAP.json'),
+      `${JSON.stringify({
+        id: 'AccountsAP',
+        name: 'Accounts AP Invoice',
+        fields: [],
+        paths: { intake: accounts }
+      })}\n`
+    );
+    await writeFile(path.join(root, 'intake', 'waiting.pdf'), '%PDF-share\n');
+    await writeFile(path.join(production, '1_050.pdf'), '%PDF-production\n');
+    await writeFile(path.join(accounts, 'invoice.pdf'), '%PDF-accounts\n');
+
+    const listed = await loadWorkspace(root, 'intake', admin);
+    assert.deepEqual(listed.documents.map((doc) => doc.filename), ['1_050.pdf', 'invoice.pdf', 'waiting.pdf']);
+    assert.equal(listed.documents.find((doc) => doc.filename === '1_050.pdf').status, 'no sidecar');
+    assert.equal(listed.folders.find((folder) => folder.id === 'intake').count, 3);
+
+    const opened = await openPdf(root, 'intake', '1_050.pdf', admin);
+    assert.equal(opened.filename, '1_050.pdf');
+    assert.equal(await readFile(opened.path, 'utf8'), '%PDF-production\n');
+
+    const fromReview = await loadWorkspace(root, 'review', admin);
+    assert.equal(fromReview.folders.find((folder) => folder.id === 'intake').count, 3);
+    assert.deepEqual(fromReview.documents, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(production, { recursive: true, force: true });
+    await rm(accounts, { recursive: true, force: true });
+  }
+});
+
 test('assignTemplateDocument sets template and moves an exceptions pdf to review', async () => {
   const root = await makeShare();
   try {

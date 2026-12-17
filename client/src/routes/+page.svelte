@@ -1,6 +1,6 @@
 <script>
   import { enhance } from '$app/forms';
-  import { goto } from '$app/navigation';
+  import { goto, invalidateAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
   import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import { applyLookupNames, isStaffLookupReview, isSwpReview, lookupPlan } from '$lib/swpApi.js';
@@ -19,6 +19,7 @@
     retainFilenames
   } from '$lib/queueSelection.js';
   import { nextSort, readQueueSort, sortDocuments } from '$lib/queueSort.js';
+  import { pollsWorkspace, SERVER_STATUS_POLL_MS, WORKSPACE_POLL_MS } from '$lib/workspacePoll.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
   import {
@@ -1219,13 +1220,29 @@
     };
     let serverTimer = 0;
     if (data.user?.admin) {
-      serverTimer = setInterval(refreshServer, 15000);
+      serverTimer = setInterval(refreshServer, SERVER_STATUS_POLL_MS);
       window.addEventListener('focus', onFocus);
     }
+    let workspaceTimer = 0;
+    let workspacePollBusy = false;
+    async function refreshWorkspace() {
+      if (workspacePollBusy || submitting || dragging) return;
+      if (!data.authenticated || !pollsWorkspace(data.folder)) return;
+      workspacePollBusy = true;
+      try {
+        await invalidateAll();
+      } catch {
+        /* The next interval tries again. */
+      } finally {
+        workspacePollBusy = false;
+      }
+    }
+    if (data.authenticated) workspaceTimer = setInterval(refreshWorkspace, WORKSPACE_POLL_MS);
     return () => {
       window.removeEventListener('resize', onResize);
       window.removeEventListener('focus', onFocus);
       if (serverTimer) clearInterval(serverTimer);
+      if (workspaceTimer) clearInterval(workspaceTimer);
       if (redrawTimer) clearTimeout(redrawTimer);
       if (noticeTimer) clearTimeout(noticeTimer);
       finishDrag();

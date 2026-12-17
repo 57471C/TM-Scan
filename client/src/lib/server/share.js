@@ -223,12 +223,12 @@ function fileInDirectory(dir, filename) {
 }
 
 /**
- * The PDF in the share folder, or in a template folder for review, exceptions, or processed.
+ * The PDF in the share folder, or in a template folder for intake, review, exceptions, or processed.
  * The share folder wins when the same filename is in both.
  * @param {string | Record<string, string>} root
  * @param {string} folder
  * @param {string} filename
- * @param {Map<string, { id?: string, reviewDir?: string, exceptionsDir?: string, outboundDir?: string }>} templates
+ * @param {Map<string, { id?: string, intakeDir?: string, reviewDir?: string, exceptionsDir?: string, outboundDir?: string }>} templates
  * @param {{ templates?: string[] } | null} [user]
  */
 async function findFolderFile(root, folder, filename, templates, user = null) {
@@ -240,8 +240,8 @@ async function findFolderFile(root, folder, filename, templates, user = null) {
   if (primaryDir) dirs.push(path.resolve(primaryDir));
   /** @type {string[]} */
   let outboundDirs = [];
-  if (folder === 'review' || folder === 'exceptions') {
-    const field = folder === 'review' ? 'reviewDir' : 'exceptionsDir';
+  if (folder === 'intake' || folder === 'review' || folder === 'exceptions') {
+    const field = folder === 'intake' ? 'intakeDir' : folder === 'review' ? 'reviewDir' : 'exceptionsDir';
     dirs.push(...extraDirectories(templates, field, primaryDir));
   } else if (folder === 'processed') {
     outboundDirs = await processedDirectories(templates, user, primaryDir, outputRootOf(root));
@@ -268,6 +268,7 @@ export async function loadWorkspace(root, folder, user) {
     ? !(await directoryExists(displayRoot(root)))
     : !(await directoryExists(root));
   const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  const extraIntake = extraDirectories(templates, 'intakeDir', folderDirectory(root, 'intake'));
   const extraReview = extraDirectories(templates, 'reviewDir', folderDirectory(root, 'review'));
   const extraExceptions = extraDirectories(templates, 'exceptionsDir', folderDirectory(root, 'exceptions'));
   const extraProcessed = await processedDirectories(
@@ -291,7 +292,15 @@ export async function loadWorkspace(root, folder, user) {
         };
       }
       const extras =
-        id === 'review' ? extraReview : id === 'exceptions' ? extraExceptions : id === 'processed' ? extraProcessed : [];
+        id === 'intake'
+          ? extraIntake
+          : id === 'review'
+            ? extraReview
+            : id === 'exceptions'
+              ? extraExceptions
+              : id === 'processed'
+                ? extraProcessed
+                : [];
       const result = await listDocuments(root, id, extras);
       const visible = result.documents
         .map((doc) => withTemplate(doc, templates))
@@ -1196,7 +1205,15 @@ export async function listAccessFolders(root, inputRoot) {
 
 /** Review, exceptions, and processed look in each template's private folder as well as the share folder. */
 async function templatesForFolder(root, folder) {
-  if (folder !== 'review' && folder !== 'exceptions' && folder !== 'processed' && folder !== 'archive') return new Map();
+  if (
+    folder !== 'intake' &&
+    folder !== 'review' &&
+    folder !== 'exceptions' &&
+    folder !== 'processed' &&
+    folder !== 'archive'
+  ) {
+    return new Map();
+  }
   return loadTemplateIndex(folderDirectory(root, 'templates') || '');
 }
 
