@@ -17,7 +17,8 @@ import {
   approveDocument,
   assignTemplateDocument,
   deleteDocuments as removeDocuments,
-  loadWorkspace
+  loadWorkspace,
+  visibleDocument
 } from '$lib/server/share.js';
 import { readTemplateFlows } from '$lib/server/templateCatalog.js';
 import { adminStatus } from '$lib/server/admin.js';
@@ -126,9 +127,7 @@ export async function load({ url, cookies }) {
     ? rustServerState(status.text)
     : { running: false, detail: status.error || 'Rust server status unknown' };
   const requestedDoc = safePdfName(url.searchParams.get('doc') || '');
-  const selected = requestedDoc
-    ? workspace.documents.find((doc) => doc.filename === requestedDoc) || null
-    : null;
+  const opened = requestedDoc ? await visibleDocument(share, folder, requestedDoc, user) : null;
   const flows = isAdmin(user) ? await readTemplateFlows() : [];
   const requestedFlow = url.searchParams.get('flow') || '';
   const selectedFlow = folder === 'templates' ? flows.find((flow) => flow.id === requestedFlow) || null : null;
@@ -147,10 +146,10 @@ export async function load({ url, cookies }) {
     },
     documents: workspace.documents.map((doc) => ({
       ...tableRow(doc),
-      possibly_blank: possiblyBlankDocument(doc)
+      possibly_blank: typeof doc.possibly_blank === 'boolean' ? doc.possibly_blank : possiblyBlankDocument(doc)
     })),
-    selected: selected
-      ? { ...documentDetail(folder, selected), possibly_blank: possiblyBlankDocument(selected) }
+    selected: opened
+      ? { ...documentDetail(folder, opened), possibly_blank: possiblyBlankDocument(opened) }
       : null,
     flows,
     assignableTemplates: flows.map((flow) => ({

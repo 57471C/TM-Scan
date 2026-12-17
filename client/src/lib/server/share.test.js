@@ -24,6 +24,8 @@ import {
   visibleDocument
 } from './share.js';
 
+process.env.TM_SCAN_DOCUMENTS = 'off';
+
 const swpTemplate = {
   id: 'swp',
   name: 'Safe Work Procedure',

@@ -23,6 +23,9 @@ import { fileholdConfigured, fileholdRequest } from '../filehold.js';
 import { freePairedPdfName, isFileHoldPath } from '../clashName.js';
 import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
+import { indexRowFromSummary, workspaceLists } from '../documents.js';
+import { metricsLogText } from '../metrics.js';
+import { forgetDocument, loadDocumentRows, recordDocument, seedDocumentsOnce } from './documents.js';
 import { forgetStage, recordStage } from './metrics.js';
 
 export class ShareError extends Error {
@@ -261,11 +264,199 @@ async function findFolderFile(root, folder, filename, templates, user = null) {
 }
 
 /**
- * @param {string} root
+ * Template file ids and sidecar ids that own one outbound directory.
+ * @param {Map<string, { id?: string, sourceId?: string, outboundDir?: string }>} templates
+ * @param {string} dir
+ */
+function outboundIdsFor(templates, dir) {
+  const resolved = path.resolve(dir);
+  /** @type {string[]} */
+  const ids = [];
+  for (const template of uniqueTemplates(templates)) {
+    if (!template?.outboundDir || path.resolve(template.outboundDir) !== resolved) continue;
+    for (const value of [template.id, template.sourceId]) {
+      if (typeof value === 'string' && value.trim() && !ids.includes(value)) ids.push(value);
+    }
+  }
+  return ids;
+}
+
+/**
+ * @param {string | null | undefined} primary
+ * @param {string[]} extras
+ * @param {Map<string, { id?: string, sourceId?: string, outboundDir?: string }>} [templates]
+ * @param {boolean} [outbound]
+ */
+function seedDirs(primary, extras, templates, outbound = false) {
+  /** @type {{ dir: string, outbound: boolean, outboundIds: string[] }[]} */
+  const dirs = [];
+  if (primary) dirs.push({ dir: path.resolve(primary), outbound: false, outboundIds: [] });
+  for (const dir of extras || []) {
+    dirs.push({
+      dir,
+      outbound,
+      outboundIds: outbound && templates ? outboundIdsFor(templates, dir) : []
+    });
+  }
+  return dirs;
+}
+
+/**
+ * One-time sidecar read for the document index. Permission errors throw so the seed flag stays unset.
+ * @param {string | Record<string, string>} root
+ */
+export async function collectDocumentSeed(root) {
+  const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  const admin = { username: 'seed', templates: ['*'] };
+  const archive = archiveDirectory(root);
+  /** @type {{ folder: string, dirs: { dir: string, outbound: boolean, outboundIds: string[] }[] }[]} */
+  const groups = [
+    { folder: 'archive', dirs: archive ? seedDirs(archive, []) : [] },
+    {
+      folder: 'intake',
+      dirs: seedDirs(folderDirectory(root, 'intake'), extraDirectories(templates, 'intakeDir', folderDirectory(root, 'intake')))
+    },
+    {
+      folder: 'review',
+      dirs: seedDirs(folderDirectory(root, 'review'), extraDirectories(templates, 'reviewDir', folderDirectory(root, 'review')))
+    },
+    {
+      folder: 'exceptions',
+      dirs: seedDirs(
+        folderDirectory(root, 'exceptions'),
+        extraDirectories(templates, 'exceptionsDir', folderDirectory(root, 'exceptions'))
+      )
+    },
+    {
+      folder: 'processed',
+      dirs: seedDirs(
+        folderDirectory(root, 'processed'),
+        await processedDirectories(templates, admin, folderDirectory(root, 'processed'), outputRootOf(root)),
+        templates,
+        true
+      )
+    }
+  ];
+  /** @type {any[]} */
+  const rows = [];
+  for (const group of groups) {
+    const seen = new Set();
+    for (const entry of group.dirs) {
+      const listed = await listDirectory(entry.dir);
+      if (listed.error) throw new Error('not readable');
+      for (const doc of listed.documents) {
+        if (seen.has(doc.filename)) continue;
+        seen.add(doc.filename);
+        const summary = withTemplate(doc, templates);
+        const row = indexRowFromSummary({
+          folder: group.folder,
+          filename: doc.filename,
+          summary,
+          outbound: entry.outbound,
+          outboundIds: entry.outboundIds,
+          at: summary.processed_at || null
+        });
+        if (row) rows.push(row);
+      }
+    }
+  }
+  return rows;
+}
+
+/**
+ * The file move has already succeeded. A database failure is logged inside recordDocument.
+ * @param {{ fromFolder: string, fromFilename: string, folder: string, filename: string, summary: any, outbound?: boolean, outboundIds?: string[], at?: Date }} input
+ */
+async function rememberDocument(input) {
+  const row = indexRowFromSummary(input);
+  if (!row) return;
+  await recordDocument({ fromFolder: input.fromFolder, fromFilename: input.fromFilename, ...row, at: input.at });
+}
+
+/**
+ * @param {string | Record<string, string>} root
+ * @param {string} dir
+ */
+function leavesShareProcessed(root, dir) {
+  if (typeof dir !== 'string' || !dir.trim()) return false;
+  const primary = folderDirectory(root, 'processed');
+  if (!primary) return true;
+  return path.resolve(dir) !== path.resolve(primary);
+}
+
+/**
+ * @param {string | Record<string, string>} root
+ * @param {string} folder
+ * @param {{ username: string, templates?: string[] }} user
+ */
+async function loadIndexedWorkspace(root, folder, user) {
+  const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  const listed = workspaceLists(await loadDocumentRows(), folder, user, templates);
+  /** @type {{ id: string, missing: boolean, error: string | null, count: number }[]} */
+  const folders = [];
+  for (const item of listed.folders) {
+    if (item.id === 'templates') {
+      folders.push(item);
+      continue;
+    }
+    const dir = item.id === 'archive' ? archiveDirectory(root) : folderDirectory(root, item.id);
+    const exists = dir ? await directoryExists(dir) : false;
+    folders.push({ ...item, missing: !exists && item.count === 0 });
+  }
+  return {
+    root: displayRoot(root),
+    shareMissing: false,
+    folders,
+    documents: listed.documents
+  };
+}
+
+/**
+ * @param {string | Record<string, string>} root
+ */
+function unavailableWorkspace(root) {
+  return {
+    root: displayRoot(root),
+    shareMissing: false,
+    folders: FOLDERS.map((id) => ({ id, missing: false, error: 'Document index is unavailable.', count: 0 })),
+    documents: []
+  };
+}
+
+/**
+ * Folder lists come from the document index. Tests set TM_SCAN_DOCUMENTS=off and keep reading the share.
+ * @param {string | Record<string, string>} root
  * @param {string} folder
  * @param {{ username: string, templates?: string[] }} user
  */
 export async function loadWorkspace(root, folder, user) {
+  if (process.env.TM_SCAN_DOCUMENTS === 'off') return loadWorkspaceFromShare(root, folder, user);
+  const shareMissing = isShareMap(root)
+    ? !(await directoryExists(displayRoot(root)))
+    : !(await directoryExists(root));
+  if (shareMissing) {
+    return {
+      root: displayRoot(root),
+      shareMissing: true,
+      folders: FOLDERS.map((id) => ({ id, missing: true, error: null, count: 0 })),
+      documents: []
+    };
+  }
+  try {
+    await seedDocumentsOnce(() => collectDocumentSeed(root));
+    return await loadIndexedWorkspace(root, folder, user);
+  } catch (error) {
+    console.error('documents', metricsLogText(error));
+    return unavailableWorkspace(root);
+  }
+}
+
+/**
+ * @param {string | Record<string, string>} root
+ * @param {string} folder
+ * @param {{ username: string, templates?: string[] }} user
+ */
+async function loadWorkspaceFromShare(root, folder, user) {
   const shareMissing = isShareMap(root)
     ? !(await directoryExists(displayRoot(root)))
     : !(await directoryExists(root));
@@ -438,6 +629,18 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     status: 'processed',
     at: now
   });
+  const indexed = withTemplate(summarizeDocument(placedName, updated, 'ok'), templates);
+  const outbound = leavesShareProcessed(root, outboundDir || '');
+  await rememberDocument({
+    fromFolder: 'review',
+    fromFilename: name,
+    folder: 'processed',
+    filename: placedName,
+    summary: indexed,
+    outbound,
+    outboundIds: outbound ? outboundIdsFor(templates, outboundDir || '') : [],
+    at: now
+  });
   return { filename: placedName, queued: Boolean(prepared?.ok) };
 }
 
@@ -541,6 +744,14 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     status: 'review',
     at: now
   });
+  await rememberDocument({
+    fromFolder: 'exceptions',
+    fromFilename: name,
+    folder: 'review',
+    filename: placedName,
+    summary: withTemplate(summarizeDocument(placedName, updated, 'ok'), templates),
+    at: now
+  });
   return { filename: placedName, templateId: template.id, templateName: template.name };
 }
 
@@ -622,6 +833,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
   }
   if (!removed.includes(name)) throw new ShareError('Document not found', 404);
   await forgetStage(name);
+  await forgetDocument(folder, name);
   return { filename: name, folder, removed };
 }
 
@@ -731,12 +943,24 @@ export async function moveDocument({ root, filename, user }) {
     throw error;
   }
 
+  const movedAt = new Date();
   await recordStage({
     fromFilename: name,
     filename: placedName,
     templateId: summary.template_id,
     status: 'processed',
-    at: new Date()
+    at: movedAt
+  });
+  const outbound = leavesShareProcessed(root, outboundDir || '');
+  await rememberDocument({
+    fromFolder: 'review',
+    fromFilename: name,
+    folder: 'processed',
+    filename: placedName,
+    summary: { ...summary, filename: placedName },
+    outbound,
+    outboundIds: outbound ? outboundIdsFor(templates, outboundDir || '') : [],
+    at: movedAt
   });
   return { filename: placedName, moved: planned.map((entry) => path.basename(entry.fromPath)) };
 }
@@ -875,12 +1099,21 @@ async function retryDetectDocument({ root, filename, user }) {
     }
     throw error;
   }
+  const returnedAt = new Date();
   await recordStage({
     fromFilename: name,
     filename: placedName,
     templateId: summary.template_id,
     status: 'intake',
-    at: new Date()
+    at: returnedAt
+  });
+  await rememberDocument({
+    fromFolder: 'exceptions',
+    fromFilename: name,
+    folder: 'intake',
+    filename: placedName,
+    summary: summarizeDocument(placedName, null, 'missing'),
+    at: returnedAt
   });
   return { filename: placedName };
 }
@@ -1001,12 +1234,21 @@ async function sendDocumentToIntake({ root, folder, filename, user }) {
     }
     throw error;
   }
+  const sentAt = new Date();
   await recordStage({
     fromFilename: name,
     filename: placedName,
     templateId: summary.template_id,
     status: 'intake',
-    at: new Date()
+    at: sentAt
+  });
+  await rememberDocument({
+    fromFolder: folder,
+    fromFilename: name,
+    folder: 'intake',
+    filename: placedName,
+    summary: summarizeDocument(placedName, null, 'missing'),
+    at: sentAt
   });
   return { filename: placedName };
 }
@@ -1094,6 +1336,16 @@ async function retryProcessedDocument({ root, filename, user }) {
 
   const next = clearFileHoldRetry(read.sidecar);
   await writeFile(jsonPath, `${JSON.stringify(next, null, 2)}\n`);
+  await rememberDocument({
+    fromFolder: 'processed',
+    fromFilename: name,
+    folder: 'processed',
+    filename: name,
+    summary: withTemplate(summarizeDocument(name, next, 'ok'), templates),
+    outbound: located.outbound,
+    outboundIds: located.outbound ? outboundIdsFor(templates, located.dir) : [],
+    at: new Date()
+  });
   return { filename: name };
 }
 

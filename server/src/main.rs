@@ -1,4 +1,5 @@
 mod config;
+mod documents;
 mod metrics;
 mod ocr;
 mod swp_api;
@@ -564,7 +565,12 @@ async fn delete_blank_page(path: &Path) {
         }
     }
     match tokio::fs::remove_file(path).await {
-        Ok(()) => tracing::info!("blank page deleted: {:?}", path),
+        Ok(()) => {
+            tracing::info!("blank page deleted: {:?}", path);
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                documents::forget("intake", name).await;
+            }
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => tracing::error!("Blank page delete failed for {:?}: {}", path, err),
     }
@@ -576,6 +582,7 @@ async fn process_pdf(
     processed: &PathBuf,
     exceptions: &PathBuf,
     templates: &[template::Template],
+    private_outbound: bool,
 ) {
     tracing::info!("Processing PDF: {:?}", path);
 
@@ -762,6 +769,7 @@ async fn process_pdf(
             Ok(true) => {
                 if !source_file.is_empty() {
                     metrics::forget(&source_file).await;
+                    documents::forget("intake", &source_file).await;
                 }
                 return;
             }
@@ -835,16 +843,25 @@ async fn process_pdf(
 
     let final_path = maybe_rename(&dest, matched, &sidecar).await;
     write_template_csv(&final_path, matched, &sidecar).await;
-    if !source_file.is_empty() {
-        let final_name = final_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(source_file.as_str());
+    let final_name = final_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !source_file.is_empty() && !final_name.is_empty() {
         metrics::record(
             &source_file,
             final_name,
             sidecar.template_id.as_deref(),
             place,
+        )
+        .await;
+        documents::note_moved(
+            "intake",
+            &source_file,
+            place,
+            final_name,
+            &sidecar,
+            place == "processed" && private_outbound,
         )
         .await;
     }
@@ -1000,9 +1017,10 @@ async fn send_one(
     }
     if sidecar.filehold_sent {
         match move_sent_pair(pdf, archive).await {
-            Ok(()) => {
+            Ok(archived_name) => {
                 tracing::info!("Moved already accepted {:?} to archive", pdf);
                 note_archived(pdf, sidecar.template_id.as_deref()).await;
+                note_archived_document(pdf, &archived_name, &sidecar).await;
             }
             Err(message) => tracing::error!("{message}"),
         }
@@ -1028,14 +1046,17 @@ async fn send_one(
                 return;
             }
             match move_sent_pair(pdf, archive).await {
-                Ok(()) => {
+                Ok(archived_name) => {
                     tracing::info!("FileHold accepted {:?}; moved to archive", pdf);
                     note_archived(pdf, sidecar.template_id.as_deref()).await;
+                    note_archived_document(pdf, &archived_name, &sidecar).await;
                 }
                 Err(message) => {
                     sidecar.filehold_error = Some(message.clone());
                     if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
                         tracing::error!("Could not record FileHold error for {:?}: {:#}", pdf, err);
+                    } else {
+                        note_processed_document(pdf, &sidecar).await;
                     }
                     tracing::error!("{message}");
                 }
@@ -1053,6 +1074,8 @@ async fn send_one(
             }
             if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
                 tracing::error!("Could not record FileHold error for {:?}: {:#}", pdf, err);
+            } else {
+                note_processed_document(pdf, &sidecar).await;
             }
         }
     }
@@ -1065,7 +1088,25 @@ async fn note_archived(pdf: &Path, template_id: Option<&str>) {
     metrics::record(name, name, template_id, "archived").await;
 }
 
-async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
+async fn note_archived_document(
+    pdf: &Path,
+    archived_name: &str,
+    sidecar: &template::ReviewSidecar,
+) {
+    let Some(name) = pdf.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    documents::note_moved("processed", name, "archive", archived_name, sidecar, false).await;
+}
+
+async fn note_processed_document(pdf: &Path, sidecar: &template::ReviewSidecar) {
+    let Some(name) = pdf.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    documents::note_moved("processed", name, "processed", name, sidecar, false).await;
+}
+
+async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<String, String> {
     let Some(name) = pdf.file_name() else {
         return Err("FileHold accepted the PDF, but it could not be moved to archive".to_string());
     };
@@ -1075,7 +1116,7 @@ async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
             name.to_string_lossy()
         ));
     };
-    let dest_pdf = archive_dir.join(dest_name);
+    let dest_pdf = archive_dir.join(&dest_name);
     let src_json = pdf.with_extension("json");
     let dest_json = dest_pdf.with_extension("json");
     if !is_filehold_path(archive_dir) && (dest_pdf.exists() || dest_json.exists()) {
@@ -1108,7 +1149,7 @@ async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
         dest_json,
         archive_dir.display()
     );
-    Ok(())
+    Ok(dest_name.to_string_lossy().into_owned())
 }
 
 const ARCHIVE_KEEP: Duration = Duration::from_secs(10 * 24 * 60 * 60);
@@ -1335,7 +1376,14 @@ async fn main() -> Result<()> {
             if stop_requested() {
                 break;
             }
-            scan_intake(route, &templates, &seen, &mut current).await;
+            scan_intake(
+                route,
+                &templates,
+                &seen,
+                &mut current,
+                route.outbound != cfg.processed,
+            )
+            .await;
         }
     }
     if !stop_requested() {
@@ -1356,7 +1404,14 @@ async fn main() -> Result<()> {
             if stop_requested() {
                 break;
             }
-            scan_intake(route, &templates, &seen, &mut current).await;
+            scan_intake(
+                route,
+                &templates,
+                &seen,
+                &mut current,
+                route.outbound != cfg.processed,
+            )
+            .await;
         }
         if stop_requested() {
             break;
@@ -1395,10 +1450,18 @@ async fn send_outbounds(
 /// any partial sidecar out of outbound so FileHold is not retried.
 async fn move_invalid_sidecar(pdf: &Path, exceptions: &Path, reason: &str) {
     match relocate_outbound_pair(pdf, exceptions).await {
-        Ok(()) => {
+        Ok(dest_name) => {
             tracing::error!("Moved {:?} to exceptions because {reason}", pdf);
             if let Some(name) = pdf.file_name().and_then(|name| name.to_str()) {
                 metrics::record(name, name, None, "exceptions").await;
+                documents::note_bare(
+                    "processed",
+                    name,
+                    "exceptions",
+                    &dest_name,
+                    "invalid sidecar",
+                )
+                .await;
             }
         }
         Err(err) => {
@@ -1410,7 +1473,7 @@ async fn move_invalid_sidecar(pdf: &Path, exceptions: &Path, reason: &str) {
     }
 }
 
-async fn relocate_outbound_pair(pdf: &Path, exceptions: &Path) -> Result<(), String> {
+async fn relocate_outbound_pair(pdf: &Path, exceptions: &Path) -> Result<String, String> {
     let Some(name) = pdf.file_name() else {
         return Err("the PDF has no file name".to_string());
     };
@@ -1423,7 +1486,7 @@ async fn relocate_outbound_pair(pdf: &Path, exceptions: &Path) -> Result<(), Str
             name.to_string_lossy()
         ));
     };
-    let dest_pdf = exceptions.join(dest_name);
+    let dest_pdf = exceptions.join(&dest_name);
     let src_json = pdf.with_extension("json");
     let dest_json = dest_pdf.with_extension("json");
     if !is_filehold_path(exceptions) && (dest_pdf.exists() || dest_json.exists()) {
@@ -1436,13 +1499,13 @@ async fn relocate_outbound_pair(pdf: &Path, exceptions: &Path) -> Result<(), Str
         return Err(err.to_string());
     }
     if !src_json.exists() {
-        return Ok(());
+        return Ok(dest_name.to_string_lossy().into_owned());
     }
     if let Err(err) = tokio::fs::rename(&src_json, &dest_json).await {
         let _ = tokio::fs::rename(&dest_pdf, pdf).await;
         return Err(err.to_string());
     }
-    Ok(())
+    Ok(dest_name.to_string_lossy().into_owned())
 }
 
 /// New PDFs to OCR this pass, and the directory entries that stay seen.
@@ -1471,6 +1534,7 @@ async fn scan_intake(
     templates: &[template::Template],
     seen: &HashSet<PathBuf>,
     current: &mut HashSet<PathBuf>,
+    private_outbound: bool,
 ) {
     let active = template::select_templates(templates, &route.template_indexes);
     let Some(mut entries) = read_intake_dir(&route.intake).await else {
@@ -1479,6 +1543,13 @@ async fn scan_intake(
     let mut paths = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         paths.push(entry.path());
+    }
+    for path in &paths {
+        if is_pdf(path) {
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                documents::ensure_intake(name).await;
+            }
+        }
     }
     let (batch, next_seen) = select_intake_batch(&paths, seen, PDFS_PER_PASS);
     let waiting = paths
@@ -1508,6 +1579,7 @@ async fn scan_intake(
             &route.outbound,
             &route.exceptions,
             &active,
+            private_outbound,
         )
         .await;
     }
