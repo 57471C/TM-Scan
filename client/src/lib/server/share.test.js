@@ -233,6 +233,74 @@ test('approve stays in review when the FileHold document name is not ready', asy
   }
 });
 
+test('approve keeps a typed job-card part code that was not on the sidecar', async () => {
+  const root = await makeShare();
+  const outbound = path.join(root, 'processed');
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'Production_jobcard.json'),
+      `${JSON.stringify({
+        id: 'Production_jobcard',
+        name: 'Production Job Card',
+        fields: [{ name: 'job_number', required: true }],
+        output: { rename: '{job_number}.pdf' },
+        paths: { outbound },
+        filehold: {
+          folderPath: 'a Triple M/Scanned Files/Production',
+          schemaName: 'ScanProduction',
+          metadataFields: [
+            { name: 'Jobcard Number', value: '{job_number}' },
+            { name: 'Part Code', value: '{part_code}' }
+          ]
+        }
+      })}\n`
+    );
+    await putReview(
+      root,
+      '1_008.pdf',
+      sidecar({
+        template_id: 'Production_jobcard',
+        source_file: '1_008.pdf',
+        fields: { job_number: { value: null, confidence: 0 } },
+        filehold_error: 'Part code is not ready'
+      })
+    );
+    const now = new Date('2026-12-17T05:00:00.000Z');
+    await assert.rejects(
+      approveDocument({
+        root,
+        filename: '1_008.pdf',
+        user: admin,
+        edits: { job_number: '17975654', part_code: '   ', notes: 'ignore' },
+        now
+      }),
+      (error) => error instanceof ShareError && error.message === 'Part code is not ready'
+    );
+    const refused = JSON.parse(await readFile(path.join(root, 'review', '1_008.json'), 'utf8'));
+    assert.equal(refused.fields.part_code, undefined);
+    assert.equal(refused.fields.job_number.value, null);
+    assert.equal(refused.filehold_error, 'Part code is not ready');
+
+    const result = await approveDocument({
+      root,
+      filename: '1_008.pdf',
+      user: admin,
+      edits: { job_number: '17975654', part_code: '4AHTRA0980R', notes: 'ignore' },
+      now
+    });
+    assert.equal(result.filename, '17975654.pdf');
+    assert.equal(result.queued, true);
+    const saved = JSON.parse(await readFile(path.join(outbound, '17975654.json'), 'utf8'));
+    assert.equal(saved.fields.job_number.value, '17975654');
+    assert.equal(saved.fields.part_code.value, '4AHTRA0980R');
+    assert.equal(saved.fields.notes, undefined);
+    assert.equal(saved.filehold_error, undefined);
+    assert.equal(await readFile(path.join(outbound, '17975654.pdf'), 'utf8'), '%PDF-1.4\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('admin can approve a document that has no template without writing a csv', async () => {
   const root = await makeShare();
   try {

@@ -29,7 +29,7 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
   const documentName = archiveName.replace(/\.pdf$/i, '');
   if (!documentName) return { ok: false, configured: true, error: 'FileHold document name is not ready' };
   if (text(template?.id) === 'Production_jobcard' && !sidecarField(sidecar, 'part_code')) {
-    return { ok: false, configured: true, error: 'Part code is not ready' };
+    return { ok: false, configured: true, error: PART_CODE_NOT_READY };
   }
   return {
     ok: true,
@@ -88,6 +88,21 @@ export function fileHoldResult(status, body, token) {
   if (message) return message;
   if (Number.isInteger(status) && status >= 100 && status <= 599) return `FileHold upload failed (HTTP ${status})`;
   return 'FileHold upload failed';
+}
+
+/** Saved when a job card is approved before its part code is filled in. */
+export const PART_CODE_NOT_READY = 'Part code is not ready';
+
+/**
+ * Hide a stale part-code refusal once the review form has a part code.
+ * Other FileHold errors stay, including while the part code is still blank.
+ * @param {unknown} error
+ * @param {unknown} partCode
+ */
+export function reviewFileHoldError(error, partCode) {
+  const message = typeof error === 'string' ? error.trim() : '';
+  if (message === PART_CODE_NOT_READY && String(partCode ?? '').trim()) return '';
+  return message;
 }
 
 /** @param {string} value */

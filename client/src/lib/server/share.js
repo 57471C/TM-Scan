@@ -346,9 +346,11 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     throw new ShareError(`Template ${summary.template_id} was not found`);
   }
 
+  // The form also shows rename and FileHold placeholders, such as part_code,
+  // which are not entries in template.fields and are absent until first saved.
   const allowed = new Set([
     ...summary.fieldList.map((field) => field.name),
-    ...(template?.fields || []).map((field) => field.name)
+    ...reviewTemplateFields(template).map((field) => field.name)
   ]);
   const templateId = String(summary.template_id || '').toLowerCase();
   if (templateId === 'swp') {

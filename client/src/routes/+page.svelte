@@ -4,6 +4,7 @@
   import { onMount, tick } from 'svelte';
   import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import { applyLookupNames, isStaffLookupReview, isSwpReview, lookupPlan } from '$lib/swpApi.js';
+  import { reviewFileHoldError } from '$lib/filehold.js';
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
   import { cleanCapturedText } from '$lib/fieldCapture.js';
@@ -1004,7 +1005,15 @@
     typeof data.selected?.filehold_error === 'string'
       ? data.selected.filehold_error
       : '';
-  $: fileholdError = approveError || storedFileHoldError;
+  $: partCodeShown = Object.hasOwn(fieldDraft, 'part_code')
+    ? fieldDraft.part_code
+    : form?.action === 'approve' &&
+        form.filename === data.selected?.filename &&
+        form.values &&
+        Object.hasOwn(form.values, 'part_code')
+      ? form.values.part_code
+      : (data.selected?.fields || []).find((field) => field?.name === 'part_code')?.value;
+  $: fileholdError = reviewFileHoldError(approveError || storedFileHoldError, partCodeShown);
   $: selectedRetry = data.folder === 'processed' ? fileholdRetryStatus(data.selected) : { state: '', label: '', attempts: 0, cap: 5 };
   $: filteredDocuments = filterDocuments(data.documents || [], queueFilter, (doc) =>
     queueRowText(doc, {

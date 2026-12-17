@@ -3,7 +3,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { expandOutputValue, fileHoldResult, fileholdRequest, stickerFileDates } from './filehold.js';
+import { expandOutputValue, fileHoldResult, fileholdRequest, reviewFileHoldError, stickerFileDates } from './filehold.js';
 import { sendFileHoldDocument } from './server/filehold.js';
 
 const swp = {
@@ -273,6 +273,17 @@ test('production metadata omits Document Name, BatchNo, and an empty part code',
   );
   assert.equal(stock.documentName, '202612164AHTRA0980L');
   assert.equal(stock.metadata, '{"Jobcard Number":"","FileDate":"16-12-2026"}');
+});
+
+test('a typed part code clears the stale part-code banner', () => {
+  assert.equal(reviewFileHoldError('Part code is not ready', '4AHTRA0980R'), '');
+  assert.equal(reviewFileHoldError('  Part code is not ready  ', ' 4AHTRA0980R '), '');
+  assert.equal(reviewFileHoldError('Part code is not ready', ''), 'Part code is not ready');
+  assert.equal(reviewFileHoldError('Part code is not ready', '   '), 'Part code is not ready');
+  assert.equal(reviewFileHoldError('Part code is not ready', null), 'Part code is not ready');
+  assert.equal(reviewFileHoldError('FileHold upload was refused', '4AHTRA0980R'), 'FileHold upload was refused');
+  assert.equal(reviewFileHoldError('', '4AHTRA0980R'), '');
+  assert.equal(reviewFileHoldError(null, '4AHTRA0980R'), '');
 });
 
 test('the upload posts multipart fields and the API key header', async () => {
