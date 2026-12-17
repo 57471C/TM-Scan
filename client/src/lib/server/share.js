@@ -279,6 +279,25 @@ export async function loadWorkspace(root, folder, user) {
   );
   const listed = await Promise.all(
     FOLDERS.map(async (id) => {
+      const extras =
+        id === 'intake'
+          ? extraIntake
+          : id === 'review'
+            ? extraReview
+            : id === 'exceptions'
+              ? extraExceptions
+              : id === 'processed'
+                ? extraProcessed
+                : [];
+      // The open folder is the only one that reads sidecars. Other badges count
+      // PDF names, so a large drop does not make every folder change re-read it.
+      if (id !== folder && isAdmin(user)) {
+        const counted =
+          id === 'archive'
+            ? await countPdfNames(archiveDirectory(root), [])
+            : await countPdfNames(folderDirectory(root, id), extras);
+        return { id, missing: counted.missing, error: counted.error, count: counted.count, documents: [] };
+      }
       if (id === 'archive') {
         const dir = isAdmin(user) ? archiveDirectory(root) : null;
         const result = dir ? await listDirectory(dir) : { missing: true, error: null, documents: [] };
@@ -291,16 +310,6 @@ export async function loadWorkspace(root, folder, user) {
           documents: id === folder ? visible : []
         };
       }
-      const extras =
-        id === 'intake'
-          ? extraIntake
-          : id === 'review'
-            ? extraReview
-            : id === 'exceptions'
-              ? extraExceptions
-              : id === 'processed'
-                ? extraProcessed
-                : [];
       const result = await listDocuments(root, id, extras);
       const visible = result.documents
         .map((doc) => withTemplate(doc, templates))
@@ -1107,32 +1116,91 @@ async function listDocuments(root, folder, extraDirs = []) {
   return { missing, error, documents: primary.documents };
 }
 
-/** @param {string | null} dir */
-async function listDirectory(dir) {
-  if (!dir) return { missing: true, error: null, documents: [] };
+const PDF_READ_CONCURRENCY = 32;
+
+/**
+ * PDF names in one directory. Sidecars are not opened.
+ * @param {string | null} dir
+ */
+async function pdfNamesIn(dir) {
+  if (!dir) return { missing: true, error: null, names: [] };
   let names;
   try {
     names = await readdir(dir);
   } catch (error) {
-    if (error.code === 'ENOENT') return { missing: true, error: null, documents: [] };
+    if (error.code === 'ENOENT') return { missing: true, error: null, names: [] };
     if (error.code === 'EACCES' || error.code === 'EPERM') {
-      return { missing: false, error: 'not readable', documents: [] };
+      return { missing: false, error: 'not readable', names: [] };
     }
     throw error;
   }
+  return { missing: false, error: null, names: names.filter((name) => safePdfName(name)) };
+}
 
-  const pdfs = names
-    .filter((name) => safePdfName(name))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  const documents = [];
-  for (const filename of pdfs) {
-    const full = path.join(dir, filename);
-    const info = await realFileInside(full);
-    if (!info) continue;
-    const read = await readSidecar(sidecarPath(full));
-    documents.push(summarizeDocument(filename, read.sidecar, read.state));
+/**
+ * Unique PDF count for a share folder plus template folders.
+ * The same filename in two folders counts once, matching the open list.
+ * @param {string | null} primaryDir
+ * @param {string[]} extraDirs
+ */
+async function countPdfNames(primaryDir, extraDirs) {
+  /** @type {Set<string>} */
+  const seen = new Set();
+  let missing = true;
+  /** @type {string | null} */
+  let error = null;
+  const dirs = [primaryDir, ...(extraDirs || [])].filter((dir) => typeof dir === 'string' && dir);
+  for (const dir of dirs) {
+    const listed = await pdfNamesIn(dir);
+    if (!listed.missing) missing = false;
+    if (listed.error && !error) error = listed.error;
+    for (const name of listed.names) seen.add(name);
   }
-  return { missing: false, error: null, documents };
+  return { missing, error, count: seen.size };
+}
+
+/** @param {string | null} dir */
+async function listDirectory(dir) {
+  if (!dir) return { missing: true, error: null, documents: [] };
+  const listed = await pdfNamesIn(dir);
+  if (listed.missing || listed.error) return { missing: listed.missing, error: listed.error, documents: [] };
+  let realDir = '';
+  try {
+    realDir = await realpath(dir);
+  } catch {
+    realDir = '';
+  }
+  const pdfs = listed.names.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const rows = await mapLimited(pdfs, PDF_READ_CONCURRENCY, async (filename) => {
+    const full = path.join(dir, filename);
+    const info = realDir ? await fileInsideKnownDir(full, realDir) : await realFileInside(full);
+    if (!info) return null;
+    const read = await readSidecar(sidecarPath(full));
+    return summarizeDocument(filename, read.sidecar, read.state);
+  });
+  return { missing: false, error: null, documents: rows.filter((row) => row) };
+}
+
+/**
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T) => Promise<R>} mapper
+ */
+async function mapLimited(items, limit, mapper) {
+  /** @type {R[]} */
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Math.min(Math.max(limit, 1), items.length);
+  async function worker() {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await mapper(items[index]);
+    }
+  }
+  if (workers > 0) await Promise.all(Array.from({ length: workers }, () => worker()));
+  return results;
 }
 
 /**
@@ -1284,6 +1352,25 @@ async function removeFolderEntry(full, folderDir) {
   if (!info) return false;
   await unlink(resolved);
   return true;
+}
+
+/**
+ * A regular file whose real path stays in `realDir`. The directory is already resolved.
+ * @param {string} full
+ * @param {string} realDir
+ */
+async function fileInsideKnownDir(full, realDir) {
+  let linked;
+  try {
+    linked = await lstat(full);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  if (linked.isSymbolicLink() || !linked.isFile()) return null;
+  const real = await realpath(full);
+  if (path.dirname(real) !== realDir) return null;
+  return { path: real, size: linked.size };
 }
 
 /** Follow a file only when the real path is still the same directory entry. */

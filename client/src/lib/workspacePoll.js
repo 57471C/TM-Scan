@@ -14,3 +14,13 @@ export const WORKSPACE_POLL_FOLDERS = ['intake', 'review', 'exceptions'];
 export function pollsWorkspace(folder) {
   return WORKSPACE_POLL_FOLDERS.includes(folder);
 }
+
+/**
+ * The document poll waits while a folder change or edit is in progress.
+ * @param {{ authenticated?: boolean, folder?: string, navigating?: boolean, busy?: boolean, submitting?: boolean, dragging?: boolean }} state
+ */
+export function workspacePollPaused(state) {
+  if (!state || !state.authenticated) return true;
+  if (state.navigating || state.busy || state.submitting || state.dragging) return true;
+  return !pollsWorkspace(state.folder || '');
+}

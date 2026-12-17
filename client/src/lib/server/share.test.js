@@ -684,6 +684,37 @@ test('intake lists every template intake folder, including Production', async ()
   }
 });
 
+test('another folder counts intake names once while intake is not open', async () => {
+  const root = await makeShare();
+  const production = await mkdtemp(path.join(tmpdir(), 'tm-scan-production-count-'));
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'Production_jobcard.json'),
+      `${JSON.stringify({
+        id: 'Production_jobcard',
+        name: 'Production Job Card',
+        fields: [],
+        paths: { intake: production }
+      })}\n`
+    );
+    await writeFile(path.join(root, 'intake', 'waiting.pdf'), '%PDF-share\n');
+    await writeFile(path.join(production, 'waiting.pdf'), '%PDF-production\n');
+    await writeFile(path.join(production, '1_200.pdf'), '%PDF-drop\n');
+
+    const listed = await loadWorkspace(root, 'review', admin);
+    assert.equal(listed.folders.find((folder) => folder.id === 'intake').count, 2);
+    assert.deepEqual(listed.documents, []);
+
+    const intake = await loadWorkspace(root, 'intake', admin);
+    assert.deepEqual(intake.documents.map((doc) => doc.filename), ['1_200.pdf', 'waiting.pdf']);
+    const opened = await openPdf(root, 'intake', 'waiting.pdf', admin);
+    assert.equal(await readFile(opened.path, 'utf8'), '%PDF-share\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(production, { recursive: true, force: true });
+  }
+});
+
 test('assignTemplateDocument sets template and moves an exceptions pdf to review', async () => {
   const root = await makeShare();
   try {
