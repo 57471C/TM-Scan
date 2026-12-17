@@ -9,19 +9,24 @@ import {
   checkBaseUrl,
   docRequest,
   echoSetting,
+  canUsePartLookup,
   canUseStaffLookup,
+  isPartLookupReview,
   isStaffLookupReview,
   isSwpReview,
   applyLookupNames,
+  boltBagRequest,
   lookupPlan,
   normalizeSwpConfig,
+  parseBoltBagDescription,
   parseDocPayload,
   parseStaffPayload,
+  partLookupPlan,
   publicSwpConfig,
   redactSecret,
   staffRequest
 } from '../swpApi.js';
-import { echoSwpField, loadSwpSettings, lookupSwpValue, saveSwpConfig } from './swpApi.js';
+import { echoSwpField, loadSwpSettings, lookupPartDescription, lookupSwpValue, saveSwpConfig } from './swpApi.js';
 
 const TOKEN = 'swp-token-9f3a';
 
@@ -220,6 +225,68 @@ test('a review lookup posts to Vision and returns names without the token', asyn
     });
     assert.deepEqual(refused, { ok: false, error: 'Lookup failed' });
     assert.equal(JSON.stringify(refused).includes(TOKEN), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a job-card part lookup reads the description for that part code', async () => {
+  const payload = {
+    status: 'ok',
+    data: {
+      '4AHTRA0980L': {
+        des: 'HB TR ang 980[1021.8]6.36 L',
+        parts: [{ ic: '40AHTRA0980', qty: 350, des: 'HB TR ang' }]
+      }
+    }
+  };
+  assert.equal(parseBoltBagDescription(payload, '4ahtra0980l'), 'HB TR ang 980[1021.8]6.36 L');
+  assert.equal(parseBoltBagDescription(payload, '40AHTRA0980'), 'HB TR ang');
+  assert.equal(parseBoltBagDescription(payload, '4AHTRA0980R'), null);
+  assert.equal(parseBoltBagDescription({ status: 'error', data: payload.data }, '4AHTRA0980L'), null);
+  assert.deepEqual(partLookupPlan('17975654', '4AHTRA0980L'), {
+    call: true,
+    invalid: false,
+    jobNumber: '17975654',
+    partCode: '4AHTRA0980L'
+  });
+  assert.equal(partLookupPlan('17975654', '   ').call, false);
+  assert.equal(partLookupPlan('17975654', '   ').invalid, false);
+  assert.equal(partLookupPlan('12', '4AHTRA0980L').invalid, true);
+  assert.equal(isPartLookupReview('review', 'Production_jobcard'), true);
+  assert.equal(isPartLookupReview('review', 'AccountsAP'), false);
+  assert.equal(isPartLookupReview('processed', 'Production_jobcard'), false);
+  assert.equal(isSwpReview('review', 'swp'), true);
+  assert.equal(canUsePartLookup({ templates: ['*'] }), true);
+  assert.equal(canUsePartLookup({ templates: ['Production'] }), true);
+  assert.equal(canUsePartLookup({ templates: ['Accounts'] }), false);
+  assert.equal(canUsePartLookup({ templates: ['swp'] }), false);
+  const request = boltBagRequest({ baseUrl: SWP_API_DEFAULTS.baseUrl, token: TOKEN }, '17975654');
+  assert.equal(request.url, `${SWP_API_DEFAULTS.baseUrl}/GetBoltBagParts`);
+  assert.equal(request.body, JSON.stringify({ JobcardNumber: '17975654' }));
+  assert.equal(request.url.includes(TOKEN), false);
+
+  const { dir, file } = await tempFile();
+  try {
+    await saveSwpConfig({ ...SWP_API_DEFAULTS, token: TOKEN }, file, {});
+    /** @type {{ url: string, init: RequestInit }[]} */
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url: String(url), init });
+      const body = JSON.parse(String(init.body));
+      if (body.JobcardNumber !== '17975654') return { status: 500, json: async () => ({ status: 'error' }) };
+      return { status: 200, json: async () => payload };
+    };
+    const found = await lookupPartDescription('17975654', '4AHTRA0980L', { file, env: {}, fetchImpl });
+    assert.deepEqual(found, { ok: true, part_description: 'HB TR ang 980[1021.8]6.36 L' });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.headers['x-api-key'], TOKEN);
+    assert.equal(JSON.stringify(found).includes(TOKEN), false);
+    const missed = await lookupPartDescription('17975654', '4AHTRA0980R', { file, env: {}, fetchImpl });
+    assert.deepEqual(missed, { ok: false, error: 'Lookup failed' });
+    const accounts = await lookupPartDescription('12', '4AHTRA0980L', { file, env: {}, fetchImpl });
+    assert.deepEqual(accounts, { ok: false, error: 'Lookup failed' });
+    assert.equal(calls.length, 2);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -285,7 +285,12 @@ test('approve keeps a typed job-card part code that was not on the sidecar', asy
       root,
       filename: '1_008.pdf',
       user: admin,
-      edits: { job_number: '17975654', part_code: '4AHTRA0980R', notes: 'ignore' },
+      edits: {
+        job_number: '17975654',
+        part_code: '4AHTRA0980R',
+        part_description: 'HB TR ang 980 R',
+        notes: 'ignore'
+      },
       now
     });
     assert.equal(result.filename, '17975654.pdf');
@@ -293,6 +298,7 @@ test('approve keeps a typed job-card part code that was not on the sidecar', asy
     const saved = JSON.parse(await readFile(path.join(outbound, '17975654.json'), 'utf8'));
     assert.equal(saved.fields.job_number.value, '17975654');
     assert.equal(saved.fields.part_code.value, '4AHTRA0980R');
+    assert.equal(saved.fields.part_description.value, 'HB TR ang 980 R');
     assert.equal(saved.fields.notes, undefined);
     assert.equal(saved.filehold_error, undefined);
     assert.equal(await readFile(path.join(outbound, '17975654.pdf'), 'utf8'), '%PDF-1.4\n');

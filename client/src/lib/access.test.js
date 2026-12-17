@@ -43,6 +43,9 @@ test('an SWP sticker date is labeled File Date', () => {
   assert.equal(fieldLabel('SWP', 'swpd'), 'File Date');
   assert.equal(fieldLabel('swp', 'staff_id'), 'staff_id');
   assert.equal(fieldLabel('AccountsAP', 'swpd'), 'swpd');
+  assert.equal(fieldLabel('Production_jobcard', 'part_description'), 'Description');
+  assert.equal(fieldLabel('Production_stock', 'part_description'), 'part_description');
+  assert.equal(fieldLabel('AccountsAP', 'part_description'), 'part_description');
 });
 
 test('SWP API values stay in the review form and keep the sidecar text', () => {
@@ -128,7 +131,33 @@ test('a matched template shows every defined field when the sidecar omits one', 
   );
   assert.deepEqual(
     reviewFormFields('Production_jobcard', shown).map((field) => field.name),
-    ['job_number', 'part_code']
+    ['job_number', 'part_code', 'part_description']
+  );
+  assert.equal(
+    reviewFormFields('Production_jobcard', [
+      { name: 'job_number', value: '17975654' },
+      { name: 'part_code', value: '4AHTRA0980L' },
+      { name: 'part_description', value: 'HB TR ang 980 L' }
+    ]).find((field) => field.name === 'part_description').value,
+    'HB TR ang 980 L'
+  );
+  assert.deepEqual(
+    reviewFormFields('Production_stock', [{ name: 'part_code', value: '4AHTRA0980L' }]).map((field) => field.name),
+    ['part_code']
+  );
+  assert.deepEqual(
+    reviewFormFields('AccountsAP', [
+      { name: 'vendor', value: 'Coles' },
+      { name: 'part_code', value: '4AHTRA0980L' }
+    ]).map((field) => field.name),
+    ['vendor', 'part_code']
+  );
+  assert.deepEqual(
+    reviewFormFields('swp', [
+      { name: 'doc_id', value: '469' },
+      { name: 'part_code', value: '4AHTRA0980L' }
+    ]).map((field) => field.name),
+    ['doc_id', 'DocName', 'part_code', 'EmployeeName', 'WorkArea']
   );
 
   const stock = parseTemplate({

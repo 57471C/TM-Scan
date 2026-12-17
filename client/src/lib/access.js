@@ -94,7 +94,9 @@ export function userCanSeeTemplate(user, template) {
  * @param {unknown} name
  */
 export function fieldLabel(templateId, name) {
-  if (String(templateId || '').trim().toLowerCase() === 'swp' && name === 'swpd') return 'File Date';
+  const id = String(templateId || '').trim().toLowerCase();
+  if (id === 'swp' && name === 'swpd') return 'File Date';
+  if (id === 'production_jobcard' && name === 'part_description') return 'Description';
   return typeof name === 'string' ? name : '';
 }
 
@@ -103,6 +105,9 @@ export const SWP_API_FIELDS = ['DocName', 'EmployeeName', 'WorkArea'];
 
 /** Staff lookup values on a training plan. DocName is not one of them. */
 export const HR_API_FIELDS = ['EmployeeName', 'WorkArea'];
+
+/** Vision description stored beside a Production job card part code. */
+export const JOBCARD_API_FIELDS = ['part_description'];
 
 /**
  * SWP review fields, with DocName after doc_id and EmployeeName and WorkArea after staff_id.
@@ -115,6 +120,9 @@ export function reviewFormFields(templateId, fields) {
   const list = Array.isArray(fields) ? fields.filter((field) => field && typeof field.name === 'string') : [];
   const id = String(templateId || '').trim().toLowerCase();
   if (id === 'hr-trainingplan') return placeApiFields(list, HR_API_FIELDS, { staff_id: HR_API_FIELDS });
+  if (id === 'production_jobcard') {
+    return placeApiFields(list, JOBCARD_API_FIELDS, { part_code: JOBCARD_API_FIELDS });
+  }
   if (id !== 'swp') return list;
   /** @type {Map<string, (typeof list)[number]>} */
   const api = new Map();

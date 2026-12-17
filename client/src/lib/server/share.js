@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   FOLDERS,
   HR_API_FIELDS,
+  JOBCARD_API_FIELDS,
   SWP_API_FIELDS,
   applyFieldEdits,
   canSeeDocument,
@@ -375,6 +376,8 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     for (const name of SWP_API_FIELDS) allowed.add(name);
   } else if (templateId === 'hr-trainingplan') {
     for (const name of HR_API_FIELDS) allowed.add(name);
+  } else if (templateId === 'production_jobcard') {
+    for (const name of JOBCARD_API_FIELDS) allowed.add(name);
   }
   /** @type {Record<string, string>} */
   const cleanEdits = {};

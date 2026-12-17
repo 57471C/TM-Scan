@@ -148,14 +148,24 @@ pub(crate) async fn enrich_staff_sidecar(sidecar: &mut ReviewSidecar) {
 
 const BOLT_BAG_ENDPOINT: &str = "GetBoltBagParts";
 
-/// Part code for a production job card. It comes only from GetBoltBagParts.
-/// A failed lookup leaves `part_code` empty and keeps the card in review.
+/// Part details for a production job card, from GetBoltBagParts.
+///
+/// The request is the job number. A part code already on the sidecar, from OCR
+/// or a saved edit, is kept. The lookup stores that code's description.
+/// When the sidecar has no part code, the data-object key is stored as
+/// `part_code` and its `des` as `part_description`. A failed lookup leaves a
+/// missing code empty and keeps the card in review.
 pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
     if sidecar.template_id.as_deref() != Some("Production_jobcard") {
         return;
     }
-    template::apply_part_code(sidecar, None);
-    let Some(job_number) = sidecar_value(sidecar, "job_number").filter(|value| is_job_number(value))
+    let existing = sidecar_value(sidecar, "part_code").filter(|value| usable_part_code(value));
+    if existing.is_none() {
+        template::apply_part_code(sidecar, None);
+    }
+    template::apply_part_description(sidecar, None);
+    let Some(job_number) =
+        sidecar_value(sidecar, "job_number").filter(|value| is_job_number(value))
     else {
         return;
     };
@@ -176,10 +186,34 @@ pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
             let snippet = response_snippet(&raw, &config.token);
             tracing::info!("GetBoltBagParts response: {snippet}");
             match serde_json::from_str::<Value>(&raw) {
-                Ok(payload) => match parse_bolt_bag_part_code(&payload) {
-                    Some(code) => template::apply_part_code(sidecar, Some(&code)),
-                    None => tracing::warn!("Production part lookup returned nothing usable"),
-                },
+                Ok(payload) => {
+                    if let Some(code) = existing {
+                        match description_for_part_code(&payload, &code) {
+                            Some(description) => {
+                                template::apply_part_description(sidecar, Some(&description))
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "Production part lookup returned nothing for the part code"
+                                )
+                            }
+                        }
+                    } else {
+                        match parse_bolt_bag_part_code(&payload) {
+                            Some(code) => {
+                                template::apply_part_code(sidecar, Some(&code));
+                                if let Some(description) =
+                                    description_for_part_code(&payload, &code)
+                                {
+                                    template::apply_part_description(sidecar, Some(&description));
+                                }
+                            }
+                            None => {
+                                tracing::warn!("Production part lookup returned nothing usable")
+                            }
+                        }
+                    }
+                }
                 Err(_) => tracing::warn!("Production part lookup returned an unreadable response"),
             }
         }
@@ -242,7 +276,13 @@ fn usable_part_code(value: &str) -> bool {
 }
 
 fn named_part_code(map: &Map<String, Value>) -> Option<String> {
-    for name in ["PartCode", "partCode", "PartNumber", "part_number", "Part Code"] {
+    for name in [
+        "PartCode",
+        "partCode",
+        "PartNumber",
+        "part_number",
+        "Part Code",
+    ] {
         if let Some(value) = map.get(name).and_then(Value::as_str) {
             let text = value.trim();
             if usable_part_code(text) {
@@ -251,6 +291,67 @@ fn named_part_code(map: &Map<String, Value>) -> Option<String> {
         }
     }
     None
+}
+
+/// Description for one part code inside a GetBoltBagParts payload.
+/// The kit key's `des` wins. A component `ic` is used when the code is that item.
+pub(crate) fn description_for_part_code(payload: &Value, part_code: &str) -> Option<String> {
+    let wanted = part_code.trim();
+    if !usable_part_code(wanted) {
+        return None;
+    }
+    let obj = payload.as_object()?;
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        if !status.eq_ignore_ascii_case("ok") {
+            return None;
+        }
+    }
+    let data = obj.get("data").unwrap_or(payload);
+    let map = data.as_object()?;
+    for (key, value) in map {
+        if key.eq_ignore_ascii_case(wanted) {
+            if let Some(description) = value_description(value) {
+                return Some(description);
+            }
+        }
+    }
+    for value in map.values() {
+        let Some(parts) = value
+            .as_object()
+            .and_then(|record| record.get("parts"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for part in parts {
+            let Some(record) = part.as_object() else {
+                continue;
+            };
+            let ic = record
+                .get("ic")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if ic.eq_ignore_ascii_case(wanted) {
+                if let Some(description) = record
+                    .get("des")
+                    .and_then(Value::as_str)
+                    .and_then(clean_api_text)
+                {
+                    return Some(description);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn value_description(value: &Value) -> Option<String> {
+    value
+        .as_object()
+        .and_then(|record| record.get("des"))
+        .and_then(Value::as_str)
+        .and_then(clean_api_text)
 }
 
 fn sidecar_value(sidecar: &ReviewSidecar, name: &str) -> Option<String> {
@@ -836,6 +937,15 @@ mod tests {
             parse_bolt_bag_part_code(&payload).as_deref(),
             Some("4AHTRA0980L")
         );
+        assert_eq!(
+            description_for_part_code(&payload, "4AHTRA0980L").as_deref(),
+            Some("HB TR ang 980[1021.8]6.36 L")
+        );
+        assert_eq!(
+            description_for_part_code(&payload, "40ahtra0980").as_deref(),
+            Some("HB TR ang")
+        );
+        assert_eq!(description_for_part_code(&payload, "4AHTRA0980R"), None);
         let empty = serde_json::json!({"status": "ok", "data": {}});
         assert_eq!(parse_bolt_bag_part_code(&empty), None);
         let failed = serde_json::json!({"status": "error", "data": {"4AHTRA0980L": {}}});

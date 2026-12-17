@@ -5,12 +5,15 @@ import {
   SWP_API_DEFAULTS,
   SwpConfigError,
   applyEnvToken,
+  boltBagRequest,
   docRequest,
   echoSetting,
   lookupKey,
+  parseBoltBagDescription,
   parseDocPayload,
   parseStaffPayload,
   parseStoredSwpConfig,
+  partLookupPlan,
   publicSwpConfig,
   normalizeSwpConfig,
   staffRequest
@@ -182,6 +185,53 @@ export async function lookupSwpValue(field, value, options = {}) {
   const parsed = parseStaffPayload(payload);
   if (!parsed.ok) return failed;
   return { ok: true, EmployeeName: parsed.employeeName, WorkArea: parsed.workArea };
+}
+
+/**
+ * Look up a Production job-card part code through GetBoltBagParts.
+ * The token stays on the server. A failure is a fixed message with no response body.
+ * @param {unknown} jobNumber
+ * @param {unknown} partCode
+ * @param {{ file?: string, env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch }} [options]
+ */
+export async function lookupPartDescription(jobNumber, partCode, options = {}) {
+  const failed = { ok: false, error: 'Lookup failed' };
+  const plan = partLookupPlan(jobNumber, partCode);
+  if (!plan.call) return failed;
+  const file = options.file || swpApiFilePath();
+  const env = options.env || process.env;
+  const fetchImpl = options.fetchImpl || fetch;
+  let config;
+  try {
+    config = applyEnvToken(await readStored(file), env);
+  } catch {
+    return failed;
+  }
+  if (!config.token) return failed;
+  const request = boltBagRequest(config, plan.jobNumber);
+  if (request.url.includes(config.token) || request.body.includes(config.token)) return failed;
+  let response;
+  try {
+    response = await fetchImpl(request.url, {
+      method: 'POST',
+      headers: request.headers,
+      body: request.body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch {
+    return failed;
+  }
+  if (!response || response.status !== 200) return failed;
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return failed;
+  }
+  const description = parseBoltBagDescription(payload, plan.partCode);
+  if (!description || description.includes(config.token)) return failed;
+  return { ok: true, part_description: description };
 }
 
 export function saveSwpConfig(input, file = swpApiFilePath(), env = process.env) {

@@ -281,7 +281,9 @@ test('a typed part code clears the stale part-code banner', () => {
   assert.equal(reviewFileHoldError('Part code is not ready', ''), 'Part code is not ready');
   assert.equal(reviewFileHoldError('Part code is not ready', '   '), 'Part code is not ready');
   assert.equal(reviewFileHoldError('Part code is not ready', null), 'Part code is not ready');
-  assert.equal(reviewFileHoldError('FileHold upload was refused', '4AHTRA0980R'), 'FileHold upload was refused');
+  assert.equal(reviewFileHoldError('Part code is not ready', '', 'HB TR ang 980 L'), '');
+  assert.equal(reviewFileHoldError('Part code is not ready', '   ', '  '), 'Part code is not ready');
+  assert.equal(reviewFileHoldError('FileHold upload was refused', '4AHTRA0980R', 'HB TR ang'), 'FileHold upload was refused');
   assert.equal(reviewFileHoldError('', '4AHTRA0980R'), '');
   assert.equal(reviewFileHoldError(null, '4AHTRA0980R'), '');
 });

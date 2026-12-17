@@ -1371,6 +1371,27 @@ fn is_quantity_or_ordinal(token: &str) -> bool {
     )
 }
 
+/// Part description from GetBoltBagParts. It is a note: status and confidence stay put.
+pub(crate) fn apply_part_description(sidecar: &mut ReviewSidecar, description: Option<&str>) {
+    let status = sidecar.status.clone();
+    let confidence = sidecar.overall_confidence;
+    if let Some(text) = description.and_then(clean_part_description) {
+        put_note_field(sidecar, "part_description", text);
+    } else {
+        sidecar.fields.remove("part_description");
+    }
+    sidecar.status = status;
+    sidecar.overall_confidence = confidence;
+}
+
+fn clean_part_description(value: &str) -> Option<String> {
+    let text = value.trim();
+    if text.is_empty() || text.chars().count() > 200 || text.chars().any(|ch| ch.is_control()) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 /// Part code from GetBoltBagParts. The value is required on a job card, so a
 /// missing code changes `matched` to `matched_incomplete`. Confidence stays put.
 pub(crate) fn apply_part_code(sidecar: &mut ReviewSidecar, part_code: Option<&str>) {
@@ -3791,6 +3812,18 @@ mod tests {
             coded.fields["part_code"].value.as_deref(),
             Some("4AHTRA0980L")
         );
+        assert_eq!(coded.overall_confidence, sidecar.overall_confidence);
+        let coded_status = coded.status.clone();
+        apply_part_description(&mut coded, Some("  HB TR ang 980[1021.8]6.36 L  "));
+        assert_eq!(
+            coded.fields["part_description"].value.as_deref(),
+            Some("HB TR ang 980[1021.8]6.36 L")
+        );
+        assert_eq!(coded.status, coded_status);
+        assert_eq!(coded.overall_confidence, sidecar.overall_confidence);
+        apply_part_description(&mut coded, Some(" \n "));
+        assert!(!coded.fields.contains_key("part_description"));
+        assert_eq!(coded.status, coded_status);
         assert_eq!(coded.overall_confidence, sidecar.overall_confidence);
 
         assert_eq!(

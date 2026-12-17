@@ -3,7 +3,7 @@
   import { afterNavigate, beforeNavigate, goto, invalidateAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
   import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
-  import { applyLookupNames, isStaffLookupReview, isSwpReview, lookupPlan } from '$lib/swpApi.js';
+  import { applyLookupNames, isPartLookupReview, isStaffLookupReview, isSwpReview, lookupPlan, partLookupPlan } from '$lib/swpApi.js';
   import { reviewFileHoldError } from '$lib/filehold.js';
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
@@ -142,7 +142,7 @@
   let activeField = '';
   let hoveredField = '';
   let lastSelectedDoc = '';
-  /** Edited values for the open document. Reset when the selection changes. Never filled by a page-load lookup. */
+  /** Edited values for the open document. Reset when the selection changes. SWP names stay empty until the id changes. */
   /** @type {Record<string, string>} */
   let fieldDraft = {};
   /** Value in the input when it received focus, so an unchanged blur does not call the API. */
@@ -150,6 +150,8 @@
   let focusSnapshot = {};
   /** @type {Record<string, string>} */
   let lookupError = {};
+  /** Quiet note for a Production part-code lookup. It does not block approve. */
+  let partLookupNote = '';
   /** @type {Record<string, boolean>} */
   let lookupBusy = {};
   /** @type {Record<string, number>} */
@@ -290,8 +292,29 @@
   function apiReadOnly(name) {
     const templateId = data.selected?.template_id;
     if (isSwpReview(data.folder, templateId)) return SWP_API_FIELDS.includes(name);
+    if (isPartLookupReview(data.folder, templateId)) return name === 'part_description';
     if (isStaffLookupReview(data.folder, templateId)) return HR_API_FIELDS.includes(name);
     return false;
+  }
+
+  /**
+   * Draft, failed-approve form value, then the sidecar.
+   * @param {string} name
+   * @param {Record<string, string>} [draft]
+   * @param {{ filename?: string, fields?: { name?: string, value?: unknown }[] } | null | undefined} [selected]
+   * @param {{ action?: string, filename?: string, values?: Record<string, unknown> } | null | undefined} [actionForm]
+   */
+  function liveField(name, draft = fieldDraft, selected = data.selected, actionForm = form) {
+    if (draft && Object.hasOwn(draft, name)) return draft[name];
+    if (
+      actionForm?.action === 'approve' &&
+      actionForm.filename === selected?.filename &&
+      actionForm.values &&
+      Object.hasOwn(actionForm.values, name)
+    ) {
+      return actionForm.values[name];
+    }
+    return (selected?.fields || []).find((field) => field?.name === name)?.value;
   }
 
   /** @param {string} name @param {string} value */
@@ -345,6 +368,7 @@
     activeField = name;
     tick().then(() => focusFieldInput(name));
     if (name === 'doc_id' || name === 'staff_id') void lookupEditedField(name, value);
+    if (name === 'part_code') void lookupPartCode(liveField('job_number'), value);
   }
 
   /** @param {CustomEvent<{ text?: string }>} event */
@@ -446,6 +470,76 @@
       if (stillCurrent()) {
         const busy = { ...lookupBusy };
         delete busy[name];
+        lookupBusy = busy;
+      }
+    }
+  }
+
+  /**
+   * Look up the description for a Production job-card part code.
+   * An empty code clears the description. A failed lookup clears it too.
+   * @param {unknown} jobNumber
+   * @param {unknown} partCode
+   * @param {{ quietInvalid?: boolean, epoch?: number }} [options]
+   */
+  async function lookupPartCode(jobNumber, partCode, options = {}) {
+    const templateId = data.selected?.template_id;
+    if (!isPartLookupReview(data.folder, templateId)) return;
+    const epoch = options.epoch ?? selectionEpoch;
+    const plan = partLookupPlan(jobNumber, partCode);
+    if (!plan.call) {
+      if (!String(partCode ?? '').trim()) {
+        partLookupNote = '';
+        fieldDraft = { ...fieldDraft, part_description: '' };
+        return;
+      }
+      if (plan.invalid) {
+        fieldDraft = { ...fieldDraft, part_description: '' };
+        if (!options.quietInvalid) partLookupNote = 'Lookup failed';
+      }
+      return;
+    }
+    const seq = (lookupSeq.part_code || 0) + 1;
+    lookupSeq = { ...lookupSeq, part_code: seq };
+    partLookupNote = '';
+    lookupBusy = { ...lookupBusy, part_code: true };
+    const stillCurrent = () => epoch === selectionEpoch && lookupSeq.part_code === seq;
+    try {
+      const response = await fetch('/api/part-lookup', {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ job_number: plan.jobNumber, part_code: plan.partCode })
+      });
+      if (!stillCurrent()) return;
+      /** @type {unknown} */
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+      }
+      if (!stillCurrent()) return;
+      const description =
+        payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? String(/** @type {Record<string, unknown>} */ (payload).part_description ?? '').trim()
+          : '';
+      if (!response.ok || !payload || typeof payload !== 'object' || payload.ok !== true || !description) {
+        partLookupNote = 'Lookup failed';
+        fieldDraft = { ...fieldDraft, part_description: '' };
+        return;
+      }
+      fieldDraft = { ...fieldDraft, part_description: description };
+      partLookupNote = '';
+    } catch {
+      if (stillCurrent()) {
+        partLookupNote = 'Lookup failed';
+        fieldDraft = { ...fieldDraft, part_description: '' };
+      }
+    } finally {
+      if (stillCurrent()) {
+        const busy = { ...lookupBusy };
+        delete busy.part_code;
         lookupBusy = busy;
       }
     }
@@ -1049,15 +1143,9 @@
     typeof data.selected?.filehold_error === 'string'
       ? data.selected.filehold_error
       : '';
-  $: partCodeShown = Object.hasOwn(fieldDraft, 'part_code')
-    ? fieldDraft.part_code
-    : form?.action === 'approve' &&
-        form.filename === data.selected?.filename &&
-        form.values &&
-        Object.hasOwn(form.values, 'part_code')
-      ? form.values.part_code
-      : (data.selected?.fields || []).find((field) => field?.name === 'part_code')?.value;
-  $: fileholdError = reviewFileHoldError(approveError || storedFileHoldError, partCodeShown);
+  $: partCodeShown = liveField('part_code', fieldDraft, data.selected, form);
+  $: partDescriptionShown = liveField('part_description', fieldDraft, data.selected, form);
+  $: fileholdError = reviewFileHoldError(approveError || storedFileHoldError, partCodeShown, partDescriptionShown);
   $: selectedRetry = data.folder === 'processed' ? fileholdRetryStatus(data.selected) : { state: '', label: '', attempts: 0, cap: 5 };
   $: filteredDocuments = filterDocuments(data.documents || [], queueFilter, (doc) =>
     queueRowText(doc, {
@@ -1129,9 +1217,18 @@
     fieldDraft = {};
     focusSnapshot = {};
     lookupError = {};
+    partLookupNote = '';
     lookupBusy = {};
     lookupSeq = {};
     selectionEpoch += 1;
+    if (isPartLookupReview(data.folder, data.selected?.template_id)) {
+      const code = (data.selected?.fields || []).find((field) => field?.name === 'part_code')?.value;
+      const job = (data.selected?.fields || []).find((field) => field?.name === 'job_number')?.value;
+      const description = (data.selected?.fields || []).find((field) => field?.name === 'part_description')?.value;
+      if (String(code ?? '').trim() && !String(description ?? '').trim()) {
+        void lookupPartCode(job, code, { quietInvalid: true, epoch: selectionEpoch });
+      }
+    }
     if (selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
     if (layoutReady && data.selected?.filename && typeof CSS !== 'undefined') {
       const targetName = data.selected.filename;
@@ -2026,6 +2123,7 @@
                                 dir="auto"
                                 maxlength="255"
                                 aria-readonly="true"
+                                data-part-description={field.name === 'part_description' ? currentValue : undefined}
                                 class="motion-surface min-w-0 flex-1 cursor-default rounded-md border px-2.5 py-1 font-mono text-sm leading-6 tabular-nums outline-none {flag?.kind === 'lookup'
                                   ? 'border-rose-400/80 bg-rose-50/40 text-zinc-700 dark:border-rose-700/80 dark:bg-rose-950/20 dark:text-zinc-300'
                                   : 'border-zinc-200 bg-zinc-50 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-300'}"
@@ -2061,6 +2159,12 @@
                                   if (activeField === field.name) activeField = '';
                                   if (field.name === 'doc_id' || field.name === 'staff_id') {
                                     void lookupEditedField(field.name, value);
+                                  }
+                                  if (field.name === 'part_code') {
+                                    const before = Object.hasOwn(focusSnapshot, 'part_code') ? focusSnapshot.part_code : '';
+                                    if (String(before).trim() !== String(value ?? '').trim()) {
+                                      void lookupPartCode(liveField('job_number'), value);
+                                    }
                                   }
                                 }}
                               />
@@ -2112,6 +2216,8 @@
                             </span>
                           {:else if lookupError[field.name]}
                             <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status">{lookupError[field.name]}</span>
+                          {:else if field.name === 'part_code' && partLookupNote}
+                            <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status" data-part-lookup>{partLookupNote}</span>
                           {/if}
                           {#if captureError && captureField === field.name}
                             <span class="mt-1 block text-xs text-amber-800 dark:text-amber-200" role="status" data-capture-error>{captureError}</span>

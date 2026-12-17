@@ -1,8 +1,16 @@
+import { templateGrantCovers } from './access.js';
+
 export const SWP_API_DEFAULTS = {
   baseUrl: 'https://apps.tmhpl.com.au/triplem.web/VisionAppApi',
   docEndpoint: 'GetSWPDocName',
   staffEndpoint: 'ListEmployeeDetail'
 };
+
+/** Vision endpoint that returns bolt-bag part details for a job number. */
+export const BOLT_BAG_ENDPOINT = 'GetBoltBagParts';
+
+const PART_CODE = /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_-]{2,40}$/;
+const JOB_NUMBER = /^\d{6,8}$/;
 
 const ENDPOINT_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
 const LOOKUP_KEY = /^[A-Za-z0-9_-]{1,32}$/;
@@ -38,6 +46,34 @@ export function canUseStaffLookup(user) {
   if (!user || !Array.isArray(user.templates)) return false;
   if (user.templates.includes('*')) return true;
   return user.templates.some((id) => STAFF_LOOKUP_GRANTS.has(String(id).trim().toLowerCase()));
+}
+
+/** Part lookup runs only for a Production job card open in review. */
+export function isPartLookupReview(folder, templateId) {
+  return folder === 'review' && String(templateId || '').trim().toLowerCase() === 'production_jobcard';
+}
+
+/** Admins and a Production grant may call GetBoltBagParts. Accounts and SWP stay out. */
+export function canUsePartLookup(user) {
+  if (!user || !Array.isArray(user.templates)) return false;
+  if (user.templates.includes('*')) return true;
+  return user.templates.some((grant) => templateGrantCovers(grant, 'Production_jobcard'));
+}
+
+/**
+ * Call GetBoltBagParts only for a usable job number and part code.
+ * An empty part code does not call and is not an error.
+ * @param {unknown} jobNumber
+ * @param {unknown} partCode
+ */
+export function partLookupPlan(jobNumber, partCode) {
+  const next = String(partCode ?? '').trim();
+  if (!next) return { call: false, invalid: false, jobNumber: '', partCode: '' };
+  const job = String(jobNumber ?? '').trim();
+  if (!PART_CODE.test(next) || !JOB_NUMBER.test(job)) {
+    return { call: false, invalid: true, jobNumber: '', partCode: '' };
+  }
+  return { call: true, invalid: false, jobNumber: job, partCode: next };
 }
 
 /**
@@ -223,6 +259,15 @@ export function staffRequest(config, employeeNumber) {
 }
 
 /**
+ * POST {base}/GetBoltBagParts with JSON {JobcardNumber} and X-API-Key.
+ * @param {{ baseUrl: string, token: string }} config
+ * @param {string} jobNumber
+ */
+export function boltBagRequest(config, jobNumber) {
+  return postRequest(config.baseUrl, BOLT_BAG_ENDPOINT, config.token, { JobcardNumber: jobNumber });
+}
+
+/**
  * @param {string} baseUrl
  * @param {string} endpoint
  * @param {string} token
@@ -267,6 +312,40 @@ export function parseDocPayload(payload) {
   const swpName = cleanLabel(data.SWPName);
   if (!swpName) return { ok: false, error: 'SWP lookup returned no name' };
   return { ok: true, swpName };
+}
+
+/**
+ * Description for one part code in a GetBoltBagParts body.
+ * The kit key's `des` wins. A component `ic` matches when the code is that item.
+ * @param {unknown} payload
+ * @param {unknown} partCode
+ * @returns {string | null}
+ */
+export function parseBoltBagDescription(payload, partCode) {
+  const wanted = String(partCode ?? '').trim();
+  if (!PART_CODE.test(wanted)) return null;
+  const data = okData(payload);
+  if (!data) return null;
+  const wantedLower = wanted.toLowerCase();
+  for (const [key, value] of Object.entries(data)) {
+    if (key.toLowerCase() !== wantedLower || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const description = cleanLabel(/** @type {Record<string, unknown>} */ (value).des);
+    if (description) return description;
+  }
+  for (const value of Object.values(data)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const parts = /** @type {Record<string, unknown>} */ (value).parts;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
+      const record = /** @type {Record<string, unknown>} */ (part);
+      const ic = typeof record.ic === 'string' ? record.ic.trim() : '';
+      if (ic.toLowerCase() !== wantedLower) continue;
+      const description = cleanLabel(record.des);
+      if (description) return description;
+    }
+  }
+  return null;
 }
 
 /** @param {unknown} payload */
