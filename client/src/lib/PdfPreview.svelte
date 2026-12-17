@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher, onMount, tick } from 'svelte';
-  import { matchBoxes, matchOcrBoxes, placeholderBox, whenTextLayerRendered } from '$lib/highlight.js';
+  import { marqueeToPixels, ocrImageSize, textInMarquee, wordsInMarquee } from '$lib/fieldCapture.js';
+  import { matchBoxes, matchOcrBoxes, placeholderBox, textLayerBoxes, whenTextLayerRendered } from '$lib/highlight.js';
   import { initialPreviewZoom } from '$lib/pdfZoom.js';
 
   const dispatch = createEventDispatcher();
@@ -21,6 +22,10 @@
   export let activeField = '';
   /** @type {string} */
   export let hoveredField = '';
+  /** True while a field is waiting for a drag on the page. */
+  export let captureActive = false;
+  /** True while a region OCR request is in flight. */
+  export let captureBusy = false;
 
   let host;
   let viewportEl;
@@ -29,6 +34,115 @@
   let zoom = 1;
   let hasMatches = false;
   let pagePortrait = false;
+  /** @type {Array<{ page: number, textBoxes: ReturnType<typeof textLayerBoxes>, imageW: number, imageH: number }>} */
+  let pageCaptures = [];
+  /** @type {HTMLElement | null} */
+  let marqueeEl = null;
+  /** @type {null | { pointerId: number, frame: HTMLElement, x0: number, y0: number, x1: number, y1: number }} */
+  let drag = null;
+
+  function cancelDrag() {
+    marqueeEl?.remove();
+    marqueeEl = null;
+    drag = null;
+  }
+
+  /** @param {PointerEvent} event */
+  function startCapture(event) {
+    if (!captureActive || captureBusy || status !== 'ready' || event.button !== 0) return;
+    const target = event.target;
+    const frame = target instanceof Element ? target.closest('[data-pdf-frame]') : null;
+    if (!(frame instanceof HTMLElement) || !host?.contains(frame)) return;
+    event.preventDefault();
+    frame.setPointerCapture(event.pointerId);
+    drag = { pointerId: event.pointerId, frame, x0: event.clientX, y0: event.clientY, x1: event.clientX, y1: event.clientY };
+    paintMarquee();
+  }
+
+  /** @param {PointerEvent} event */
+  function moveCapture(event) {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    drag.x1 = event.clientX;
+    drag.y1 = event.clientY;
+    paintMarquee();
+  }
+
+  /** @param {PointerEvent} event */
+  function endCapture(event) {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const finished = drag;
+    const frame = finished.frame;
+    drag = null;
+    marqueeEl?.remove();
+    marqueeEl = null;
+    if (Math.abs(finished.x1 - finished.x0) < 6 || Math.abs(finished.y1 - finished.y0) < 6) return;
+    const percent = clientRectToPercent(frame.getBoundingClientRect(), finished);
+    if (!percent) return;
+    finishMarquee(frame, percent);
+  }
+
+  function paintMarquee() {
+    if (!drag) return;
+    const percent = clientRectToPercent(drag.frame.getBoundingClientRect(), drag);
+    if (!percent) return;
+    if (!marqueeEl) {
+      marqueeEl = document.createElement('div');
+      marqueeEl.className = 'capture-marquee';
+      marqueeEl.dataset.captureMarquee = 'true';
+      drag.frame.appendChild(marqueeEl);
+    }
+    marqueeEl.style.left = `${percent.left}%`;
+    marqueeEl.style.top = `${percent.top}%`;
+    marqueeEl.style.width = `${percent.width}%`;
+    marqueeEl.style.height = `${percent.height}%`;
+  }
+
+  /**
+   * @param {DOMRect} rect
+   * @param {{ x0: number, y0: number, x1: number, y1: number }} points
+   */
+  function clientRectToPercent(rect, points) {
+    if (!rect.width || !rect.height) return null;
+    const left = clampPercent((Math.min(points.x0, points.x1) - rect.left) / rect.width * 100);
+    const top = clampPercent((Math.min(points.y0, points.y1) - rect.top) / rect.height * 100);
+    const right = clampPercent((Math.max(points.x0, points.x1) - rect.left) / rect.width * 100);
+    const bottom = clampPercent((Math.max(points.y0, points.y1) - rect.top) / rect.height * 100);
+    return { left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
+  }
+
+  /** @param {number} value */
+  function clampPercent(value) {
+    if (!Number.isFinite(value)) return 0;
+    return Math.min(100, Math.max(0, value));
+  }
+
+  /**
+   * @param {HTMLElement} frame
+   * @param {{ left: number, top: number, width: number, height: number }} percent
+   */
+  function finishMarquee(frame, percent) {
+    const pageNumber = Number(frame.dataset.pdfPage);
+    const page = pageCaptures.find((item) => item.page === pageNumber);
+    if (!page) return;
+    const hasText = page.textBoxes.some((box) => String(box.text || '').trim());
+    if (hasText) {
+      dispatch('capture', { text: textInMarquee(page.textBoxes, percent) });
+      return;
+    }
+    const fromWords = wordsInMarquee(ocrBoxes, pageNumber, percent, page.imageW, page.imageH);
+    if (fromWords) {
+      dispatch('capture', { text: fromWords });
+      return;
+    }
+    const pixels = marqueeToPixels(percent, page.imageW, page.imageH);
+    if (!pixels) {
+      dispatch('capture', { text: '' });
+      return;
+    }
+    dispatch('region', { page: pageNumber, ...pixels });
+  }
+
+  $: if (!captureActive) cancelDrag();
 
   function clampZoom(next) {
     return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(next * 100) / 100));
@@ -144,6 +258,8 @@
         host.replaceChildren();
         /** @type {{ frame: HTMLElement, boxes: ReturnType<typeof matchBoxes> }[]} */
         const drawn = [];
+        /** @type {typeof pageCaptures} */
+        const captures = [];
         for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
           const page = await pdf.getPage(pageNumber);
           if (!alive) return;
@@ -163,6 +279,8 @@
           figure.className = 'm-0';
           const frame = document.createElement('div');
           frame.className = 'relative';
+          frame.dataset.pdfFrame = 'true';
+          frame.dataset.pdfPage = String(pageNumber);
           frame.style.setProperty('--scale-factor', String(viewport.scale));
           frame.appendChild(canvas);
           const textLayerDiv = document.createElement('div');
@@ -180,17 +298,25 @@
           context.setTransform(outputScale, 0, 0, outputScale, 0, 0);
           await page.render({ canvasContext: context, viewport }).promise;
           if (!alive) return;
+          const content = await page.getTextContent().catch(() => null);
+          if (!alive) return;
+          const textBoxes = textLayerBoxes(content?.items, viewport);
+          const image = ocrImageSize(viewport);
+          captures.push({
+            page: pageNumber,
+            textBoxes,
+            imageW: image?.width || 0,
+            imageH: image?.height || 0
+          });
           /** @type {ReturnType<typeof matchBoxes>} */
           let boxes = [];
           if (extractionMethod === 'ocr') {
             boxes = matchOcrBoxes(ocrBoxes, viewport, marks, pageNumber);
           } else {
-            const content = await page.getTextContent();
-            if (!alive) return;
             let textLayer = null;
             try {
               textLayer = new pdfjs.TextLayer({
-                textContentSource: content,
+                textContentSource: content || { items: [] },
                 container: textLayerDiv,
                 viewport
               });
@@ -200,10 +326,11 @@
               // The bitmap is already painted. Item coordinates still place the boxes.
             }
             if (!alive) return;
-            boxes = matchBoxes(content.items, viewport, marks);
+            boxes = matchBoxes(content?.items, viewport, marks);
           }
           drawn.push({ frame, boxes });
         }
+        pageCaptures = captures;
         const found = drawn.some((page) => page.boxes.length > 0);
         const realFound = drawn.some((page) => page.boxes.some((box) => !box.placeholder));
         if (extractionMethod !== 'ocr' && !found && drawn.length > 0) {
@@ -234,6 +361,7 @@
 
     return () => {
       alive = false;
+      cancelDrag();
       for (const layer of textLayers) layer?.cancel();
       task?.destroy();
     };
@@ -298,14 +426,35 @@
     height: 0;
     display: none;
   }
+
+  :global(.capture-mode),
+  :global(.capture-mode *) {
+    cursor: crosshair;
+    touch-action: none;
+    user-select: none;
+  }
+
+  :global(.capture-mode [data-match-box]) {
+    pointer-events: none;
+  }
+
+  :global(.capture-marquee) {
+    position: absolute;
+    z-index: 5;
+    border: 2px solid rgb(14 165 233);
+    background: rgb(14 165 233 / 0.2);
+    pointer-events: none;
+  }
 </style>
 
 <div
   class="relative flex h-full min-h-0 flex-col overflow-hidden"
+  class:capture-mode={captureActive}
   data-pdf-status={status}
   data-page-orientation={pagePortrait ? 'portrait' : 'landscape'}
   data-zoom={zoom}
-  aria-busy={status === 'loading'}
+  data-capture-active={captureActive ? 'true' : 'false'}
+  aria-busy={status === 'loading' || captureBusy}
 >
   <div
     bind:this={viewportEl}
@@ -322,6 +471,10 @@
       bind:this={host}
       class="mx-auto space-y-3"
       style="width: {Math.round(zoom * 100)}%; min-width: 100%;"
+      on:pointerdown={startCapture}
+      on:pointermove={moveCapture}
+      on:pointerup={endCapture}
+      on:pointercancel={endCapture}
     ></div>
   </div>
 
@@ -368,6 +521,11 @@
       >
         Fit
       </button>
+      {#if captureActive}
+        <span class="px-1 font-medium text-sky-700 dark:text-sky-300" data-capture-hint>
+          {captureBusy ? 'Reading…' : 'Drag to capture'}
+        </span>
+      {/if}
       <span class="mx-0.5 h-3.5 w-px bg-zinc-200 dark:bg-zinc-700" aria-hidden="true"></span>
       <button
         class="motion-btn rounded-md px-2 py-0.5 font-medium text-sky-700 hover:bg-sky-500/10 disabled:cursor-not-allowed disabled:opacity-40 dark:text-sky-300 dark:hover:bg-sky-500/15"

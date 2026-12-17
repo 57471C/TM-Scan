@@ -414,6 +414,36 @@ function percentBox(viewport, pdfRect, field, kind) {
   };
 }
 
+/**
+ * One box per text-layer item, in percentages of the rendered page.
+ * Empty strings stay out. A space-only item stays out.
+ * @param {TextItem[] | null | undefined} items
+ * @param {PageViewport | null | undefined} viewport
+ * @returns {Array<{ text: string, left: number, top: number, width: number, height: number }>}
+ */
+export function textLayerBoxes(items, viewport) {
+  if (!viewport || !(viewport.width > 0) || !(viewport.height > 0)) return [];
+  /** @type {Array<{ text: string, left: number, top: number, width: number, height: number }>} */
+  const boxes = [];
+  for (const item of items || []) {
+    const text = typeof item?.str === 'string' ? item.str : '';
+    if (!text.trim()) continue;
+    const rect = itemPdfRect(item);
+    if (!rect) continue;
+    const [x1, y1, x2, y2] = viewportRect(viewport, rect);
+    const widthPx = Math.abs(x2 - x1);
+    const heightPx = Math.abs(y2 - y1);
+    if (!(widthPx > 0) || !(heightPx > 0)) continue;
+    const left = clamp((Math.min(x1, x2) / viewport.width) * 100, 0, 100);
+    const top = clamp((Math.min(y1, y2) / viewport.height) * 100, 0, 100);
+    const width = clamp((widthPx / viewport.width) * 100, 0, 100 - left);
+    const height = clamp((heightPx / viewport.height) * 100, 0, 100 - top);
+    if (!(width > 0) || !(height > 0)) continue;
+    boxes.push({ text, left, top, width, height });
+  }
+  return boxes;
+}
+
 /** @param {PageViewport} viewport @param {number[]} pdfRect */
 function viewportRect(viewport, pdfRect) {
   if (typeof viewport.convertToViewportRectangle === 'function') {

@@ -6,7 +6,9 @@
   import { applyLookupNames, isStaffLookupReview, isSwpReview, lookupPlan } from '$lib/swpApi.js';
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
+  import { cleanCapturedText } from '$lib/fieldCapture.js';
   import { fieldStyle } from '$lib/highlight.js';
+  import { filterDocuments, queueRowText } from '$lib/queueFilter.js';
   import { nextSort, readQueueSort, sortDocuments } from '$lib/queueSort.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
@@ -140,6 +142,12 @@
   let pageIndex = 0;
   let sortColumn = '';
   let sortDirection = '';
+  let queueFilter = '';
+  let appliedFilter = '';
+  let captureField = '';
+  let captureError = '';
+  let captureBusy = false;
+  let captureSeq = 0;
   let lastListKey = '';
   let visibleNotice = '';
   let lastNoticeValue = '';
@@ -275,6 +283,92 @@
     const next = { ...lookupError };
     delete next[name];
     lookupError = next;
+  }
+
+  function cancelCapture() {
+    captureField = '';
+    captureError = '';
+    captureSeq += 1;
+    captureBusy = false;
+  }
+
+  /** @param {string} name */
+  function toggleCapture(name) {
+    captureError = '';
+    if (captureField === name) {
+      cancelCapture();
+      return;
+    }
+    captureSeq += 1;
+    captureBusy = false;
+    captureField = name;
+    activeField = name;
+  }
+
+  /**
+   * Keep a captured value in the draft and leave capture mode.
+   * An empty read stays in capture mode so the user can drag again.
+   * @param {string} name
+   * @param {unknown} text
+   */
+  function acceptCapture(name, text) {
+    const value = cleanCapturedText(text);
+    if (!value) {
+      captureError = 'No text in that area';
+      return;
+    }
+    if (!Object.hasOwn(focusSnapshot, name)) {
+      const field = reviewFields.find((item) => item.name === name);
+      focusSnapshot[name] = field ? String(fieldValue(field) ?? '') : '';
+    }
+    rememberDraft(name, value);
+    captureField = '';
+    captureError = '';
+    activeField = name;
+    tick().then(() => focusFieldInput(name));
+    if (name === 'doc_id' || name === 'staff_id') void lookupEditedField(name, value);
+  }
+
+  /** @param {CustomEvent<{ text?: string }>} event */
+  function onCapture(event) {
+    const name = captureField;
+    if (!name) return;
+    acceptCapture(name, event.detail?.text);
+  }
+
+  /** @param {CustomEvent<{ page?: number, x?: number, y?: number, w?: number, h?: number }>} event */
+  async function onRegion(event) {
+    const name = captureField;
+    if (!name || !data.selected) return;
+    const seq = captureSeq;
+    captureBusy = true;
+    captureError = '';
+    try {
+      const response = await fetch('/api/capture-region', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          folder: data.folder,
+          filename: data.selected.filename,
+          page: event.detail?.page,
+          x: event.detail?.x,
+          y: event.detail?.y,
+          w: event.detail?.w,
+          h: event.detail?.h
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (seq !== captureSeq || captureField !== name) return;
+      if (!response.ok) {
+        captureError = typeof payload?.message === 'string' ? payload.message : 'Could not read that area';
+        return;
+      }
+      acceptCapture(name, payload.text);
+    } catch {
+      if (seq === captureSeq && captureField === name) captureError = 'Could not read that area';
+    } finally {
+      if (seq === captureSeq) captureBusy = false;
+    }
   }
 
   /**
@@ -860,6 +954,16 @@
   /** @param {KeyboardEvent} event */
   function onWorkspaceKey(event) {
     if (!data.authenticated || deleteDialog?.open) return;
+    if (event.key === 'Escape' && captureField && !shortcutsDialog?.open) {
+      event.preventDefault();
+      cancelCapture();
+      return;
+    }
+    if (event.key === 'Escape' && event.target instanceof HTMLElement && event.target.dataset.queueFilterInput != null && queueFilter) {
+      event.preventDefault();
+      queueFilter = '';
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
       if (data.folder === 'review' && data.selected && !submitting && !validation.blocking && !lookupInFlight && !shortcutsDialog?.open) {
         event.preventDefault();
@@ -902,14 +1006,29 @@
       : '';
   $: fileholdError = approveError || storedFileHoldError;
   $: selectedRetry = data.folder === 'processed' ? fileholdRetryStatus(data.selected) : { state: '', label: '', attempts: 0, cap: 5 };
+  $: filteredDocuments = filterDocuments(data.documents || [], queueFilter, (doc) =>
+    queueRowText(doc, {
+      statusText: (item) => statusLabel(rowStatus(item)),
+      processedText: (item) => {
+        const shown = formatTimestamp(item?.processed_at);
+        return shown === '—' ? '' : shown;
+      },
+      extraText: (item) => (data.folder === 'processed' ? fileholdRetryStatus(item).label : '')
+    })
+  );
   $: sortedDocuments = sortDocuments(
-    data.documents || [],
+    filteredDocuments,
     { column: sortColumn, direction: sortDirection },
     (doc) => statusLabel(rowStatus(doc))
   );
   $: selectedIndex = data.selected
     ? sortedDocuments.findIndex((doc) => doc.filename === data.selected?.filename)
     : -1;
+  $: normalizedFilter = queueFilter.trim();
+  $: if (normalizedFilter !== appliedFilter) {
+    appliedFilter = normalizedFilter;
+    pageIndex = selectedIndex >= 0 ? Math.floor(selectedIndex / PAGE_SIZE) : 0;
+  }
   $: prevDoc = selectedIndex > 0 ? sortedDocuments[selectedIndex - 1] : null;
   $: nextDoc =
     selectedIndex >= 0 && selectedIndex < sortedDocuments.length - 1
@@ -944,11 +1063,16 @@
   $: if (listKey !== lastListKey) {
     lastListKey = listKey;
     pageIndex = 0;
+    queueFilter = '';
   }
   $: if (currentSelectedKey !== lastSelectedDoc) {
     lastSelectedDoc = currentSelectedKey;
     activeField = '';
     hoveredField = '';
+    captureField = '';
+    captureError = '';
+    captureBusy = false;
+    captureSeq += 1;
     fieldDraft = {};
     focusSnapshot = {};
     lookupError = {};
@@ -1305,10 +1429,10 @@
               </button>
             </div>
           {/if}
-          {#if (data.documents || []).length > PAGE_SIZE}
+          {#if sortedDocuments.length > PAGE_SIZE}
             <div class="flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-400" data-queue-pagination>
               <span class="tabular-nums">
-                {formatCount(pageIndex * PAGE_SIZE + 1)}–{formatCount(Math.min((pageIndex + 1) * PAGE_SIZE, data.documents.length))} of {formatCount(data.documents.length)}
+                {formatCount(pageIndex * PAGE_SIZE + 1)}–{formatCount(Math.min((pageIndex + 1) * PAGE_SIZE, sortedDocuments.length))} of {formatCount(sortedDocuments.length)}
               </span>
               <button
                 class="motion-btn rounded-md border border-zinc-300 bg-white px-2 py-0.5 font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:bg-zinc-800"
@@ -1331,8 +1455,11 @@
             </div>
           {/if}
           <p class="type-meta tabular-nums text-zinc-600 dark:text-zinc-400">
-          {formatCount(data.documents.length)}
-          {data.documents.length === 1 ? 'PDF' : 'PDFs'}
+          {formatCount(queueFilter.trim() ? sortedDocuments.length : data.documents.length)}
+          {#if queueFilter.trim()}
+            of {formatCount(data.documents.length)}
+          {/if}
+          {(queueFilter.trim() ? sortedDocuments.length : data.documents.length) === 1 ? 'PDF' : 'PDFs'}
           <span data-selected-count={selectedCount}>
             {#if selectedCount > 0}
               · {formatCount(selectedCount)} selected
@@ -1347,6 +1474,31 @@
         </div>
       </div>
 
+      <div class="flex shrink-0 items-center gap-2 border-b border-zinc-200 px-3 py-1.5 dark:border-zinc-800" data-queue-filter>
+        <label class="relative min-w-0 flex-1">
+          <span class="sr-only">Filter {data.folder} by filename or field</span>
+          <input
+            class="motion-surface w-full rounded-md border border-zinc-300 bg-white py-1 pl-2.5 pr-8 text-sm text-zinc-900 outline-none focus:border-sky-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            type="text"
+            placeholder="Filter by filename or field"
+            autocomplete="off"
+            spellcheck="false"
+            data-queue-filter-input
+            bind:value={queueFilter}
+          />
+          {#if queueFilter}
+            <button
+              class="motion-btn absolute right-1 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded text-sm text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              type="button"
+              aria-label="Clear filter"
+              data-queue-filter-clear
+              on:click={() => (queueFilter = '')}
+            >
+              ×
+            </button>
+          {/if}
+        </label>
+      </div>
 
       <div
         bind:this={queueScrollEl}
@@ -1375,7 +1527,7 @@
                   aria-label="Select all visible PDFs"
                   data-select-all
                   checked={allChecked}
-                  disabled={data.documents.length === 0}
+                  disabled={pagedDocuments.length === 0}
                   on:click|preventDefault={toggleVisible}
                 />
               </th>
@@ -1453,6 +1605,12 @@
                   {:else}
                     No PDFs in {data.folder} for {data.user.username}.
                   {/if}
+                </td>
+              </tr>
+            {:else if pagedDocuments.length === 0}
+              <tr>
+                <td class="border-b border-zinc-200/70 px-3 py-8 text-center text-sm text-zinc-600 dark:border-zinc-800/80 dark:text-zinc-400" colspan={COLUMNS.length + 2}>
+                  No PDFs match this filter.
                 </td>
               </tr>
             {:else}
@@ -1624,7 +1782,7 @@
                 </button>
                 {#if selectedIndex >= 0}
                   <span class="type-data px-1 text-xs text-zinc-600 dark:text-zinc-400" data-doc-position>
-                    {formatCount(selectedIndex + 1)} / {formatCount(data.documents.length)}
+                    {formatCount(selectedIndex + 1)} / {formatCount(sortedDocuments.length)}
                   </span>
                 {/if}
               </div>
@@ -1691,6 +1849,11 @@
             >
               <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <div class="min-h-0 flex-1 space-y-1 overflow-auto px-4 py-3">
+                  {#if captureField}
+                    <p class="text-xs text-sky-800 dark:text-sky-200" data-capture-mode>
+                      Drag on the page to fill {fieldLabel(data.selected?.template_id, captureField)}. Esc cancels.
+                    </p>
+                  {/if}
                   {#if reviewFields.length === 0}
                     <p class="type-meta type-prose text-zinc-600 dark:text-zinc-400">No sidecar fields.</p>
                   {:else}
@@ -1785,6 +1948,25 @@
                                   }
                                 }}
                               />
+                              <button
+                                class="motion-btn mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border {captureField === field.name
+                                  ? 'border-sky-500 bg-sky-100 text-sky-800 dark:border-sky-500 dark:bg-sky-950 dark:text-sky-200'
+                                  : 'border-zinc-300 bg-white text-zinc-600 hover:border-sky-500 hover:text-sky-800 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:text-sky-200'}"
+                                type="button"
+                                aria-pressed={captureField === field.name}
+                                aria-label={captureField === field.name
+                                  ? `Cancel capture for ${fieldLabel(data.selected?.template_id, field.name)}`
+                                  : `Capture ${fieldLabel(data.selected?.template_id, field.name)} from the PDF`}
+                                title={captureField === field.name ? 'Cancel capture (Esc)' : 'Capture text from the PDF'}
+                                data-capture-field={field.name}
+                                on:mousedown|preventDefault
+                                on:click|stopPropagation={() => toggleCapture(field.name)}
+                              >
+                                <svg viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                                  <circle cx="8" cy="8" r="3.25" />
+                                  <path stroke-linecap="round" d="M8 1.75v2.1M8 12.15v2.1M1.75 8h2.1M12.15 8h2.1" />
+                                </svg>
+                              </button>
                             {:else}
                               <button
                                 type="button"
@@ -1814,6 +1996,9 @@
                             </span>
                           {:else if lookupError[field.name]}
                             <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status">{lookupError[field.name]}</span>
+                          {/if}
+                          {#if captureError && captureField === field.name}
+                            <span class="mt-1 block text-xs text-amber-800 dark:text-amber-200" role="status" data-capture-error>{captureError}</span>
                           {/if}
                         </div>
                       </label>
@@ -2027,7 +2212,11 @@
                     ocrBoxes={data.selected.ocr_boxes}
                     {activeField}
                     {hoveredField}
+                    captureActive={Boolean(captureField)}
+                    {captureBusy}
                     on:selectfield={(event) => focusFieldInput(event.detail.field)}
+                    on:capture={onCapture}
+                    on:region={onRegion}
                   />
                 {/key}
               {:else}
@@ -2174,6 +2363,10 @@
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Zoom PDF preview</dt>
         <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Ctrl + Scroll</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Cancel field capture</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Esc</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Jump to field input</dt>

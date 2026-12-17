@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fieldStyle, matchBoxes, matchOcrBoxes, needlesFromFields, placeholderBox, whenTextLayerRendered } from './highlight.js';
+import { fieldStyle, matchBoxes, matchOcrBoxes, needlesFromFields, placeholderBox, textLayerBoxes, whenTextLayerRendered } from './highlight.js';
 
 const viewport = {
   scale: 1,
@@ -121,6 +121,21 @@ test('missing text keeps the bottom-left placeholder', () => {
   assert.ok(box.top >= 70);
   assert.ok(box.left < 20);
   assert.match(box.fill, /^rgba\(/);
+});
+
+test('text layer boxes keep each item for a later marquee', () => {
+  const boxes = textLayerBoxes(
+    [
+      { str: '  ', transform: [12, 0, 0, 12, 10, 40], width: 8, height: 12 },
+      { str: '4130', transform: [12, 0, 0, 12, 80, 40], width: 64, height: 12 }
+    ],
+    viewport
+  );
+  assert.equal(boxes.length, 1);
+  assert.equal(boxes[0].text, '4130');
+  assert.ok(Math.abs(boxes[0].left - (80 / 300) * 100) < 0.01);
+  assert.ok(boxes[0].width > 0);
+  assert.ok(boxes[0].height > 0);
 });
 
 test('ocr word boxes scale onto the page and keep the sticker number', () => {
