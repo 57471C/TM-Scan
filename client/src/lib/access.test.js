@@ -27,6 +27,7 @@ import {
   approveHref,
   assignHref,
   nextQueueFilename,
+  nextViewAfterDelete,
   templateFlowHref,
   visibleFolders,
   workspaceHref
@@ -505,6 +506,17 @@ test('approve advances to the next queue row and clears the last one', () => {
   assert.equal(cleared.searchParams.get('doc'), null);
   assert.equal(cleared.searchParams.get('queued'), '0');
   assert.equal(new URL(approveHref({ moved: 'a.pdf', queued: false, next: 'a.pdf', original: 'a.pdf' }), 'http://local').searchParams.get('doc'), null);
+});
+
+test('exceptions delete keeps the open row or moves to the next remaining one', () => {
+  const documents = [{ filename: 'a.pdf' }, { filename: 'b.pdf' }, { filename: 'c.pdf' }, { filename: 'd.pdf' }];
+  assert.equal(nextViewAfterDelete(documents, ['b.pdf'], 'a.pdf'), 'a.pdf');
+  assert.equal(nextViewAfterDelete(documents, ['b.pdf', 'c.pdf'], 'b.pdf'), 'd.pdf');
+  assert.equal(nextViewAfterDelete(documents, ['b.pdf', 'c.pdf'], ''), 'd.pdf');
+  assert.equal(nextViewAfterDelete(documents, ['d.pdf'], 'd.pdf'), 'c.pdf');
+  assert.equal(nextViewAfterDelete(documents, ['a.pdf', 'b.pdf', 'c.pdf', 'd.pdf'], 'a.pdf'), '');
+  assert.equal(nextViewAfterDelete(null, ['a.pdf'], 'a.pdf'), '');
+  assert.equal(nextViewAfterDelete(documents, [], 'b.pdf'), 'b.pdf');
 });
 
 test('assign stays in exceptions and opens the next row', () => {

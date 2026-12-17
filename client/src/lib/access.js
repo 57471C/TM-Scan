@@ -328,6 +328,33 @@ export function nextQueueFilename(documents, filename) {
 }
 
 /**
+ * Row to show after a queue delete. The open document stays when it is not
+ * deleted. Otherwise the next remaining row after the first deleted one, or
+ * the previous row when the rest of the list is deleted.
+ * @param {{ filename?: string }[] | null | undefined} documents
+ * @param {string[] | null | undefined} removed
+ * @param {string | null | undefined} open
+ * @returns {string}
+ */
+export function nextViewAfterDelete(documents, removed, open) {
+  const list = Array.isArray(documents) ? documents : [];
+  const gone = new Set((Array.isArray(removed) ? removed : []).filter((name) => typeof name === 'string' && name));
+  const current = typeof open === 'string' ? open : '';
+  if (current && !gone.has(current)) return current;
+  const first = list.findIndex((doc) => gone.has(doc?.filename));
+  if (first < 0) return '';
+  for (let index = first + 1; index < list.length; index += 1) {
+    const name = list[index]?.filename;
+    if (typeof name === 'string' && name && !gone.has(name)) return name;
+  }
+  for (let index = first - 1; index >= 0; index -= 1) {
+    const name = list[index]?.filename;
+    if (typeof name === 'string' && name && !gone.has(name)) return name;
+  }
+  return '';
+}
+
+/**
  * Review URL after a successful approve. `next` is the following queue row.
  * @param {{ moved: string, queued: boolean, next?: string | null, original?: string }} input
  */

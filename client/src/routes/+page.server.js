@@ -229,7 +229,10 @@ export const actions = {
       if (result.removed.length === 1) params.set('deleted', result.removed[0]);
       else params.set('deletedCount', String(result.removed.length));
       if (result.failed.length > 0) params.set('deleteFailed', String(result.failed.length));
-      if (open && !result.removed.includes(open)) params.set('doc', open);
+      const keptOpen = open && !result.removed.includes(open) ? open : '';
+      const next = safePdfName(String(data.get('next') || ''));
+      const doc = keptOpen || (next && !result.removed.includes(next) ? next : '');
+      if (doc) params.set('doc', doc);
       throw redirect(303, `/?${params.toString()}`);
     } catch (cause) {
       if (isRedirect(cause)) throw cause;

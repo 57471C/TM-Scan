@@ -2,7 +2,7 @@
   import { enhance } from '$app/forms';
   import { afterNavigate, beforeNavigate, goto, invalidateAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, nextViewAfterDelete, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import { applyLookupNames, isPartLookupReview, isStaffLookupReview, isSwpReview, lookupPlan, partLookupPlan } from '$lib/swpApi.js';
   import { reviewFileHoldError } from '$lib/filehold.js';
   import { validateReviewFields } from '$lib/validation.js';
@@ -16,7 +16,8 @@
     queueSelections,
     rememberSelection,
     restoreScrollTop,
-    retainFilenames
+    retainFilenames,
+    targetRowScrollTop
   } from '$lib/queueSelection.js';
   import { nextSort, readQueueSort, sortDocuments } from '$lib/queueSort.js';
   import { SERVER_STATUS_POLL_MS, WORKSPACE_POLL_MS, workspacePollPaused } from '$lib/workspacePoll.js';
@@ -548,7 +549,7 @@
   function openRow(href, event) {
     const target = event.target;
     if (target instanceof Element && target.closest('a, button, input, select, textarea')) return;
-    goto(href);
+    goto(href, { noScroll: true });
   }
 
   /** Checked filenames for this folder. The store survives a document-list reload. */
@@ -1110,12 +1111,27 @@
       }
       return;
     }
+    if (event.key === 'Delete' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      if (data.folder !== 'exceptions' || shortcutsDialog?.open || selectedCount < 1) return;
+      const active = document.activeElement;
+      const fieldType = active instanceof HTMLInputElement ? (active.type || 'text').toLowerCase() : '';
+      const typing =
+        active instanceof HTMLElement &&
+        (active.isContentEditable ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          (active.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'file'].includes(fieldType)));
+      if (typing) return;
+      event.preventDefault();
+      askDeleteSelected();
+      return;
+    }
     if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
       if (data.folder === 'templates' || !data.selected || shortcutsDialog?.open) return;
       const target = event.key === 'ArrowUp' ? prevDoc : nextDoc;
       if (target) {
         event.preventDefault();
-        goto(workspaceHref(data.folder, target.filename));
+        goto(workspaceHref(data.folder, target.filename), { noScroll: true });
       }
       return;
     }
@@ -1175,6 +1191,28 @@
       ? sortedDocuments[selectedIndex + 1]
       : null;
   $: currentSelectedKey = data.selected ? `${data.folder}:${data.selected.filename}` : '';
+
+  /**
+   * Measure after the queue pane has shrunk to the open document, then scroll
+   * the selected row under the sticky header. Scroll-snap is disabled while
+   * the position is written.
+   * @param {string} filename
+   */
+  async function scrollSelectedIntoView(filename) {
+    if (!filename || typeof CSS === 'undefined') return;
+    const epoch = selectionEpoch;
+    await tick();
+    if (selectionEpoch !== epoch) return;
+    if (!dragging) applyFit();
+    await tick();
+    if (selectionEpoch !== epoch || !queueScrollEl) return;
+    const row = queueScrollEl.querySelector(`tr[data-doc="${CSS.escape(filename)}"]`);
+    if (!row) return;
+    const theadHeight = queueTheadEl?.offsetHeight || queueTheadHeight || 0;
+    const top = targetRowScrollTop(queueScrollEl, row, theadHeight);
+    if (top == null) return;
+    restoreScrollTop(queueScrollEl, top);
+  }
   $: reviewFields = reviewFormFields(data.selected?.template_id, data.selected?.fields);
   $: validation =
     data.folder === 'review' && data.selected
@@ -1221,12 +1259,7 @@
     lookupSeq = {};
     selectionEpoch += 1;
     if (selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
-    if (layoutReady && data.selected?.filename && typeof CSS !== 'undefined') {
-      const targetName = data.selected.filename;
-      tick().then(() => {
-        document.querySelector(`tr[data-doc="${CSS.escape(targetName)}"]`)?.scrollIntoView({ block: 'nearest' });
-      });
-    }
+    if (layoutReady && data.selected?.filename) scrollSelectedIntoView(data.selected.filename);
   }
   $: if (pageIndex >= totalPages) pageIndex = totalPages - 1;
   $: pagedDocuments = sortedDocuments.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
@@ -1303,6 +1336,7 @@
     tick().then(() => {
       previewWidth = previewPaneWidth();
       if (sortColumn && selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
+      if (data.selected?.filename) scrollSelectedIntoView(data.selected.filename);
     });
     if (visibleNotice) startNoticeTimer();
 
@@ -1638,9 +1672,13 @@
                 class="motion-btn rounded-md border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
                 type="button"
                 data-delete-selected
+                title={data.folder === 'exceptions' ? 'Delete the checked PDFs (Del)' : 'Delete the checked PDFs'}
                 on:click={askDeleteSelected}
               >
                 Delete selected
+                {#if data.folder === 'exceptions'}
+                  <kbd class="ml-1.5 rounded border border-rose-200 bg-rose-50 px-1 py-px font-mono text-[10px] font-normal text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">Del</kbd>
+                {/if}
               </button>
             </div>
           {/if}
@@ -1857,7 +1895,8 @@
                       class="flex items-center gap-2 {selected
                         ? 'text-sky-950 hover:text-sky-700 dark:text-sky-50 dark:hover:text-sky-200'
                         : 'text-zinc-900 hover:text-sky-700 dark:text-zinc-100 dark:hover:text-sky-300'}"
-                      on:click|stopPropagation
+                      data-sveltekit-noscroll
+                      data-sveltekit-preload-data="tap"
                     >
                       <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0 opacity-55" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 2.5H10L13 5.5V13.5H4.5V2.5ZM6.5 8.5H11M6.5 11H9.5" />
@@ -1971,7 +2010,7 @@
                   title="Previous document (Alt+Up)"
                   data-prev-doc
                   disabled={!prevDoc}
-                  on:click={() => prevDoc && goto(workspaceHref(data.folder, prevDoc.filename))}
+                  on:click={() => prevDoc && goto(workspaceHref(data.folder, prevDoc.filename), { noScroll: true })}
                 >
                   <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M10 3.5L5.5 8L10 12.5" />
@@ -1984,7 +2023,7 @@
                   title="Next document (Alt+Down)"
                   data-next-doc
                   disabled={!nextDoc}
-                  on:click={() => nextDoc && goto(workspaceHref(data.folder, nextDoc.filename))}
+                  on:click={() => nextDoc && goto(workspaceHref(data.folder, nextDoc.filename), { noScroll: true })}
                 >
                   <span>Next</span>
                   <svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
@@ -2501,11 +2540,13 @@
       method="POST"
       action="?/deleteDocument"
       use:enhance={() => {
-        const many = pendingNames.length > 1;
+        const names = pendingNames.slice();
         return async ({ result, update }) => {
-          if (result.type !== 'failure') {
-            if (many) setChecked(checked.filter((name) => !pendingNames.includes(name)));
+          if (result.type === 'redirect') {
+            setChecked(checked.filter((name) => !names.includes(name)));
             closeDelete();
+            await goto(result.location, { invalidateAll: true, noScroll: true, keepFocus: false });
+            return;
           }
           await update();
         };
@@ -2516,6 +2557,11 @@
         <input type="hidden" name="filename" value={name} />
       {/each}
       <input type="hidden" name="open" value={data.selected?.filename || ''} />
+      <input
+        type="hidden"
+        name="next"
+        value={data.folder === 'exceptions' ? nextViewAfterDelete(sortedDocuments, pendingNames, data.selected?.filename || '') : ''}
+      />
       <h2 id="delete-title" class="type-section-title">
         {#if pendingNames.length > 1}
           Delete {pendingNames.length} selected PDFs?
@@ -2575,6 +2621,10 @@
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Approve document</dt>
         <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Ctrl + Enter</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Delete selected exceptions</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Del</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Previous / Next document</dt>
