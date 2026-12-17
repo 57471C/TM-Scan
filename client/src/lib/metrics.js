@@ -14,11 +14,12 @@ export const DURATION_BUCKETS = [
 
 const PIE_COLORS = ['#0284c7', '#0f766e', '#b45309', '#be123c', '#6d28d9', '#3f6212', '#0369a1', '#57534e'];
 
-const DEFAULT_DATABASE_URL = 'postgresql://tm_scan@127.0.0.1:5433/tm_scan';
+const DEFAULT_DATABASE_URL = 'postgresql://tm_scan@127.0.0.1:5434/tm_scan';
 
 /**
  * Connection string for the metrics database.
- * `TM_SCAN_DATABASE_URL` overrides the local default. The value is never logged.
+ * The default is the TM-Scan cluster on port 5434. `TM_SCAN_DATABASE_URL` overrides it.
+ * The value is never logged.
  * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
  */
 export function databaseUrl(env = process.env) {

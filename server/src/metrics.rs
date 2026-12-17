@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio_postgres::NoTls;
 
-const DEFAULT_DATABASE_URL: &str = "postgresql://tm_scan@127.0.0.1:5433/tm_scan";
+const DEFAULT_DATABASE_URL: &str = "postgresql://tm_scan@127.0.0.1:5434/tm_scan";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS processing_metrics (

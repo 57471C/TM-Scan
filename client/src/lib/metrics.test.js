@@ -15,12 +15,12 @@ import {
 const now = new Date('2026-12-17T12:00:00.000Z');
 
 test('databaseUrl uses the override and otherwise the local cluster', () => {
-  assert.equal(databaseUrl({}), 'postgresql://tm_scan@127.0.0.1:5433/tm_scan');
+  assert.equal(databaseUrl({}), 'postgresql://tm_scan@127.0.0.1:5434/tm_scan');
   assert.equal(databaseUrl({ TM_SCAN_DATABASE_URL: '  postgresql://other@127.0.0.1:5432/tm_scan  ' }), 'postgresql://other@127.0.0.1:5432/tm_scan');
 });
 
 test('metricsLogText removes a postgres URL', () => {
-  const text = metricsLogText(new Error('connect failed postgresql://tm_scan:secret@127.0.0.1:5433/tm_scan extra'));
+  const text = metricsLogText(new Error('connect failed postgresql://tm_scan:secret@127.0.0.1:5434/tm_scan extra'));
   assert.equal(text.includes('postgresql://'), false);
   assert.equal(text.includes('secret'), false);
   assert.equal(text.includes('extra'), true);
