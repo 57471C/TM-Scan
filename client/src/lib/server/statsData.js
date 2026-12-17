@@ -77,6 +77,7 @@ export async function statsForUser(user) {
         label: labelFor(item.templateId, templates),
         total: item.total,
         success: item.success,
+        review: item.review,
         exceptions: item.exceptions,
         successRate: item.successRate,
         exceptionRate: item.exceptionRate

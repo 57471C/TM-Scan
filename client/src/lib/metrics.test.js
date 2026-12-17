@@ -153,12 +153,83 @@ test('summarizeMetrics counts windows, queues, rates, and duration', () => {
   assert.equal(swp.total, 4);
   assert.equal(swp.success, 3);
   assert.equal(swp.exceptions, 1);
+  assert.equal(swp.review, 0);
   assert.equal(swp.successRate, 0.75);
   assert.equal(swp.exceptionRate, 0.25);
   const accounts = summary.templates.find((item) => item.templateId === 'AccountsAP');
+  assert.equal(accounts.review, 1);
   assert.equal(accounts.successRate, null);
   assert.equal(accounts.exceptionRate, 0);
   assert.equal(summary.perMinute, 1);
+});
+
+test('the processing-time graph skips exceptions', () => {
+  const summary = summarizeMetrics(
+    [
+      {
+        template_id: 'swp',
+        status: 'exceptions',
+        intake_time: '2026-12-17T11:59:00.000Z',
+        processed_time: '2026-12-17T12:00:00.000Z',
+        review_time: null
+      },
+      {
+        template_id: 'swp',
+        status: 'archived',
+        intake_time: '2026-12-17T11:50:00.000Z',
+        processed_time: '2026-12-17T11:59:30.000Z',
+        review_time: '2026-12-17T11:55:00.000Z'
+      }
+    ],
+    now
+  );
+  assert.equal(summary.processed.d30, 2);
+  assert.equal(summary.perMinute, 1);
+  assert.equal(summary.points.length, 1);
+  assert.equal(summary.points[0].durationMs, 9.5 * 60 * 1000);
+  assert.equal(summary.durations.reduce((sum, bucket) => sum + bucket.count, 0), 1);
+  assert.equal(summary.queues.exceptions, 1);
+  assert.equal(summary.mix[0].count, 2);
+  const swp = summary.templates.find((item) => item.templateId === 'swp');
+  assert.equal(swp.success, 1);
+  assert.equal(swp.exceptions, 1);
+  assert.equal(swp.review, 1);
+  assert.equal(swp.successRate, 0.5);
+});
+
+test('by template review counts partial matches that are still waiting or later approved', () => {
+  const summary = summarizeMetrics(
+    [
+      {
+        template_id: 'swp',
+        status: 'review',
+        intake_time: '2026-12-17T09:00:00.000Z',
+        review_time: null,
+        processed_time: null
+      },
+      {
+        template_id: 'swp',
+        status: 'archived',
+        intake_time: '2026-12-10T00:00:00.000Z',
+        processed_time: '2026-12-10T01:00:00.000Z',
+        review_time: '2026-12-10T00:30:00.000Z'
+      },
+      {
+        template_id: 'swp',
+        status: 'processed',
+        intake_time: '2026-12-17T11:00:00.000Z',
+        processed_time: '2026-12-17T11:10:00.000Z',
+        review_time: null
+      }
+    ],
+    now
+  );
+  const swp = summary.templates.find((item) => item.templateId === 'swp');
+  assert.equal(swp.total, 3);
+  assert.equal(swp.review, 2);
+  assert.equal(swp.success, 2);
+  assert.equal(swp.exceptions, 0);
+  assert.equal(swp.successRate, 1);
 });
 
 test('docs per minute ignores a finish older than 60 seconds', () => {

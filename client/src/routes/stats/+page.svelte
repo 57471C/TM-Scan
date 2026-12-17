@@ -259,14 +259,15 @@
       <section class="space-y-3" data-stats-templates>
         <div>
           <h2 class="type-section-title">By template</h2>
-          <p class="mt-1 text-xs leading-5 text-zinc-600 dark:text-zinc-400">Success counts processed and archived documents. A dash means nothing has finished or failed yet.</p>
+          <p class="mt-1 text-xs leading-5 text-zinc-600 dark:text-zinc-400">Success counts processed and archived documents. Review counts partial matches sent to review, including ones later approved. A dash means nothing has finished or failed yet.</p>
         </div>
         <div class="overflow-x-auto rounded-lg border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
-          <table class="w-full min-w-[36rem] text-left text-sm">
+          <table class="w-full min-w-[42rem] text-left text-sm">
             <thead class="border-b border-zinc-200 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
               <tr>
                 <th class="px-3 py-2 font-medium">Template</th>
                 <th class="px-3 py-2 font-medium">Success</th>
+                <th class="px-3 py-2 font-medium">Review</th>
                 <th class="px-3 py-2 font-medium">Exceptions</th>
                 <th class="px-3 py-2 font-medium">Success rate</th>
                 <th class="px-3 py-2 font-medium">Exception rate</th>
@@ -275,13 +276,14 @@
             <tbody>
               {#if view.templates.length === 0}
                 <tr>
-                  <td class="px-3 py-3 text-zinc-500 dark:text-zinc-400" colspan="5">No documents yet.</td>
+                  <td class="px-3 py-3 text-zinc-500 dark:text-zinc-400" colspan="6">No documents yet.</td>
                 </tr>
               {:else}
                 {#each view.templates as item}
                   <tr class="border-b border-zinc-100 last:border-0 dark:border-zinc-800" data-stats-template={item.label}>
                     <td class="px-3 py-2 text-zinc-900 dark:text-zinc-50">{item.label}</td>
                     <td class="px-3 py-2 tabular-nums">{item.success}</td>
+                    <td class="px-3 py-2 tabular-nums" data-stats-review>{item.review}</td>
                     <td class="px-3 py-2 tabular-nums">{item.exceptions}</td>
                     <td class="px-3 py-2 tabular-nums">{rateText(item.successRate)}</td>
                     <td class="px-3 py-2 tabular-nums">{rateText(item.exceptionRate)}</td>

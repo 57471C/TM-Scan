@@ -148,7 +148,9 @@ function timeMs(value) {
 
 /**
  * Stats for one set of metric rows.
- * Processed counts, mix, and duration use `processed_time`. Queues are the current status.
+ * Processed counts and mix use `processed_time`. Queues are the current status.
+ * The processing-time graph (dots, duration buckets, and docs/min) skips exceptions.
+ * Review is a partial match: the row is in review, or it kept a review_time.
  * @param {Record<string, unknown>[]} rows
  * @param {Date} [now]
  */
@@ -164,7 +166,7 @@ export function summarizeMetrics(rows, now = new Date()) {
   const durations = DURATION_BUCKETS.map((bucket) => ({ id: bucket.id, label: bucket.label, count: 0 }));
   /** @type {{ at: number, durationMs: number }[]} */
   const points = [];
-  /** @type {Map<string, { templateId: string | null, total: number, success: number, exceptions: number }>} */
+  /** @type {Map<string, { templateId: string | null, total: number, success: number, exceptions: number, review: number }>} */
   const groups = new Map();
 
   for (const row of rows || []) {
@@ -173,20 +175,22 @@ export function summarizeMetrics(rows, now = new Date()) {
     const templateKey = typeof row?.template_id === 'string' && row.template_id.trim() ? row.template_id.trim() : '';
     let group = groups.get(templateKey);
     if (!group) {
-      group = { templateId: templateKey || null, total: 0, success: 0, exceptions: 0 };
+      group = { templateId: templateKey || null, total: 0, success: 0, exceptions: 0, review: 0 };
       groups.set(templateKey, group);
     }
     group.total += 1;
     if (status === 'processed' || status === 'archived') group.success += 1;
     if (status === 'exceptions') group.exceptions += 1;
+    if (status === 'review' || timeMs(row?.review_time) != null) group.review += 1;
 
     const processedMs = timeMs(row?.processed_time);
     if (processedMs == null || processedMs < cutoff.d30) continue;
     if (processedMs >= cutoff.h24) processed.h24 += 1;
     if (processedMs >= cutoff.d7) processed.d7 += 1;
     processed.d30 += 1;
-    if (processedMs >= at - 60 * 1000) perMinute += 1;
     mixCounts.set(templateKey, (mixCounts.get(templateKey) || 0) + 1);
+    if (status === 'exceptions') continue;
+    if (processedMs >= at - 60 * 1000) perMinute += 1;
     const intakeMs = timeMs(row?.intake_time);
     if (intakeMs == null) continue;
     const elapsed = processedMs - intakeMs;
@@ -209,6 +213,7 @@ export function summarizeMetrics(rows, now = new Date()) {
         total: group.total,
         success: group.success,
         exceptions: group.exceptions,
+        review: group.review,
         successRate: decided === 0 ? null : group.success / decided,
         exceptionRate: group.total === 0 ? null : group.exceptions / group.total
       };
