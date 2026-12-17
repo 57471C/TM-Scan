@@ -2,7 +2,7 @@
   "id": "Production_jobcard",
   "name": "Production Job Card",
   "classification": {
-    "keywords": ["Job Number", "JobNo"],
+    "keywords": ["Job Number", "JobNo", "Job No", "JobCard", "Job Card"],
     "match": "any"
   },
   "split": null,

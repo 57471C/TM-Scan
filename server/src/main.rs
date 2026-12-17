@@ -88,6 +88,56 @@ fn log_match_path(path: &Path, match_path: &str, hit: Option<&template::Classifi
     );
 }
 
+fn intake_has_jobcard(templates: &[template::Template]) -> bool {
+    templates
+        .iter()
+        .any(|template| template.id == "Production_jobcard")
+}
+
+struct ProductionBarcode {
+    /// False when this intake does not classify Production_jobcard.
+    attempted: bool,
+    payloads: Option<Vec<String>>,
+}
+
+/// Bottom-right JobCard barcode for a Production intake page.
+/// Other intakes skip the render. A failed read leaves `payloads` empty so
+/// the sticker-crop retries can try again.
+async fn read_production_barcode(
+    path: &Path,
+    templates: &[template::Template],
+) -> ProductionBarcode {
+    if !intake_has_jobcard(templates) {
+        return ProductionBarcode {
+            attempted: false,
+            payloads: None,
+        };
+    }
+    match ocr::read_bottom_right_barcode(path).await {
+        Ok(values) => ProductionBarcode {
+            attempted: true,
+            payloads: Some(values),
+        },
+        Err(err) => {
+            tracing::error!(
+                "Bottom-right barcode read failed for {:?}: {err:#}; using text job number",
+                path
+            );
+            ProductionBarcode {
+                attempted: true,
+                payloads: None,
+            }
+        }
+    }
+}
+
+fn classify_with_jobcard_barcode<'a>(
+    templates: &'a [template::Template],
+    payloads: Option<&[String]>,
+) -> Option<template::Classified<'a>> {
+    template::classify_jobcard_barcode(templates, payloads?)
+}
+
 /// Prefer a bottom-right JobCard barcode for job_number. A missing library,
 /// a failed render, or a payload that is not a job number leaves the text value.
 async fn apply_jobcard_barcode(
@@ -96,32 +146,39 @@ async fn apply_jobcard_barcode(
     sidecar: &mut template::ReviewSidecar,
 ) {
     match ocr::read_bottom_right_barcode(path).await {
-        Ok(values) => {
-            if template::apply_bottom_right_barcode(template, sidecar, &values) {
-                let job = sidecar
-                    .fields
-                    .get("job_number")
-                    .and_then(|field| field.value.as_deref())
-                    .unwrap_or("");
-                tracing::info!("job_number from bottom-right barcode for {:?}: {job}", path);
-            } else if values.is_empty() {
-                tracing::info!(
-                    "Bottom-right barcode missing for {:?}; using text job number",
-                    path
-                );
-            } else {
-                tracing::info!(
-                    "Bottom-right barcode {values:?} is not a job number for {:?}; using text",
-                    path
-                );
-            }
-        }
+        Ok(values) => apply_jobcard_barcode_values(path, template, sidecar, &values),
         Err(err) => {
             tracing::error!(
                 "Bottom-right barcode read failed for {:?}: {err:#}; using text job number",
                 path
             );
         }
+    }
+}
+
+fn apply_jobcard_barcode_values(
+    path: &Path,
+    template: &template::Template,
+    sidecar: &mut template::ReviewSidecar,
+    values: &[String],
+) {
+    if template::apply_bottom_right_barcode(template, sidecar, values) {
+        let job = sidecar
+            .fields
+            .get("job_number")
+            .and_then(|field| field.value.as_deref())
+            .unwrap_or("");
+        tracing::info!("job_number from bottom-right barcode for {:?}: {job}", path);
+    } else if values.is_empty() {
+        tracing::info!(
+            "Bottom-right barcode missing for {:?}; using text job number",
+            path
+        );
+    } else {
+        tracing::info!(
+            "Bottom-right barcode {values:?} is not a job number for {:?}; using text",
+            path
+        );
     }
 }
 
@@ -418,38 +475,59 @@ async fn process_pdf(
     };
 
     let text_layer = extracted.method == ocr::METHOD_TEXT_LAYER;
-    let mut hit = template::classify(templates, &extracted.text, &extracted.boxes);
-    if text_layer && hit.is_none() {
-        tracing::info!(
-            "Text layer for {:?} matched no template; trying ocr-fallback",
-            path
-        );
-        match ocr::ocr_pdf_force_ocr(path).await {
-            Ok(ocr) => {
-                page_read = true;
-                tracing::info!(
-                    "Extracted text ({} chars) for {:?} via ocr-fallback",
-                    ocr.text.len(),
-                    path
-                );
-                hit = template::classify(templates, &ocr.text, &ocr.boxes);
-                log_match_path(path, "ocr-fallback", hit.as_ref());
-                extracted = ocr;
+    // An 8-digit JobCard barcode classifies the page before keywords, on the
+    // full page and again during sticker-crop retries when that read failed.
+    let mut jobcard_barcode = read_production_barcode(path, templates).await;
+    let barcode_hit = classify_with_jobcard_barcode(templates, jobcard_barcode.payloads.as_deref());
+    let mut hit = if barcode_hit.is_some() {
+        log_match_path(path, "barcode", barcode_hit.as_ref());
+        barcode_hit
+    } else {
+        let mut hit = template::classify(templates, &extracted.text, &extracted.boxes);
+        if text_layer && hit.is_none() {
+            tracing::info!(
+                "Text layer for {:?} matched no template; trying ocr-fallback",
+                path
+            );
+            match ocr::ocr_pdf_force_ocr(path).await {
+                Ok(ocr) => {
+                    page_read = true;
+                    tracing::info!(
+                        "Extracted text ({} chars) for {:?} via ocr-fallback",
+                        ocr.text.len(),
+                        path
+                    );
+                    hit = template::classify(templates, &ocr.text, &ocr.boxes);
+                    log_match_path(path, "ocr-fallback", hit.as_ref());
+                    extracted = ocr;
+                }
+                Err(e) => {
+                    tracing::error!("OCR fallback failed for {:?}: {:#}", path, e);
+                    log_match_path(path, "text-layer", None);
+                }
             }
-            Err(e) => {
-                tracing::error!("OCR fallback failed for {:?}: {:#}", path, e);
-                log_match_path(path, "text-layer", None);
-            }
+        } else if text_layer || !extracted.text.is_empty() || !extracted.boxes.is_empty() {
+            let match_path = if text_layer { "text-layer" } else { "ocr" };
+            log_match_path(path, match_path, hit.as_ref());
         }
-    } else if text_layer || !extracted.text.is_empty() || !extracted.boxes.is_empty() {
-        let match_path = if text_layer { "text-layer" } else { "ocr" };
-        log_match_path(path, match_path, hit.as_ref());
-    }
+        hit
+    };
 
     if hit.is_none() {
         match ocr::ocr_top_right_retries(path).await {
             Ok(attempts) => {
                 for attempt in attempts {
+                    if jobcard_barcode.attempted && jobcard_barcode.payloads.is_none() {
+                        jobcard_barcode = read_production_barcode(path, templates).await;
+                    }
+                    if let Some(barcode_hit) = classify_with_jobcard_barcode(
+                        templates,
+                        jobcard_barcode.payloads.as_deref(),
+                    ) {
+                        log_match_path(path, attempt.label, Some(&barcode_hit));
+                        hit = Some(barcode_hit);
+                        break;
+                    }
                     let retry_hit = template::classify(
                         templates,
                         &attempt.extracted.text,
@@ -495,7 +573,12 @@ async fn process_pdf(
         if template::wants_bottom_right_barcode(template) {
             // Text extraction already filled job_number. A readable JobCard
             // barcode replaces it before rename and the Vision lookup.
-            apply_jobcard_barcode(path, template, &mut sidecar).await;
+            // The Production intake read above is reused so the page is not rendered twice.
+            if let Some(values) = jobcard_barcode.payloads.as_ref() {
+                apply_jobcard_barcode_values(path, template, &mut sidecar, values);
+            } else {
+                apply_jobcard_barcode(path, template, &mut sidecar).await;
+            }
         }
         match split_for_template(path, template).await {
             Ok(true) => return,
@@ -1620,7 +1703,10 @@ mod tests {
         kept.archived_at = Some(super::template::system_time_to_iso8601(now));
         std::fs::write(&kept_json, serde_json::to_vec_pretty(&kept).unwrap()).unwrap();
         for path in [&kept_pdf, &kept_json, &kept_csv] {
-            std::fs::File::open(path).unwrap().set_modified(old).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
         }
         let stale_pdf = archive.join("stale.pdf");
         let stale_json = archive.join("stale.json");
@@ -1628,8 +1714,14 @@ mod tests {
         let mut stale = invoice_sidecar(true);
         stale.archived_at = Some(super::template::system_time_to_iso8601(old));
         std::fs::write(&stale_json, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
-        std::fs::File::open(&stale_pdf).unwrap().set_modified(old).unwrap();
-        std::fs::File::open(&stale_json).unwrap().set_modified(old).unwrap();
+        std::fs::File::open(&stale_pdf)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::File::open(&stale_json)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
 
         super::purge_archive(&archive, now).await;
         assert!(kept_pdf.exists());
@@ -2088,7 +2180,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("already in archive"));
-        assert_eq!(std::fs::read(archive.join("17998158.pdf")).unwrap(), b"keep");
+        assert_eq!(
+            std::fs::read(archive.join("17998158.pdf")).unwrap(),
+            b"keep"
+        );
         assert!(processed.join("17998158.pdf").exists());
         assert!(processed.join("17998158.json").exists());
         let _ = std::fs::remove_dir_all(&root);

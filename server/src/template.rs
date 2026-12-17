@@ -472,6 +472,11 @@ fn extract_field(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> Ext
     if field.extract == "employee_label" {
         return noted_value(extract_employee_label(field, text));
     }
+    // The form prints the job number under a small label. Punctuation-glued
+    // OCR ("Job'Number", "Jop;Number") still counts as that label.
+    if field.name == "job_number" && field.extract == "numerals" {
+        return noted_value(extract_job_number(field, text, boxes));
+    }
     let value = extract_from_anchor(field, text, boxes, &field.anchor);
     if !value.is_empty() {
         return noted_value(value);
@@ -670,9 +675,10 @@ pub fn wants_bottom_right_barcode(template: &Template) -> bool {
 }
 
 fn field_uses_bottom_right_barcode(field: &Field) -> bool {
-    field.barcode.as_ref().is_some_and(|barcode| {
-        barcode.region.trim().eq_ignore_ascii_case("bottom-right")
-    })
+    field
+        .barcode
+        .as_ref()
+        .is_some_and(|barcode| barcode.region.trim().eq_ignore_ascii_case("bottom-right"))
 }
 
 /// Digits only, and inside the field's min and max length when those are set.
@@ -706,12 +712,15 @@ pub fn apply_bottom_right_barcode(
         if !field_uses_bottom_right_barcode(field) {
             continue;
         }
-        let Some(value) = payloads.iter().find_map(|payload| {
-            barcode_job_number(payload, field.min_digits, field.max_digits)
-        }) else {
+        let Some(value) = payloads
+            .iter()
+            .find_map(|payload| barcode_job_number(payload, field.min_digits, field.max_digits))
+        else {
             continue;
         };
-        sidecar.fields.insert(field.name.clone(), noted_value(value));
+        sidecar
+            .fields
+            .insert(field.name.clone(), noted_value(value));
         applied = true;
     }
     if !applied {
@@ -1025,7 +1034,13 @@ pub(crate) fn render_output_csv(
         return None;
     }
     let mut lines = Vec::with_capacity(2);
-    lines.push(csv.columns.iter().map(|cell| csv_cell(cell)).collect::<Vec<_>>().join(","));
+    lines.push(
+        csv.columns
+            .iter()
+            .map(|cell| csv_cell(cell))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
     let row = csv
         .values
         .iter()
@@ -1133,7 +1148,10 @@ fn production_metadata_pairs(sidecar: &ReviewSidecar) -> Vec<(String, MetaJsonVa
         MetaJsonValue::Text(field_text(sidecar, "job_number").unwrap_or("").to_string()),
     )];
     if let Some(part_code) = field_text(sidecar, "part_code") {
-        pairs.push(("Part Code".to_string(), MetaJsonValue::Text(part_code.to_string())));
+        pairs.push((
+            "Part Code".to_string(),
+            MetaJsonValue::Text(part_code.to_string()),
+        ));
     }
     pairs.push((
         "FileDate".to_string(),
@@ -1718,6 +1736,251 @@ fn first_bounded_number(
     None
 }
 
+/// Job number on a production card.
+///
+/// The first attempt is the digits immediately to the right of Job Number,
+/// JobNo, or the same words with punctuation between them. When that run is
+/// missing or the wrong length, an 8-digit number on the next line is used,
+/// then an 8-digit word in the cell under the label.
+fn extract_job_number(field: &Field, text: &str, boxes: &[crate::ocr::OcrBox]) -> String {
+    let ends = flexible_job_label_ends(text);
+    for end in &ends {
+        let immediate = extract_numerals(text, *end, field.min_digits, field.max_digits);
+        if !immediate.is_empty() {
+            return immediate;
+        }
+    }
+    for end in &ends {
+        if let Some(number) = eight_digits_on_next_line(text, *end) {
+            return number;
+        }
+    }
+    eight_digits_in_cell_below(boxes).unwrap_or_default()
+}
+
+/// Byte offsets just after each Job/Jop + Number/No label. "JobCard" is not a
+/// number label; the barcode caption only classifies the page.
+fn flexible_job_label_ends(text: &str) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut ends = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if let Some(next) = flexible_job_label_at(&chars, index) {
+            ends.push(label_end_byte(text, &chars, next));
+            index = next;
+        } else {
+            index += 1;
+        }
+    }
+    ends
+}
+
+/// Char index just after a job-number label starting at `index`.
+fn flexible_job_label_at(chars: &[(usize, char)], index: usize) -> Option<usize> {
+    if !label_word_start(chars, index) {
+        return None;
+    }
+    let left = if ascii_word_at(chars, index, "job") {
+        "job"
+    } else if ascii_word_at(chars, index, "jop") {
+        "jop"
+    } else {
+        return None;
+    };
+    let mut cursor = index + left.len();
+    while cursor < chars.len() && !chars[cursor].1.is_ascii_alphanumeric() {
+        cursor += 1;
+    }
+    let right = if ascii_word_at(chars, cursor, "number") {
+        "number"
+    } else if left == "job" && ascii_word_at(chars, cursor, "no") {
+        "no"
+    } else {
+        return None;
+    };
+    let end = cursor + right.len();
+    if !label_word_end(chars, end) {
+        return None;
+    }
+    Some(end)
+}
+
+fn label_word_start(chars: &[(usize, char)], index: usize) -> bool {
+    index == 0 || !chars[index - 1].1.is_ascii_alphanumeric()
+}
+
+fn label_word_end(chars: &[(usize, char)], index: usize) -> bool {
+    index >= chars.len() || !chars[index].1.is_ascii_alphanumeric()
+}
+
+fn ascii_word_at(chars: &[(usize, char)], index: usize, word: &str) -> bool {
+    let word: Vec<char> = word.chars().collect();
+    if index + word.len() > chars.len() {
+        return false;
+    }
+    chars[index..index + word.len()]
+        .iter()
+        .zip(word.iter())
+        .all(|((_, ch), expected)| ch.eq_ignore_ascii_case(expected))
+}
+
+fn label_end_byte(text: &str, chars: &[(usize, char)], next: usize) -> usize {
+    if next >= chars.len() {
+        text.len()
+    } else {
+        chars[next].0
+    }
+}
+
+/// First 8-digit run on the next non-empty line. Later lines stay unread.
+fn eight_digits_on_next_line(text: &str, after: usize) -> Option<String> {
+    let mut lines = text[after..].lines();
+    let _current = lines.next()?;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        return first_bounded_number(line, Some(8), Some(8));
+    }
+    None
+}
+
+/// 8-digit word in the cell under a Job Number / JobNo label box.
+fn eight_digits_in_cell_below(boxes: &[crate::ocr::OcrBox]) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for label in job_label_rects(boxes) {
+        let Some((gap, number)) = closest_eight_below(boxes, &label) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .map(|(best_gap, _)| gap < *best_gap)
+            .unwrap_or(true)
+        {
+            best = Some((gap, number));
+        }
+    }
+    best.map(|(_, number)| number)
+}
+
+struct LabelRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+fn job_label_rects(boxes: &[crate::ocr::OcrBox]) -> Vec<LabelRect> {
+    let mut rects = Vec::new();
+    for label in boxes {
+        if is_combined_job_label(&alnum_key(&label.text)) {
+            rects.push(rect_of(label));
+        }
+    }
+    for right in boxes {
+        let key = alnum_key(&right.text);
+        if key != "number" && key != "no" {
+            continue;
+        }
+        let Some(left) = boxes.iter().find(|left| {
+            same_text_line(left, right) && left.x <= right.x && is_job_word(&alnum_key(&left.text))
+        }) else {
+            continue;
+        };
+        rects.push(union_rect(left, right));
+    }
+    rects
+}
+
+fn is_combined_job_label(key: &str) -> bool {
+    key == "jobnumber" || key == "jopnumber" || key == "jobno"
+}
+
+fn is_job_word(key: &str) -> bool {
+    key == "job" || key == "jop"
+}
+
+fn alnum_key(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+fn rect_of(label: &crate::ocr::OcrBox) -> LabelRect {
+    LabelRect {
+        x: label.x,
+        y: label.y,
+        w: label.w,
+        h: label.h,
+    }
+}
+
+fn union_rect(left: &crate::ocr::OcrBox, right: &crate::ocr::OcrBox) -> LabelRect {
+    let x = left.x.min(right.x);
+    let y = left.y.min(right.y);
+    let right_edge = (left.x + left.w).max(right.x + right.w);
+    let bottom = (left.y + left.h).max(right.y + right.h);
+    LabelRect {
+        x,
+        y,
+        w: right_edge - x,
+        h: bottom - y,
+    }
+}
+
+fn same_text_line(left: &crate::ocr::OcrBox, right: &crate::ocr::OcrBox) -> bool {
+    let top = left.y.max(right.y);
+    let bottom = (left.y + left.h).min(right.y + right.h);
+    if bottom <= top {
+        return false;
+    }
+    let overlap = bottom - top;
+    overlap * 2 >= left.h.min(right.h).max(1)
+}
+
+fn closest_eight_below(boxes: &[crate::ocr::OcrBox], label: &LabelRect) -> Option<(u32, String)> {
+    let label_bottom = label.y.saturating_add(label.h);
+    let max_top = label_bottom.saturating_add(label.h.saturating_mul(4).max(160));
+    let mut best: Option<(u32, String)> = None;
+    for candidate in boxes {
+        let Some(number) = first_bounded_number(&candidate.text, Some(8), Some(8)) else {
+            continue;
+        };
+        let center = candidate.y.saturating_add(candidate.h / 2);
+        if center <= label_bottom || candidate.y > max_top {
+            continue;
+        }
+        if !horizontally_near(label, candidate) {
+            continue;
+        }
+        let gap = candidate.y.saturating_sub(label_bottom);
+        if best
+            .as_ref()
+            .map(|(best_gap, _)| gap < *best_gap)
+            .unwrap_or(true)
+        {
+            best = Some((gap, number));
+        }
+    }
+    best
+}
+
+fn horizontally_near(label: &LabelRect, candidate: &crate::ocr::OcrBox) -> bool {
+    let label_right = label.x.saturating_add(label.w);
+    let box_right = candidate.x.saturating_add(candidate.w);
+    if label.x < box_right && candidate.x < label_right {
+        return true;
+    }
+    let slack = label.w.max(80);
+    candidate
+        .x
+        .saturating_add(candidate.w)
+        .saturating_add(slack)
+        > label.x
+        && candidate.x < label_right.saturating_add(slack)
+}
+
 fn extract_numerals(
     text: &str,
     after: usize,
@@ -1889,6 +2152,35 @@ pub struct Classified<'a> {
     pub via: &'static str,
 }
 
+/// Classify from an image barcode before keywords.
+/// Only an 8-digit payload selects Production_jobcard. Other lengths stay
+/// with the text extract, which still accepts 6–8 digits to the right of the label.
+pub fn classify_jobcard_barcode<'a>(
+    templates: &'a [Template],
+    payloads: &[String],
+) -> Option<Classified<'a>> {
+    let template = templates
+        .iter()
+        .find(|template| template.id == "Production_jobcard")?;
+    let job = payloads
+        .iter()
+        .find_map(|payload| eight_digit_job_number(payload))?;
+    Some(Classified {
+        template,
+        keyword: job,
+        via: VIA_BARCODE,
+    })
+}
+
+fn eight_digit_job_number(payload: &str) -> Option<String> {
+    let text = payload.trim();
+    if text.len() == 8 && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
 pub fn classify<'a>(
     templates: &'a [Template],
     text: &str,
@@ -1964,8 +2256,8 @@ pub fn find_match<'a>(templates: &'a [Template], text: &str) -> Option<&'a Templ
         let priority = template.classification.priority;
         match best {
             Some((best_priority, best_hits, _))
-                if priority < best_priority
-                    || (priority == best_priority && hits <= best_hits) => {}
+                if priority < best_priority || (priority == best_priority && hits <= best_hits) => {
+            }
             _ => best = Some((priority, hits, template)),
         }
     }
@@ -1973,6 +2265,21 @@ pub fn find_match<'a>(templates: &'a [Template], text: &str) -> Option<&'a Templ
 }
 
 fn keyword_hits(template: &Template, haystack: &str, top: &str) -> Option<usize> {
+    let source = if matches_at_top(template) {
+        top
+    } else {
+        haystack
+    };
+    // Shop cards OCR the footer as JobCard, and drawings glue the title
+    // ("Job'Number", "Jop;Number"). Any one label is enough. Word boundaries
+    // keep "JobNotes" from matching Job No.
+    if template.id == "Production_jobcard" {
+        return if jobcard_label_in(source) {
+            Some(1)
+        } else {
+            None
+        };
+    }
     let keywords: Vec<String> = template
         .classification
         .keywords
@@ -1983,11 +2290,6 @@ fn keyword_hits(template: &Template, haystack: &str, top: &str) -> Option<usize>
     if keywords.is_empty() {
         return None;
     }
-    let source = if matches_at_top(template) {
-        top
-    } else {
-        haystack
-    };
     let hits = keywords
         .iter()
         .filter(|keyword| source.contains(keyword.as_str()))
@@ -2028,6 +2330,49 @@ fn normalize(text: &str) -> String {
         .map(|part| part.to_lowercase())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Job Number, JobNo, Job No, JobCard, Job Card, and Jop Number.
+/// Punctuation or nothing may sit between the two words.
+fn jobcard_label_in(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let chars: Vec<char> = lower.chars().collect();
+    (0..chars.len()).any(|index| jobcard_label_at(&chars, index))
+}
+
+fn jobcard_label_at(chars: &[char], index: usize) -> bool {
+    if index > 0 && chars[index - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    let left = if chars_at(chars, index, "job") {
+        "job"
+    } else if chars_at(chars, index, "jop") {
+        "jop"
+    } else {
+        return false;
+    };
+    let mut cursor = index + left.len();
+    while cursor < chars.len() && !chars[cursor].is_ascii_alphanumeric() {
+        cursor += 1;
+    }
+    let right = if left == "job" && chars_at(chars, cursor, "number") {
+        "number"
+    } else if left == "job" && chars_at(chars, cursor, "card") {
+        "card"
+    } else if left == "job" && chars_at(chars, cursor, "no") {
+        "no"
+    } else if left == "jop" && chars_at(chars, cursor, "number") {
+        "number"
+    } else {
+        return false;
+    };
+    let end = cursor + right.len();
+    end >= chars.len() || !chars[end].is_ascii_alphanumeric()
+}
+
+fn chars_at(chars: &[char], index: usize, word: &str) -> bool {
+    let word: Vec<char> = word.chars().collect();
+    index + word.len() <= chars.len() && chars[index..index + word.len()] == word[..]
 }
 
 /// A page shorter than this, counting only non-whitespace characters, is blank.
@@ -2090,9 +2435,10 @@ fn extracted_present(field: &ExtractedField) -> bool {
 }
 
 fn has_vendor_field(template: &Template) -> bool {
-    template.fields.iter().any(|field| {
-        field.extract == "label_vendor" || field.name.eq_ignore_ascii_case("vendor")
-    })
+    template
+        .fields
+        .iter()
+        .any(|field| field.extract == "label_vendor" || field.name.eq_ignore_ascii_case("vendor"))
 }
 
 fn is_staff_field(field: &Field) -> bool {
@@ -3192,7 +3538,12 @@ mod tests {
         let off = swp_template();
 
         assert!(!blank_page_should_delete(&[off], "   \n", &[], false));
-        assert!(blank_page_should_delete(&[swp.clone()], "   \n", &[], false));
+        assert!(blank_page_should_delete(
+            &[swp.clone()],
+            "   \n",
+            &[],
+            false
+        ));
         assert!(blank_page_should_delete(
             &[swp.clone()],
             &"x".repeat(19),
@@ -3214,7 +3565,12 @@ mod tests {
         ));
         assert!(!blank_page_should_delete(&[swp.clone()], "????", &[], true));
 
-        assert!(!blank_page_should_delete(&[swp.clone()], "SWPD", &[], false));
+        assert!(!blank_page_should_delete(
+            &[swp.clone()],
+            "SWPD",
+            &[],
+            false
+        ));
         assert!(!blank_page_should_delete(
             &[accounts.clone()],
             "BAYFORD-500560",
@@ -3234,23 +3590,43 @@ mod tests {
             false
         ));
 
-        assert!(!blank_page_should_delete(&[swp.clone()], "4130", &[], false));
+        assert!(!blank_page_should_delete(
+            &[swp.clone()],
+            "4130",
+            &[],
+            false
+        ));
         assert!(!blank_page_should_delete(
             &[swp.clone()],
             "4130.",
             &[],
             false
         ));
-        assert!(!blank_page_should_delete(&[training.clone()], "4130", &[], false));
+        assert!(!blank_page_should_delete(
+            &[training.clone()],
+            "4130",
+            &[],
+            false
+        ));
         assert!(!blank_page_should_delete(
             &[training.clone()],
             "Employee Label 3710extra",
             &[],
             false
         ));
-        assert!(blank_page_should_delete(&[accounts.clone()], "4130", &[], false));
+        assert!(blank_page_should_delete(
+            &[accounts.clone()],
+            "4130",
+            &[],
+            false
+        ));
         assert!(blank_page_should_delete(&[swp.clone()], "12", &[], false));
-        assert!(blank_page_should_delete(&[swp.clone()], "12345", &[], false));
+        assert!(blank_page_should_delete(
+            &[swp.clone()],
+            "12345",
+            &[],
+            false
+        ));
         assert!(blank_page_should_delete(&[swp.clone()], "????", &[], false));
         assert!(blank_page_should_delete(
             &[swp.clone()],
@@ -3283,10 +3659,9 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(root.join(name)).unwrap()).unwrap();
             assert!(template.delete_blank_pages, "{name}");
         }
-        let example: Template = serde_json::from_str(
-            &std::fs::read_to_string(root.join("example.json")).unwrap(),
-        )
-        .unwrap();
+        let example: Template =
+            serde_json::from_str(&std::fs::read_to_string(root.join("example.json")).unwrap())
+                .unwrap();
         assert!(!example.delete_blank_pages);
     }
 
@@ -3312,7 +3687,10 @@ mod tests {
         let short = "Job Number 12345";
         let long = "Job Number 123456789";
         assert_eq!(
-            classify(&[template.clone()], number, &[]).unwrap().template.id,
+            classify(&[template.clone()], number, &[])
+                .unwrap()
+                .template
+                .id,
             "Production_jobcard"
         );
         assert!(classify(&[template.clone()], jobno, &[]).is_some());
@@ -3326,41 +3704,23 @@ mod tests {
             "Production_jobcard"
         );
 
-        let sidecar = ReviewSidecar::from_template(
-            &template,
-            number,
-            String::new(),
-            "1.pdf",
-            "ocr",
-            vec![],
-        );
+        let sidecar =
+            ReviewSidecar::from_template(&template, number, String::new(), "1.pdf", "ocr", vec![]);
         assert_eq!(
             sidecar.fields["job_number"].value.as_deref(),
             Some("17975654")
         );
         assert_eq!(sidecar.status, "matched");
         assert!(routes_to_processed(&template, &sidecar));
-        let mut blank = ReviewSidecar::from_template(
-            &template,
-            number,
-            String::new(),
-            "1.pdf",
-            "ocr",
-            vec![],
-        );
+        let mut blank =
+            ReviewSidecar::from_template(&template, number, String::new(), "1.pdf", "ocr", vec![]);
         apply_part_code(&mut blank, None);
         assert_eq!(blank.fields["part_code"].value, None);
         assert_eq!(blank.status, "matched_incomplete");
         assert_eq!(blank.overall_confidence, sidecar.overall_confidence);
         assert!(!routes_to_processed(&template, &blank));
-        let mut coded = ReviewSidecar::from_template(
-            &template,
-            number,
-            String::new(),
-            "1.pdf",
-            "ocr",
-            vec![],
-        );
+        let mut coded =
+            ReviewSidecar::from_template(&template, number, String::new(), "1.pdf", "ocr", vec![]);
         apply_part_code(&mut coded, Some("4AHTRA0980L"));
         assert_eq!(
             coded.fields["part_code"].value.as_deref(),
@@ -3375,12 +3735,26 @@ mod tests {
                 .as_deref(),
             Some("1234567")
         );
-        assert!(ReviewSidecar::from_template(&template, short, String::new(), "1.pdf", "ocr", vec![])
-            .fields["job_number"]
+        assert!(ReviewSidecar::from_template(
+            &template,
+            short,
+            String::new(),
+            "1.pdf",
+            "ocr",
+            vec![]
+        )
+        .fields["job_number"]
             .value
             .is_none());
-        assert!(ReviewSidecar::from_template(&template, long, String::new(), "1.pdf", "ocr", vec![])
-            .fields["job_number"]
+        assert!(ReviewSidecar::from_template(
+            &template,
+            long,
+            String::new(),
+            "1.pdf",
+            "ocr",
+            vec![]
+        )
+        .fields["job_number"]
             .value
             .is_none());
         assert!(!routes_to_processed(
@@ -3450,6 +3824,172 @@ mod tests {
     }
 
     #[test]
+    fn job_card_labels_match_forms_and_glued_drawings() {
+        let template = load_repo_template("Production_jobcard.json");
+        let stock = load_repo_template("Production_stock.json");
+        for text in [
+            "Job Number 17975654",
+            "JobNo 1234567",
+            "Job No 17975654",
+            "Created by PRO JobCard",
+            "Job Card",
+            "Drawing Job'Number 17975510 legend",
+            "Jop;Number 17975961",
+            "JOB-NUMBER 17975654",
+            "job.card",
+            "Jop Number 17975654",
+            "Job\u{2019}Number 17975510",
+        ] {
+            assert_eq!(
+                classify(&[template.clone(), stock.clone()], text, &[])
+                    .unwrap()
+                    .template
+                    .id,
+                "Production_jobcard",
+                "{text}"
+            );
+        }
+        assert!(classify(&[template.clone()], "JobNotes for the team", &[]).is_none());
+        assert!(classify(&[template.clone()], "Safe Work Procedure", &[]).is_none());
+        assert!(classify(&[template.clone()], "numerical job", &[]).is_none());
+
+        let glued = ReviewSidecar::from_template(
+            &template,
+            "Drawing Job'Number 17975510 legend",
+            String::new(),
+            "1_034.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            glued.fields["job_number"].value.as_deref(),
+            Some("17975510")
+        );
+        assert_eq!(glued.status, "matched");
+
+        let jop = ReviewSidecar::from_template(
+            &template,
+            "Jop;Number 17975961",
+            String::new(),
+            "1_042.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(jop.fields["job_number"].value.as_deref(), Some("17975961"));
+
+        let below = ReviewSidecar::from_template(
+            &template,
+            "Job Number: + 5\n17992834\n",
+            String::new(),
+            "1_011.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            below.fields["job_number"].value.as_deref(),
+            Some("17992834")
+        );
+        assert_eq!(below.status, "matched");
+
+        let right_wins = ReviewSidecar::from_template(
+            &template,
+            "Job Number 11111111\n17992834\n",
+            String::new(),
+            "right.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            right_wins.fields["job_number"].value.as_deref(),
+            Some("11111111")
+        );
+
+        let cell_text = "Job Gy\n. Job Number: + . ' : - 5 — ot\n. . junk line\n17999999 later\n";
+        let boxes = vec![
+            ocr_word("Job", 373, 389, 41, 36),
+            ocr_word("Number:", 426, 389, 99, 36),
+            ocr_word("17992834", 207, 457, 361, 92),
+            ocr_word("17999999", 800, 900, 100, 30),
+        ];
+        let cell = ReviewSidecar::from_template(
+            &template,
+            cell_text,
+            String::new(),
+            "1_011.pdf",
+            "ocr",
+            boxes,
+        );
+        assert_eq!(cell.fields["job_number"].value.as_deref(), Some("17992834"));
+
+        let footer = ReviewSidecar::from_template(
+            &template,
+            "Created by PRO 04/12/2026 JobCard",
+            String::new(),
+            "1_015.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(footer.fields["job_number"].value.is_none());
+        assert_eq!(footer.status, "matched_incomplete");
+        assert!(!routes_to_processed(&template, &footer));
+
+        let seven_on_next = ReviewSidecar::from_template(
+            &template,
+            "Job Number: +\n1234567\n",
+            String::new(),
+            "seven.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            seven_on_next.fields["job_number"].value.as_deref(),
+            Some("1234567")
+        );
+        let seven_blocked = ReviewSidecar::from_template(
+            &template,
+            "Job Number: x\n1234567\n",
+            String::new(),
+            "blocked.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(seven_blocked.fields["job_number"].value.is_none());
+        assert_eq!(seven_blocked.status, "matched_incomplete");
+        assert!(!routes_to_processed(&template, &seven_blocked));
+    }
+
+    #[test]
+    fn eight_digit_barcode_classifies_a_job_card_before_keywords() {
+        let job = load_repo_template("Production_jobcard.json");
+        let stock = load_repo_template("Production_stock.json");
+        let templates = [stock.clone(), job.clone()];
+        let hit =
+            classify_jobcard_barcode(&templates, &["JobCard".into(), " 17975654 ".into()]).unwrap();
+        assert_eq!(hit.template.id, "Production_jobcard");
+        assert_eq!(hit.keyword, "17975654");
+        assert_eq!(hit.via, VIA_BARCODE);
+        assert!(
+            classify_jobcard_barcode(&[stock.clone(), job.clone()], &["1234567".into()]).is_none()
+        );
+        assert!(
+            classify_jobcard_barcode(&[stock.clone(), job.clone()], &["123456789".into()])
+                .is_none()
+        );
+        assert!(classify_jobcard_barcode(&[stock], &["17975654".into()]).is_none());
+    }
+
+    fn ocr_word(text: &str, x: u32, y: u32, w: u32, h: u32) -> crate::ocr::OcrBox {
+        crate::ocr::OcrBox {
+            text: text.to_string(),
+            x,
+            y,
+            w,
+            h,
+            page: 1,
+        }
+    }
+
+    #[test]
     fn job_card_barcode_is_the_primary_job_number() {
         let template = load_repo_template("Production_jobcard.json");
         let stock = load_repo_template("Production_stock.json");
@@ -3466,17 +4006,32 @@ mod tests {
         assert!(stock.fields.iter().all(|field| field.barcode.is_none()));
 
         let text = "Job Number 11111111\nJob Qty 10";
-        let mut sidecar =
-            ReviewSidecar::from_template(&template, text, String::new(), "1.pdf", "text-layer", vec![]);
-        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("11111111"));
+        let mut sidecar = ReviewSidecar::from_template(
+            &template,
+            text,
+            String::new(),
+            "1.pdf",
+            "text-layer",
+            vec![],
+        );
+        assert_eq!(
+            sidecar.fields["job_number"].value.as_deref(),
+            Some("11111111")
+        );
         assert!(!apply_bottom_right_barcode(&template, &mut sidecar, &[]));
-        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("11111111"));
+        assert_eq!(
+            sidecar.fields["job_number"].value.as_deref(),
+            Some("11111111")
+        );
         assert!(!apply_bottom_right_barcode(
             &template,
             &mut sidecar,
             &["JobCard".into(), "12345".into(), "123456789".into()]
         ));
-        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("11111111"));
+        assert_eq!(
+            sidecar.fields["job_number"].value.as_deref(),
+            Some("11111111")
+        );
         assert_eq!(sidecar.status, "matched");
 
         assert!(apply_bottom_right_barcode(
@@ -3484,7 +4039,10 @@ mod tests {
             &mut sidecar,
             &["nope".into(), "17975654".into()]
         ));
-        assert_eq!(sidecar.fields["job_number"].value.as_deref(), Some("17975654"));
+        assert_eq!(
+            sidecar.fields["job_number"].value.as_deref(),
+            Some("17975654")
+        );
         assert_eq!(sidecar.fields["job_number"].confidence, 1.0);
         assert_eq!(sidecar.status, "matched");
         assert!(routes_to_processed(&template, &sidecar));
@@ -3493,12 +4051,25 @@ mod tests {
             Some("17975654.pdf")
         );
 
-        let mut missing =
-            ReviewSidecar::from_template(&template, "Job Number", String::new(), "1.pdf", "ocr", vec![]);
+        let mut missing = ReviewSidecar::from_template(
+            &template,
+            "Job Number",
+            String::new(),
+            "1.pdf",
+            "ocr",
+            vec![],
+        );
         assert!(missing.fields["job_number"].value.is_none());
         assert_eq!(missing.status, "matched_incomplete");
-        assert!(apply_bottom_right_barcode(&template, &mut missing, &[" 123456 ".into()]));
-        assert_eq!(missing.fields["job_number"].value.as_deref(), Some("123456"));
+        assert!(apply_bottom_right_barcode(
+            &template,
+            &mut missing,
+            &[" 123456 ".into()]
+        ));
+        assert_eq!(
+            missing.fields["job_number"].value.as_deref(),
+            Some("123456")
+        );
         assert_eq!(missing.status, "matched");
         assert!(routes_to_processed(&template, &missing));
 
@@ -3521,7 +4092,9 @@ mod tests {
     }
 
     fn load_repo_template(name: &str) -> Template {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates").join(name);
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../templates")
+            .join(name);
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 
@@ -3546,9 +4119,20 @@ mod tests {
             job.paths.as_ref().unwrap().intake
         );
 
-        let loaded = load_templates(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../templates").as_path()).unwrap();
-        let stock_index = loaded.iter().position(|template| template.id == "Production_stock").unwrap();
-        let job_index = loaded.iter().position(|template| template.id == "Production_jobcard").unwrap();
+        let loaded = load_templates(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../templates")
+                .as_path(),
+        )
+        .unwrap();
+        let stock_index = loaded
+            .iter()
+            .position(|template| template.id == "Production_stock")
+            .unwrap();
+        let job_index = loaded
+            .iter()
+            .position(|template| template.id == "Production_jobcard")
+            .unwrap();
         assert!(job_index < stock_index);
 
         let mixed = "\
@@ -3559,11 +4143,17 @@ Batch No: 12345678
 Part Code: 4AHTRA0980L
 ";
         assert_eq!(
-            classify(&[job.clone(), stock.clone()], mixed, &[]).unwrap().template.id,
+            classify(&[job.clone(), stock.clone()], mixed, &[])
+                .unwrap()
+                .template
+                .id,
             "Production_stock"
         );
         assert_eq!(
-            classify(&[stock.clone(), job.clone()], "Job Number 17975654", &[]).unwrap().template.id,
+            classify(&[stock.clone(), job.clone()], "Job Number 17975654", &[])
+                .unwrap()
+                .template
+                .id,
             "Production_jobcard"
         );
         for label in [
@@ -3573,22 +4163,38 @@ Part Code: 4AHTRA0980L
             "Batch No:",
         ] {
             assert_eq!(
-                classify(&[job.clone(), stock.clone()], label, &[]).unwrap().template.id,
+                classify(&[job.clone(), stock.clone()], label, &[])
+                    .unwrap()
+                    .template
+                    .id,
                 "Production_stock",
                 "{label}"
             );
         }
         assert!(classify(&[stock.clone()], "Safe Work Procedure", &[]).is_none());
 
-        let sidecar = ReviewSidecar::from_template(&stock, mixed, String::new(), "1.pdf", "ocr", vec![]);
-        assert_eq!(sidecar.fields["batch_no"].value.as_deref(), Some("12345678"));
-        assert_eq!(sidecar.fields["part_code"].value.as_deref(), Some("4AHTRA0980L"));
+        let sidecar =
+            ReviewSidecar::from_template(&stock, mixed, String::new(), "1.pdf", "ocr", vec![]);
+        assert_eq!(
+            sidecar.fields["batch_no"].value.as_deref(),
+            Some("12345678")
+        );
+        assert_eq!(
+            sidecar.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980L")
+        );
         assert_eq!(sidecar.status, "matched");
         assert!((sidecar.overall_confidence - 1.0).abs() < f64::EPSILON);
         assert!(routes_to_processed(&stock, &sidecar));
         let document_name = format!("{}4AHTRA0980L", today_yyyymmdd());
-        assert_eq!(sidecar.fields["document_name"].value.as_deref(), Some(document_name.as_str()));
-        assert_eq!(planned_archive_name(&stock, &sidecar).as_deref(), Some(format!("{document_name}.pdf").as_str()));
+        assert_eq!(
+            sidecar.fields["document_name"].value.as_deref(),
+            Some(document_name.as_str())
+        );
+        assert_eq!(
+            planned_archive_name(&stock, &sidecar).as_deref(),
+            Some(format!("{document_name}.pdf").as_str())
+        );
         let parts = prepare_filehold(&stock, &sidecar).unwrap();
         assert_eq!(parts.document_name, document_name);
         assert_eq!(parts.archive_name, format!("{document_name}.pdf"));
@@ -3604,12 +4210,19 @@ Part Code: 4AHTRA0980L
         assert!(render_output_csv(&stock, &sidecar, "ignored.pdf").is_none());
 
         let batch_only = "Batch No: 654321";
-        let batch_sidecar = ReviewSidecar::from_template(&stock, batch_only, String::new(), "2.pdf", "ocr", vec![]);
+        let batch_sidecar =
+            ReviewSidecar::from_template(&stock, batch_only, String::new(), "2.pdf", "ocr", vec![]);
         assert_eq!(batch_sidecar.fields["part_code"].value, None);
-        let batch_meta = prepare_filehold(&stock, &batch_sidecar).unwrap().metadata.unwrap();
+        let batch_meta = prepare_filehold(&stock, &batch_sidecar)
+            .unwrap()
+            .metadata
+            .unwrap();
         assert_eq!(
             batch_meta,
-            format!(r#"{{"Jobcard Number":"","FileDate":"{}"}}"#, today_dd_mm_yyyy())
+            format!(
+                r#"{{"Jobcard Number":"","FileDate":"{}"}}"#,
+                today_dd_mm_yyyy()
+            )
         );
         assert!(!batch_meta.contains("Part Code"));
         assert!(!batch_meta.contains("BatchNo"));
@@ -3623,11 +4236,16 @@ Part Code: 4AHTRA0980L
         assert!(render_output_csv(&stock, &batch_sidecar, "ignored.pdf").is_none());
 
         let noisy = "Batch No: 12345678\n350pcs 1st 10th\nBAYFORD-500560\n4AHTRA0980L";
-        let noisy_sidecar = ReviewSidecar::from_template(&stock, noisy, String::new(), "3.pdf", "ocr", vec![]);
-        assert_eq!(noisy_sidecar.fields["part_code"].value.as_deref(), Some("4AHTRA0980L"));
+        let noisy_sidecar =
+            ReviewSidecar::from_template(&stock, noisy, String::new(), "3.pdf", "ocr", vec![]);
+        assert_eq!(
+            noisy_sidecar.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980L")
+        );
 
         for text in ["Batch No: 12345", "Batch No: 123456789"] {
-            let sidecar = ReviewSidecar::from_template(&stock, text, String::new(), "4.pdf", "ocr", vec![]);
+            let sidecar =
+                ReviewSidecar::from_template(&stock, text, String::new(), "4.pdf", "ocr", vec![]);
             assert!(sidecar.fields["batch_no"].value.is_none(), "{text}");
             assert_eq!(sidecar.status, "matched_incomplete");
             assert!(!routes_to_processed(&stock, &sidecar));

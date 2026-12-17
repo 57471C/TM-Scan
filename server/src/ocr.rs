@@ -16,7 +16,9 @@
 //! `process_pdf` uses it only after the full page matched no template.
 //!
 //! [`read_bottom_right_barcode`] decodes the JobCard barcode in the bottom-right
-//! corner. That path is only used when the matched template asks for it.
+//! corner. On Production intake that read runs before keyword classification,
+//! and again on the sticker-crop retries when the first read failed. A matched
+//! job card still uses the payload as `job_number`.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -25,8 +27,8 @@ use std::io::ErrorKind;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RENDER_DPI: &str = "300";
@@ -362,12 +364,7 @@ fn bottom_right_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
     if y >= page_h {
         y = page_h - 1;
     }
-    (
-        x,
-        y,
-        (page_w - x).max(1),
-        (page_h - y).max(1),
-    )
+    (x, y, (page_w - x).max(1), (page_h - y).max(1))
 }
 
 struct GrayImage {
@@ -470,7 +467,10 @@ fn render_region_gray(pdf: &Path, work: &Path, x: u32, y: u32, w: u32, h: u32) -
     }
     let image = work.join("barcode.pgm");
     if !image.is_file() {
-        bail!("pdftoppm did not write a grayscale crop at {}", image.display());
+        bail!(
+            "pdftoppm did not write a grayscale crop at {}",
+            image.display()
+        );
     }
     Ok(image)
 }
