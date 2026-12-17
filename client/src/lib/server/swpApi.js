@@ -9,7 +9,7 @@ import {
   docRequest,
   echoSetting,
   lookupKey,
-  parseBoltBagDescription,
+  parseBoltBagPart,
   parseDocPayload,
   parseStaffPayload,
   parseStoredSwpConfig,
@@ -188,15 +188,15 @@ export async function lookupSwpValue(field, value, options = {}) {
 }
 
 /**
- * Look up a Production job-card part code through GetBoltBagParts.
+ * Look up a Production job card through GetBoltBagParts.
  * The token stays on the server. A failure is a fixed message with no response body.
+ * The part code comes from the response. The description may be empty.
  * @param {unknown} jobNumber
- * @param {unknown} partCode
  * @param {{ file?: string, env?: NodeJS.ProcessEnv, fetchImpl?: typeof fetch }} [options]
  */
-export async function lookupPartDescription(jobNumber, partCode, options = {}) {
+export async function lookupJobPart(jobNumber, options = {}) {
   const failed = { ok: false, error: 'Lookup failed' };
-  const plan = partLookupPlan(jobNumber, partCode);
+  const plan = partLookupPlan(jobNumber);
   if (!plan.call) return failed;
   const file = options.file || swpApiFilePath();
   const env = options.env || process.env;
@@ -229,9 +229,10 @@ export async function lookupPartDescription(jobNumber, partCode, options = {}) {
   } catch {
     return failed;
   }
-  const description = parseBoltBagDescription(payload, plan.partCode);
-  if (!description || description.includes(config.token)) return failed;
-  return { ok: true, part_description: description };
+  const parsed = parseBoltBagPart(payload);
+  if (!parsed) return failed;
+  if (parsed.partCode.includes(config.token) || parsed.description.includes(config.token)) return failed;
+  return { ok: true, part_code: parsed.partCode, part_description: parsed.description };
 }
 
 export function saveSwpConfig(input, file = swpApiFilePath(), env = process.env) {

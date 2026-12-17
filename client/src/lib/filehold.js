@@ -94,16 +94,14 @@ export function fileHoldResult(status, body, token) {
 export const PART_CODE_NOT_READY = 'Part code is not ready';
 
 /**
- * Hide a stale part-code refusal once the part code is filled in or the Vision
- * lookup has returned a description. Other FileHold errors stay.
+ * Hide a stale part-code refusal once the part code is filled in.
+ * A description on its own does not clear the banner. Other FileHold errors stay.
  * @param {unknown} error
  * @param {unknown} partCode
- * @param {unknown} [partDescription]
  */
-export function reviewFileHoldError(error, partCode, partDescription) {
+export function reviewFileHoldError(error, partCode) {
   const message = typeof error === 'string' ? error.trim() : '';
-  const ready = String(partCode ?? '').trim() || String(partDescription ?? '').trim();
-  if (message === PART_CODE_NOT_READY && ready) return '';
+  if (message === PART_CODE_NOT_READY && String(partCode ?? '').trim()) return '';
   return message;
 }
 

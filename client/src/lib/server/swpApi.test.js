@@ -18,7 +18,7 @@ import {
   boltBagRequest,
   lookupPlan,
   normalizeSwpConfig,
-  parseBoltBagDescription,
+  parseBoltBagPart,
   parseDocPayload,
   parseStaffPayload,
   partLookupPlan,
@@ -26,7 +26,7 @@ import {
   redactSecret,
   staffRequest
 } from '../swpApi.js';
-import { echoSwpField, loadSwpSettings, lookupPartDescription, lookupSwpValue, saveSwpConfig } from './swpApi.js';
+import { echoSwpField, loadSwpSettings, lookupJobPart, lookupSwpValue, saveSwpConfig } from './swpApi.js';
 
 const TOKEN = 'swp-token-9f3a';
 
@@ -230,7 +230,7 @@ test('a review lookup posts to Vision and returns names without the token', asyn
   }
 });
 
-test('a job-card part lookup reads the description for that part code', async () => {
+test('a job-card lookup reads the part code and description for that job', async () => {
   const payload = {
     status: 'ok',
     data: {
@@ -240,19 +240,42 @@ test('a job-card part lookup reads the description for that part code', async ()
       }
     }
   };
-  assert.equal(parseBoltBagDescription(payload, '4ahtra0980l'), 'HB TR ang 980[1021.8]6.36 L');
-  assert.equal(parseBoltBagDescription(payload, '40AHTRA0980'), 'HB TR ang');
-  assert.equal(parseBoltBagDescription(payload, '4AHTRA0980R'), null);
-  assert.equal(parseBoltBagDescription({ status: 'error', data: payload.data }, '4AHTRA0980L'), null);
-  assert.deepEqual(partLookupPlan('17975654', '4AHTRA0980L'), {
+  assert.deepEqual(parseBoltBagPart(payload), {
+    partCode: '4AHTRA0980L',
+    description: 'HB TR ang 980[1021.8]6.36 L'
+  });
+  assert.deepEqual(parseBoltBagPart({ status: 'error', data: payload.data }), null);
+  assert.deepEqual(parseBoltBagPart({ status: 'ok', data: {} }), null);
+  assert.deepEqual(parseBoltBagPart({ status: 'ok', data: { PartCode: '3LP1' } }), {
+    partCode: '3LP1',
+    description: ''
+  });
+  assert.deepEqual(
+    parseBoltBagPart({
+      status: 'ok',
+      data: { '4AHTRA0980L': { parts: [{ ic: '40AHTRA0980', des: 'HB TR ang' }] } }
+    }),
+    { partCode: '4AHTRA0980L', description: '' }
+  );
+  assert.deepEqual(
+    parseBoltBagPart({
+      status: 'ok',
+      data: {
+        '4AHTRA0980R': { des: 'right' },
+        '4AHTRA0980L': { des: 'left' }
+      }
+    }),
+    { partCode: '4AHTRA0980L;4AHTRA0980R', description: '' }
+  );
+  assert.deepEqual(partLookupPlan('  17975654  '), {
     call: true,
     invalid: false,
-    jobNumber: '17975654',
-    partCode: '4AHTRA0980L'
+    jobNumber: '17975654'
   });
-  assert.equal(partLookupPlan('17975654', '   ').call, false);
-  assert.equal(partLookupPlan('17975654', '   ').invalid, false);
-  assert.equal(partLookupPlan('12', '4AHTRA0980L').invalid, true);
+  assert.equal(partLookupPlan('   ').call, false);
+  assert.equal(partLookupPlan('   ').invalid, false);
+  assert.equal(partLookupPlan('12').call, false);
+  assert.equal(partLookupPlan('12').invalid, true);
   assert.equal(isPartLookupReview('review', 'Production_jobcard'), true);
   assert.equal(isPartLookupReview('review', 'AccountsAP'), false);
   assert.equal(isPartLookupReview('processed', 'Production_jobcard'), false);
@@ -274,18 +297,24 @@ test('a job-card part lookup reads the description for that part code', async ()
     const fetchImpl = async (url, init) => {
       calls.push({ url: String(url), init });
       const body = JSON.parse(String(init.body));
-      if (body.JobcardNumber !== '17975654') return { status: 500, json: async () => ({ status: 'error' }) };
-      return { status: 200, json: async () => payload };
+      assert.deepEqual(Object.keys(body), ['JobcardNumber']);
+      if (body.JobcardNumber === '17975654') return { status: 200, json: async () => payload };
+      if (body.JobcardNumber === '17975655') return { status: 200, json: async () => ({ status: 'ok', data: {} }) };
+      return { status: 500, json: async () => ({ status: 'error' }) };
     };
-    const found = await lookupPartDescription('17975654', '4AHTRA0980L', { file, env: {}, fetchImpl });
-    assert.deepEqual(found, { ok: true, part_description: 'HB TR ang 980[1021.8]6.36 L' });
+    const found = await lookupJobPart('17975654', { file, env: {}, fetchImpl });
+    assert.deepEqual(found, {
+      ok: true,
+      part_code: '4AHTRA0980L',
+      part_description: 'HB TR ang 980[1021.8]6.36 L'
+    });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].init.headers['x-api-key'], TOKEN);
     assert.equal(JSON.stringify(found).includes(TOKEN), false);
-    const missed = await lookupPartDescription('17975654', '4AHTRA0980R', { file, env: {}, fetchImpl });
+    const missed = await lookupJobPart('17975655', { file, env: {}, fetchImpl });
     assert.deepEqual(missed, { ok: false, error: 'Lookup failed' });
-    const accounts = await lookupPartDescription('12', '4AHTRA0980L', { file, env: {}, fetchImpl });
-    assert.deepEqual(accounts, { ok: false, error: 'Lookup failed' });
+    const invalid = await lookupJobPart('12', { file, env: {}, fetchImpl });
+    assert.deepEqual(invalid, { ok: false, error: 'Lookup failed' });
     assert.equal(calls.length, 2);
   } finally {
     await rm(dir, { recursive: true, force: true });

@@ -150,7 +150,7 @@
   let focusSnapshot = {};
   /** @type {Record<string, string>} */
   let lookupError = {};
-  /** Quiet note for a Production part-code lookup. It does not block approve. */
+  /** Quiet note for a Production job-number lookup. It does not block approve. */
   let partLookupNote = '';
   /** @type {Record<string, boolean>} */
   let lookupBusy = {};
@@ -358,17 +358,23 @@
       captureError = 'No text in that area';
       return;
     }
-    if (!Object.hasOwn(focusSnapshot, name)) {
-      const field = reviewFields.find((item) => item.name === name);
-      focusSnapshot[name] = field ? String(fieldValue(field) ?? '') : '';
-    }
+    const field = reviewFields.find((item) => item.name === name);
+    const previous = Object.hasOwn(focusSnapshot, name)
+      ? focusSnapshot[name]
+      : field
+        ? String(fieldValue(field) ?? '')
+        : '';
+    if (!Object.hasOwn(focusSnapshot, name)) focusSnapshot[name] = previous;
     rememberDraft(name, value);
     captureField = '';
     captureError = '';
     activeField = name;
-    tick().then(() => focusFieldInput(name));
+    tick().then(() => {
+      focusFieldInput(name);
+      // Focusing snapshots the captured value. Keep the previous one so leaving job_number still requests.
+      if (name === 'job_number') focusSnapshot.job_number = previous;
+    });
     if (name === 'doc_id' || name === 'staff_id') void lookupEditedField(name, value);
-    if (name === 'part_code') void lookupPartCode(liveField('job_number'), value);
   }
 
   /** @param {CustomEvent<{ text?: string }>} event */
@@ -476,40 +482,36 @@
   }
 
   /**
-   * Look up the description for a Production job-card part code.
-   * An empty code clears the description. A failed lookup clears it too.
+   * Fill the part code and the display description from the job number.
+   * An empty job number clears the description and leaves a typed part code.
+   * A failed lookup leaves both fields as they are.
    * @param {unknown} jobNumber
-   * @param {unknown} partCode
-   * @param {{ quietInvalid?: boolean, epoch?: number }} [options]
    */
-  async function lookupPartCode(jobNumber, partCode, options = {}) {
+  async function lookupJobNumber(jobNumber) {
     const templateId = data.selected?.template_id;
     if (!isPartLookupReview(data.folder, templateId)) return;
-    const epoch = options.epoch ?? selectionEpoch;
-    const plan = partLookupPlan(jobNumber, partCode);
+    const epoch = selectionEpoch;
+    const plan = partLookupPlan(jobNumber);
     if (!plan.call) {
-      if (!String(partCode ?? '').trim()) {
+      if (!String(jobNumber ?? '').trim()) {
         partLookupNote = '';
         fieldDraft = { ...fieldDraft, part_description: '' };
         return;
       }
-      if (plan.invalid) {
-        fieldDraft = { ...fieldDraft, part_description: '' };
-        if (!options.quietInvalid) partLookupNote = 'Lookup failed';
-      }
+      if (plan.invalid) partLookupNote = 'Lookup failed';
       return;
     }
-    const seq = (lookupSeq.part_code || 0) + 1;
-    lookupSeq = { ...lookupSeq, part_code: seq };
+    const seq = (lookupSeq.job_number || 0) + 1;
+    lookupSeq = { ...lookupSeq, job_number: seq };
     partLookupNote = '';
-    lookupBusy = { ...lookupBusy, part_code: true };
-    const stillCurrent = () => epoch === selectionEpoch && lookupSeq.part_code === seq;
+    lookupBusy = { ...lookupBusy, job_number: true };
+    const stillCurrent = () => epoch === selectionEpoch && lookupSeq.job_number === seq;
     try {
       const response = await fetch('/api/part-lookup', {
         method: 'POST',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ job_number: plan.jobNumber, part_code: plan.partCode })
+        body: JSON.stringify({ job_number: plan.jobNumber })
       });
       if (!stillCurrent()) return;
       /** @type {unknown} */
@@ -520,26 +522,24 @@
         payload = null;
       }
       if (!stillCurrent()) return;
-      const description =
+      const record =
         payload && typeof payload === 'object' && !Array.isArray(payload)
-          ? String(/** @type {Record<string, unknown>} */ (payload).part_description ?? '').trim()
-          : '';
-      if (!response.ok || !payload || typeof payload !== 'object' || payload.ok !== true || !description) {
+          ? /** @type {Record<string, unknown>} */ (payload)
+          : null;
+      const partCode = typeof record?.part_code === 'string' ? record.part_code.trim() : '';
+      const description = typeof record?.part_description === 'string' ? record.part_description.trim() : '';
+      if (!response.ok || !record || record.ok !== true || !partCode) {
         partLookupNote = 'Lookup failed';
-        fieldDraft = { ...fieldDraft, part_description: '' };
         return;
       }
-      fieldDraft = { ...fieldDraft, part_description: description };
+      fieldDraft = { ...fieldDraft, part_code: partCode, part_description: description };
       partLookupNote = '';
     } catch {
-      if (stillCurrent()) {
-        partLookupNote = 'Lookup failed';
-        fieldDraft = { ...fieldDraft, part_description: '' };
-      }
+      if (stillCurrent()) partLookupNote = 'Lookup failed';
     } finally {
       if (stillCurrent()) {
         const busy = { ...lookupBusy };
-        delete busy.part_code;
+        delete busy.job_number;
         lookupBusy = busy;
       }
     }
@@ -1144,8 +1144,7 @@
       ? data.selected.filehold_error
       : '';
   $: partCodeShown = liveField('part_code', fieldDraft, data.selected, form);
-  $: partDescriptionShown = liveField('part_description', fieldDraft, data.selected, form);
-  $: fileholdError = reviewFileHoldError(approveError || storedFileHoldError, partCodeShown, partDescriptionShown);
+  $: fileholdError = reviewFileHoldError(approveError || storedFileHoldError, partCodeShown);
   $: selectedRetry = data.folder === 'processed' ? fileholdRetryStatus(data.selected) : { state: '', label: '', attempts: 0, cap: 5 };
   $: filteredDocuments = filterDocuments(data.documents || [], queueFilter, (doc) =>
     queueRowText(doc, {
@@ -1221,14 +1220,6 @@
     lookupBusy = {};
     lookupSeq = {};
     selectionEpoch += 1;
-    if (isPartLookupReview(data.folder, data.selected?.template_id)) {
-      const code = (data.selected?.fields || []).find((field) => field?.name === 'part_code')?.value;
-      const job = (data.selected?.fields || []).find((field) => field?.name === 'job_number')?.value;
-      const description = (data.selected?.fields || []).find((field) => field?.name === 'part_description')?.value;
-      if (String(code ?? '').trim() && !String(description ?? '').trim()) {
-        void lookupPartCode(job, code, { quietInvalid: true, epoch: selectionEpoch });
-      }
-    }
     if (selectedIndex >= 0) pageIndex = Math.floor(selectedIndex / PAGE_SIZE);
     if (layoutReady && data.selected?.filename && typeof CSS !== 'undefined') {
       const targetName = data.selected.filename;
@@ -2167,10 +2158,10 @@
                                   if (field.name === 'doc_id' || field.name === 'staff_id') {
                                     void lookupEditedField(field.name, value);
                                   }
-                                  if (field.name === 'part_code') {
-                                    const before = Object.hasOwn(focusSnapshot, 'part_code') ? focusSnapshot.part_code : '';
+                                  if (field.name === 'job_number') {
+                                    const before = Object.hasOwn(focusSnapshot, 'job_number') ? focusSnapshot.job_number : '';
                                     if (String(before).trim() !== String(value ?? '').trim()) {
-                                      void lookupPartCode(liveField('job_number'), value);
+                                      void lookupJobNumber(value);
                                     }
                                   }
                                 }}
@@ -2223,7 +2214,7 @@
                             </span>
                           {:else if lookupError[field.name]}
                             <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status">{lookupError[field.name]}</span>
-                          {:else if field.name === 'part_code' && partLookupNote}
+                          {:else if field.name === 'job_number' && partLookupNote}
                             <span class="mt-1 block text-xs text-rose-700 dark:text-rose-300" role="status" data-part-lookup>{partLookupNote}</span>
                           {/if}
                           {#if captureError && captureField === field.name}

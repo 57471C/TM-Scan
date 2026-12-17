@@ -1,6 +1,6 @@
 import { error, json } from '@sveltejs/kit';
 import { canUsePartLookup } from '$lib/swpApi.js';
-import { lookupPartDescription } from '$lib/server/swpApi.js';
+import { lookupJobPart } from '$lib/server/swpApi.js';
 import { userFromCookies } from '$lib/server/users.js';
 
 export async function POST({ request, cookies, url }) {
@@ -23,6 +23,6 @@ export async function POST({ request, cookies, url }) {
     throw error(400, 'Expected JSON');
   }
 
-  const result = await lookupPartDescription(body?.job_number, body?.part_code);
+  const result = await lookupJobPart(body?.job_number);
   return json(result);
 }

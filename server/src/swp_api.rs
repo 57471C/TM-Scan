@@ -150,19 +150,15 @@ const BOLT_BAG_ENDPOINT: &str = "GetBoltBagParts";
 
 /// Part details for a production job card, from GetBoltBagParts.
 ///
-/// The request is the job number. A part code already on the sidecar, from OCR
-/// or a saved edit, is kept. The lookup stores that code's description.
-/// When the sidecar has no part code, the data-object key is stored as
-/// `part_code` and its `des` as `part_description`. A failed lookup leaves a
-/// missing code empty and keeps the card in review.
+/// The request is the job number. The data-object key is stored as `part_code`
+/// and its `des` as `part_description`. A code already on the sidecar is
+/// replaced by that response. A failed lookup leaves the code empty and keeps
+/// the card in review.
 pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
     if sidecar.template_id.as_deref() != Some("Production_jobcard") {
         return;
     }
-    let existing = sidecar_value(sidecar, "part_code").filter(|value| usable_part_code(value));
-    if existing.is_none() {
-        template::apply_part_code(sidecar, None);
-    }
+    template::apply_part_code(sidecar, None);
     template::apply_part_description(sidecar, None);
     let Some(job_number) =
         sidecar_value(sidecar, "job_number").filter(|value| is_job_number(value))
@@ -186,34 +182,15 @@ pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
             let snippet = response_snippet(&raw, &config.token);
             tracing::info!("GetBoltBagParts response: {snippet}");
             match serde_json::from_str::<Value>(&raw) {
-                Ok(payload) => {
-                    if let Some(code) = existing {
-                        match description_for_part_code(&payload, &code) {
-                            Some(description) => {
-                                template::apply_part_description(sidecar, Some(&description))
-                            }
-                            None => {
-                                tracing::warn!(
-                                    "Production part lookup returned nothing for the part code"
-                                )
-                            }
-                        }
-                    } else {
-                        match parse_bolt_bag_part_code(&payload) {
-                            Some(code) => {
-                                template::apply_part_code(sidecar, Some(&code));
-                                if let Some(description) =
-                                    description_for_part_code(&payload, &code)
-                                {
-                                    template::apply_part_description(sidecar, Some(&description));
-                                }
-                            }
-                            None => {
-                                tracing::warn!("Production part lookup returned nothing usable")
-                            }
+                Ok(payload) => match parse_bolt_bag_part_code(&payload) {
+                    Some(code) => {
+                        template::apply_part_code(sidecar, Some(&code));
+                        if let Some(description) = description_for_part_code(&payload, &code) {
+                            template::apply_part_description(sidecar, Some(&description));
                         }
                     }
-                }
+                    None => tracing::warn!("Production part lookup returned nothing usable"),
+                },
                 Err(_) => tracing::warn!("Production part lookup returned an unreadable response"),
             }
         }

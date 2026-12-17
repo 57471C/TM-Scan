@@ -61,19 +61,15 @@ export function canUsePartLookup(user) {
 }
 
 /**
- * Call GetBoltBagParts only for a usable job number and part code.
- * An empty part code does not call and is not an error.
+ * Call GetBoltBagParts when the job number is 6–8 digits.
+ * An empty job number does not call and is not an error.
  * @param {unknown} jobNumber
- * @param {unknown} partCode
  */
-export function partLookupPlan(jobNumber, partCode) {
-  const next = String(partCode ?? '').trim();
-  if (!next) return { call: false, invalid: false, jobNumber: '', partCode: '' };
+export function partLookupPlan(jobNumber) {
   const job = String(jobNumber ?? '').trim();
-  if (!PART_CODE.test(next) || !JOB_NUMBER.test(job)) {
-    return { call: false, invalid: true, jobNumber: '', partCode: '' };
-  }
-  return { call: true, invalid: false, jobNumber: job, partCode: next };
+  if (!job) return { call: false, invalid: false, jobNumber: '' };
+  if (!JOB_NUMBER.test(job)) return { call: false, invalid: true, jobNumber: '' };
+  return { call: true, invalid: false, jobNumber: job };
 }
 
 /**
@@ -314,36 +310,40 @@ export function parseDocPayload(payload) {
   return { ok: true, swpName };
 }
 
+const NAMED_PART_CODE = ['PartCode', 'partCode', 'PartNumber', 'part_number', 'Part Code'];
+
 /**
- * Description for one part code in a GetBoltBagParts body.
- * The kit key's `des` wins. A component `ic` matches when the code is that item.
+ * Part code and display description from a GetBoltBagParts body.
+ * The part code is the data-object key. Its `des` is the description.
+ * A missing description is still a part code. Component `ic` values are ignored.
  * @param {unknown} payload
- * @param {unknown} partCode
- * @returns {string | null}
+ * @returns {{ partCode: string, description: string } | null}
  */
-export function parseBoltBagDescription(payload, partCode) {
-  const wanted = String(partCode ?? '').trim();
-  if (!PART_CODE.test(wanted)) return null;
+export function parseBoltBagPart(payload) {
   const data = okData(payload);
   if (!data) return null;
-  const wantedLower = wanted.toLowerCase();
-  for (const [key, value] of Object.entries(data)) {
-    if (key.toLowerCase() !== wantedLower || !value || typeof value !== 'object' || Array.isArray(value)) continue;
-    const description = cleanLabel(/** @type {Record<string, unknown>} */ (value).des);
-    if (description) return description;
+  const codes = Object.keys(data).filter((key) => PART_CODE.test(key)).sort();
+  if (codes.length === 1) {
+    const value = data[codes[0]];
+    const description =
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? cleanLabel(/** @type {Record<string, unknown>} */ (value).des) || ''
+        : '';
+    return { partCode: codes[0], description };
   }
-  for (const value of Object.values(data)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-    const parts = /** @type {Record<string, unknown>} */ (value).parts;
-    if (!Array.isArray(parts)) continue;
-    for (const part of parts) {
-      if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
-      const record = /** @type {Record<string, unknown>} */ (part);
-      const ic = typeof record.ic === 'string' ? record.ic.trim() : '';
-      if (ic.toLowerCase() !== wantedLower) continue;
-      const description = cleanLabel(record.des);
-      if (description) return description;
-    }
+  const named = namedPartCode(data);
+  if (named) return { partCode: named, description: '' };
+  if (codes.length > 1) return { partCode: codes.join(';'), description: '' };
+  return null;
+}
+
+/** @param {Record<string, unknown>} data */
+function namedPartCode(data) {
+  for (const name of NAMED_PART_CODE) {
+    const value = data[name];
+    if (typeof value !== 'string') continue;
+    const text = value.trim();
+    if (PART_CODE.test(text)) return text;
   }
   return null;
 }
