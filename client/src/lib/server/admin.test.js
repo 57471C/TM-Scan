@@ -16,17 +16,31 @@ import {
 const exec = promisify(execFile);
 const root = repoRoot();
 
+function isServerProcess(exe, cmdline) {
+  const base = String(exe || '').replace(/ \(deleted\)$/, '').split('/').pop();
+  if (base === 'tm-scan') return true;
+  const argv0 = String(cmdline || '').split(' ')[0].split('/').pop();
+  return argv0 === 'tm-scan';
+}
+
 async function serverPids() {
   const found = [];
   const entries = await readdir('/proc');
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
+    let exe = '';
+    let cmdline = '';
     try {
-      const exe = await readlink(`/proc/${name}/exe`);
-      if (exe.startsWith('/home/terry/TM-Scan/server/target/') && exe.endsWith('/tm-scan')) found.push(name);
+      exe = await readlink(`/proc/${name}/exe`);
     } catch {
-      continue;
+      exe = '';
     }
+    try {
+      cmdline = (await readFile(`/proc/${name}/cmdline`)).toString().replaceAll('\0', ' ');
+    } catch {
+      cmdline = '';
+    }
+    if (isServerProcess(exe, cmdline)) found.push(name);
   }
   return found.sort();
 }
@@ -67,6 +81,76 @@ test('vite port choice stays off 8080', () => {
     chooseClientPort((port) => port >= 5176),
     5176
   );
+});
+
+test('a tm-scan server matches by executable or command line, including a replaced binary', async () => {
+  const lib = path.join(root, 'scripts', 'lib.sh');
+  const result = await exec('bash', [
+    '-c',
+    `set -euo pipefail
+     source ${JSON.stringify(lib)}
+     check() { if is_server_process "$1" "$2"; then printf 'yes %s\\n' "$3"; else printf 'no %s\\n' "$3"; fi; }
+     check "/home/terry/TM-Scan/server/target/release/tm-scan" "" live
+     check "/home/terry/TM-Scan/server/target/release/tm-scan (deleted)" "" replaced
+     check "/tmp/other/tm-scan" "" other-path
+     check "" "/home/terry/TM-Scan/server/target/release/tm-scan" cmdline
+     check "" "/home/terry/TM-Scan/server/target/debug/tm-scan --flag" cmdline-args
+     check "/home/terry/TM-Scan/server/target/debug/deps/tm_scan-abc" "tm_scan-abc" cargo-test
+     check "/usr/bin/bash" "bash scripts/stop-server.sh" stop-script
+     check "/usr/bin/grep" "grep tm-scan server.log" mention
+     check "" "" empty`
+  ]);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /^yes live$/m);
+  assert.match(result.stdout, /^yes replaced$/m);
+  assert.match(result.stdout, /^yes other-path$/m);
+  assert.match(result.stdout, /^yes cmdline$/m);
+  assert.match(result.stdout, /^yes cmdline-args$/m);
+  assert.match(result.stdout, /^no cargo-test$/m);
+  assert.match(result.stdout, /^no stop-script$/m);
+  assert.match(result.stdout, /^no mention$/m);
+  assert.match(result.stdout, /^no empty$/m);
+});
+
+test('stop logs the killed pids and refuses to finish while one remains', async () => {
+  const lib = path.join(root, 'scripts', 'lib.sh');
+  const logDir = await mkdtemp(path.join(tmpdir(), 'tm-scan-stop-'));
+  const gone = await exec('bash', [
+    '-c',
+    `set -euo pipefail
+     source ${JSON.stringify(lib)}
+     unset TM_SCAN_DRY_RUN
+     LOG_DIR=${JSON.stringify(logDir)}
+     server_pids() {
+       local n=0
+       [[ -f "$LOG_DIR/calls" ]] && n=$(cat "$LOG_DIR/calls")
+       n=$((n + 1))
+       printf '%s' "$n" > "$LOG_DIR/calls"
+       if [[ "$n" -le 2 ]]; then printf '111\\n222\\n'; fi
+     }
+     kill_pids() { cat >/dev/null; }
+     sleep() { :; }
+     stop_server
+     printf 'exit %s\\n' $?`
+  ]);
+  assert.match(gone.stdout, /stop-server: killed pids=111,222/);
+  assert.match(gone.stdout, /exit 0/);
+  assert.doesNotMatch(gone.stdout, /still running/);
+
+  const stuck = await exec('bash', [
+    '-c',
+    `set +e
+     source ${JSON.stringify(lib)}
+     unset TM_SCAN_DRY_RUN
+     LOG_DIR=${JSON.stringify(logDir)}
+     server_pids() { printf '3530986\\n'; }
+     kill_pids() { cat >/dev/null; }
+     sleep() { :; }
+     stop_server
+     printf 'exit %s\\n' $?`
+  ]);
+  assert.match(stuck.stdout, /stop-server: killed pids=3530986 still running pids=3530986/);
+  assert.match(stuck.stdout, /exit 1/);
 });
 
 test('a process that exits during the scan does not print a cmdline error', async () => {

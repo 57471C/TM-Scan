@@ -63,14 +63,36 @@ read_cmdline() {
   { tr '\0' ' ' <"$1" || true; } 2>/dev/null
 }
 
+# True when this process is the tm-scan server, whoever started it.
+# A replaced binary stays matched: readlink appends " (deleted)".
+# argv0 is the server binary even when /proc/pid/exe cannot be read.
+is_server_process() {
+  local exe=$1
+  local cmd=$2
+  local base argv0
+  base=${exe% (deleted)}
+  base=${base##*/}
+  if [[ "$base" == "tm-scan" ]]; then
+    return 0
+  fi
+  [[ -z "$cmd" ]] && return 1
+  argv0=${cmd%% *}
+  argv0=${argv0##*/}
+  [[ "$argv0" == "tm-scan" ]]
+}
+
 server_pids() {
-  local dir pid exe
+  local dir pid exe cmd state
   for dir in /proc/[0-9]*; do
     pid=${dir#/proc/}
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
+    state=$(awk '/^State:/ { print $2; exit }' "$dir/status" 2>/dev/null || true)
+    [[ "$state" == "Z" ]] && continue
     exe=$(readlink "$dir/exe" 2>/dev/null || true)
-    case "$exe" in
-      "$SERVER_DIR"/target/*/tm-scan) printf '%s\n' "$pid" ;;
-    esac
+    cmd=$(read_cmdline "$dir/cmdline")
+    if is_server_process "$exe" "$cmd"; then
+      printf '%s\n' "$pid"
+    fi
   done
 }
 
@@ -112,7 +134,7 @@ kill_pids() {
 }
 
 stop_server() {
-  local pids
+  local pids left
   pids=$(server_pids | join_pids)
   if [[ -z "$pids" ]]; then
     log_line "stop-server: not running"
@@ -123,9 +145,21 @@ stop_server() {
     return 0
   fi
   server_pids | kill_pids -TERM
-  sleep 0.4
-  server_pids | kill_pids -KILL
-  log_line "stop-server: stopped pids=$pids"
+  left=$(server_pids | join_pids)
+  if [[ -n "$left" ]]; then
+    sleep 0.4
+    left=$(server_pids | join_pids)
+  fi
+  if [[ -n "$left" ]]; then
+    server_pids | kill_pids -KILL
+    sleep 0.2
+    left=$(server_pids | join_pids)
+  fi
+  if [[ -n "$left" ]]; then
+    log_line "stop-server: killed pids=$pids still running pids=$left"
+    return 1
+  fi
+  log_line "stop-server: killed pids=$pids"
 }
 
 start_server() {
