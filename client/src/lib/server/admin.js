@@ -94,14 +94,55 @@ export async function readAdminLog(env = process.env) {
   }
 }
 
-export async function adminStatus(env = process.env) {
+/** Review loads and the 15s status poll share one read for this long. */
+export const STATUS_CACHE_MS = 5000;
+
+/** @type {{ key: string, at: number, promise: Promise<string> } | null} */
+let statusCache = null;
+
+/** @param {NodeJS.ProcessEnv | Record<string, string | undefined>} env */
+function statusCacheKey(env) {
+  return `${env.TM_SCAN_ROOT || ''}\0${env.TM_SCAN_LOG_DIR || ''}`;
+}
+
+/** @param {NodeJS.ProcessEnv | Record<string, string | undefined>} env */
+async function readStatusScript(env) {
   const script = path.join(repoRoot(), 'scripts', 'status.sh');
   const result = await runCaptured(script, env, 8000);
   if (!result.ok) throw new Error(result.output || 'Could not read service status');
   return result.output;
 }
 
+/** Drop a cached status after Stop or Start so the next load sees the new process. */
+export function clearAdminStatusCache() {
+  statusCache = null;
+}
+
+/**
+ * The two lines status.sh prints. Concurrent callers share one run, and a fresh
+ * result is reused for a few seconds.
+ * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
+ */
+export async function adminStatus(env = process.env) {
+  const key = statusCacheKey(env);
+  const now = Date.now();
+  if (statusCache && statusCache.key === key && now - statusCache.at < STATUS_CACHE_MS) {
+    return statusCache.promise;
+  }
+  const at = now;
+  const promise = readStatusScript(env).then(
+    (text) => text,
+    (error) => {
+      if (statusCache && statusCache.at === at && statusCache.key === key) statusCache = null;
+      throw error;
+    }
+  );
+  statusCache = { key, at, promise };
+  return promise;
+}
+
 export async function runAdminOp(op, env = process.env) {
+  clearAdminStatusCache();
   const script = scriptPath(op);
   await access(script, constants.X_OK);
   if (DETACHED.has(op)) {

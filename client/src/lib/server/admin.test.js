@@ -7,7 +7,10 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import {
   ADMIN_OPS,
+  STATUS_CACHE_MS,
+  adminStatus,
   chooseClientPort,
+  clearAdminStatusCache,
   repoRoot,
   runAdminOp,
   timeoutFor,
@@ -276,6 +279,57 @@ test('client stop logs the killed pids and refuses to finish while one remains',
   ]);
   assert.match(stuck.stdout, /stop-client: killed pids=3018819 still running pids=3018819/);
   assert.match(stuck.stdout, /exit 1/);
+});
+
+test('pid lookup matches the process scan without walking every process', async () => {
+  const lib = path.join(root, 'scripts', 'lib.sh');
+  const started = Date.now();
+  const listed = await exec('bash', [
+    '-c',
+    `set -euo pipefail
+     source ${JSON.stringify(lib)}
+     printf 'SERVER\\n'
+     server_pids
+     printf 'CLIENT\\n'
+     client_pids`
+  ]);
+  const elapsed = Date.now() - started;
+  assert.equal(listed.stderr, '');
+  assert.ok(elapsed < 200, `pid lookup took ${elapsed}ms`);
+  const clientAt = listed.stdout.indexOf('\nCLIENT\n');
+  assert.ok(clientAt > 0);
+  const serverLines = listed.stdout.slice('SERVER\n'.length, clientAt).split('\n').filter(Boolean);
+  const clientLines = listed.stdout.slice(clientAt + '\nCLIENT\n'.length).split('\n').filter(Boolean);
+  assert.deepEqual(serverLines, await serverPids());
+  assert.deepEqual(clientLines, await clientPids());
+});
+
+test('status.sh keeps the two-line shape and returns quickly', async () => {
+  const started = Date.now();
+  const result = await exec(path.join(root, 'scripts', 'status.sh'));
+  const elapsed = Date.now() - started;
+  assert.equal(result.stderr, '');
+  assert.match(
+    result.stdout,
+    /^Rust server (running \(\d+(,\d+)*\)|stopped)\nVite client (running \(\d+(,\d+)*\)|stopped)\n$/
+  );
+  assert.ok(elapsed < 200, `status.sh took ${elapsed}ms`);
+});
+
+test('admin status is reused for a few seconds', async () => {
+  clearAdminStatusCache();
+  const firstStarted = Date.now();
+  const [first, concurrent] = await Promise.all([adminStatus(), adminStatus()]);
+  const firstElapsed = Date.now() - firstStarted;
+  assert.equal(concurrent, first);
+  assert.match(first, /^Rust server (running \(\d+(,\d+)*\)|stopped)\nVite client (running \(\d+(,\d+)*\)|stopped)$/);
+  const secondStarted = Date.now();
+  const second = await adminStatus();
+  const secondElapsed = Date.now() - secondStarted;
+  assert.equal(second, first);
+  assert.ok(secondElapsed < 40, `cached status took ${secondElapsed}ms after a ${firstElapsed}ms read`);
+  assert.ok(STATUS_CACHE_MS >= 3000 && STATUS_CACHE_MS <= 10000);
+  clearAdminStatusCache();
 });
 
 test('a process that exits during the scan does not print a cmdline error', async () => {

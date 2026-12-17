@@ -57,10 +57,50 @@ choose_client_port() {
   return 1
 }
 
-# A process can exit between the /proc glob and this read. Redirecting tr
+# A process can exit between the listing and this read. Redirecting tr
 # does not hide the shell's own "No such file" message, so the group does.
 read_cmdline() {
   { tr '\0' ' ' <"$1" || true; } 2>/dev/null
+}
+
+# State character from /proc/pid/stat. Empty when the process has already gone.
+proc_state() {
+  local stat rest
+  [[ -r "/proc/$1/stat" ]] || return 0
+  stat=$(<"/proc/$1/stat") || return 0
+  rest=${stat#*)}
+  [[ "$rest" == "$stat" ]] && return 0
+  printf '%s' "${rest:1:1}"
+}
+
+# Parent pid. The comm field can contain spaces, so this cuts at the closing paren.
+ppid_of() {
+  local stat rest
+  [[ -r "/proc/$1/stat" ]] || return 0
+  stat=$(<"/proc/$1/stat") || return 0
+  rest=${stat#*)}
+  [[ "$rest" == "$stat" ]] && return 0
+  set -- $rest
+  printf '%s' "${2:-}"
+}
+
+# pgrep -f treats the pattern as a regex. Keep a filesystem path literal.
+escape_pgrep() {
+  local raw=$1
+  raw=${raw//\\/\\\\}
+  raw=${raw//./\\.}
+  raw=${raw//[/\\[}
+  raw=${raw//]/\\]}
+  raw=${raw//^/\\^}
+  raw=${raw//\$/\\$}
+  raw=${raw//\*/\\*}
+  raw=${raw//+/\\+}
+  raw=${raw//\?/\\?}
+  raw=${raw//(/\\(}
+  raw=${raw//)/\\)}
+  raw=${raw//\{/\\\{}
+  raw=${raw//\|/\\|}
+  printf '%s' "$raw"
 }
 
 # True when this process is the tm-scan server, whoever started it.
@@ -81,19 +121,25 @@ is_server_process() {
   [[ "$argv0" == "tm-scan" ]]
 }
 
+# One pgrep for the tm-scan comm name, then the same exe/argv0 check as before.
+# Walking every /proc entry from the shell forks awk, tr, and readlink per process.
 server_pids() {
-  local dir pid exe cmd state
-  for dir in /proc/[0-9]*; do
-    pid=${dir#/proc/}
+  local pid state exe cmd
+  local -a found=()
+  while read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
     [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
-    state=$(awk '/^State:/ { print $2; exit }' "$dir/status" 2>/dev/null || true)
-    [[ "$state" == "Z" ]] && continue
-    exe=$(readlink "$dir/exe" 2>/dev/null || true)
-    cmd=$(read_cmdline "$dir/cmdline")
+    state=$(proc_state "$pid")
+    [[ "$state" == "Z" || -z "$state" ]] && continue
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    cmd=$(read_cmdline "/proc/$pid/cmdline")
     if is_server_process "$exe" "$cmd"; then
-      printf '%s\n' "$pid"
+      found+=("$pid")
     fi
-  done
+  done < <(pgrep -x tm-scan || true)
+  if ((${#found[@]})); then
+    printf '%s\n' "${found[@]}" | sort -n
+  fi
 }
 
 # True when this process is the Vite dev server for this client, whoever started it.
@@ -143,20 +189,40 @@ is_client_process() {
   return 1
 }
 
-client_pids() {
-  local dir pid exe cmd cwd state
-  for dir in /proc/[0-9]*; do
-    pid=${dir#/proc/}
-    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && continue
-    state=$(awk '/^State:/ { print $2; exit }' "$dir/status" 2>/dev/null || true)
-    [[ "$state" == "Z" ]] && continue
-    exe=$(readlink "$dir/exe" 2>/dev/null || true)
-    cmd=$(read_cmdline "$dir/cmdline")
-    cwd=$(readlink "$dir/cwd" 2>/dev/null || true)
-    if is_client_process "$exe" "$cmd" "$cwd"; then
-      printf '%s\n' "$pid"
+# Remember a Vite dev process and the npm/sh parents above it.
+# Those parents omit the client path from their command line, so pgrep cannot see them.
+append_client_chain() {
+  local pid=$1 exe cmd cwd state
+  while [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 ]]; do
+    [[ -n "${seen[$pid]:-}" ]] && return 0
+    seen[$pid]=1
+    [[ "$pid" == "$$" || "$pid" == "$PPID" ]] && return 0
+    state=$(proc_state "$pid")
+    [[ -z "$state" ]] && return 0
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    cmd=$(read_cmdline "/proc/$pid/cmdline")
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+    if [[ "$state" != "Z" ]] && is_client_process "$exe" "$cmd" "$cwd"; then
+      found+=("$pid")
     fi
+    pid=$(ppid_of "$pid")
   done
+}
+
+# One pgrep for command lines that name this client directory, then the parent chain.
+# esbuild matches the path and is dropped by is_client_process. Another project's Vite does not match.
+client_pids() {
+  local pid pattern
+  local -a found=()
+  declare -A seen=()
+  pattern=$(escape_pgrep "${CLIENT_DIR}/")
+  while read -r pid; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    append_client_chain "$pid"
+  done < <(pgrep -f -- "$pattern" || true)
+  if ((${#found[@]})); then
+    printf '%s\n' "${found[@]}" | sort -n | awk 'NF && !seen[$1]++'
+  fi
 }
 
 join_pids() {
