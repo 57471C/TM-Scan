@@ -23,6 +23,7 @@ function unavailable() {
     pie: [],
     durations: [],
     points: [],
+    perMinute: 0,
     generatedAt: '',
     templates: []
   };
@@ -70,6 +71,7 @@ export async function statsForUser(user) {
         percent: Math.round((bucket.count / maxDuration) * 100)
       })),
       points: summary.points,
+      perMinute: summary.perMinute,
       generatedAt: now.toISOString(),
       templates: summary.templates.map((item) => ({
         label: labelFor(item.templateId, templates),

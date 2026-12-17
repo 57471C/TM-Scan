@@ -158,25 +158,56 @@ test('summarizeMetrics counts windows, queues, rates, and duration', () => {
   const accounts = summary.templates.find((item) => item.templateId === 'AccountsAP');
   assert.equal(accounts.successRate, null);
   assert.equal(accounts.exceptionRate, 0);
+  assert.equal(summary.perMinute, 1);
 });
 
-test('the processing-time plot puts later documents to the right and longer ones higher', () => {
+test('docs per minute ignores a finish older than 60 seconds', () => {
+  const summary = summarizeMetrics(
+    [
+      {
+        template_id: 'swp',
+        status: 'processed',
+        intake_time: '2026-12-17T11:59:20.000Z',
+        processed_time: '2026-12-17T11:59:30.000Z'
+      },
+      {
+        template_id: 'swp',
+        status: 'processed',
+        intake_time: '2026-12-17T11:57:00.000Z',
+        processed_time: '2026-12-17T11:58:00.000Z'
+      }
+    ],
+    now
+  );
+  assert.equal(summary.perMinute, 1);
+  assert.equal(summary.processed.d30, 2);
+});
+
+test('the processing-time plot puts later documents to the right and faster ones above 1s', () => {
   const at = now.getTime();
   const plot = durationPlot(
     [
       { at: at - 30 * 24 * 60 * 60 * 1000, durationMs: 30 * 1000 },
-      { at, durationMs: 20 * 60 * 1000 }
+      { at, durationMs: 20 * 60 * 1000 },
+      { at: at - 1000, durationMs: 200 }
     ],
     at
   );
-  assert.equal(plot.dots.length, 2);
+  const yOf = Object.fromEntries(plot.yTicks.map((tick) => [tick.label, tick.y]));
+  assert.equal(plot.dots.length, 3);
   assert.ok(plot.dots[0].x < plot.dots[1].x);
-  assert.ok(plot.dots[1].y < plot.dots[0].y);
+  assert.ok(plot.dots[0].y < plot.dots[1].y);
   assert.equal(plot.dots[0].bucketId, 'under-1m');
   assert.equal(plot.dots[1].bucketId, '5m-30m');
+  assert.equal(plot.dots[2].bucketId, 'under-1m');
+  assert.ok(yOf['100ms'] < yOf['250ms']);
+  assert.ok(yOf['250ms'] < yOf['500ms']);
+  assert.ok(yOf['500ms'] < yOf['1s']);
+  assert.ok(plot.dots[2].y < yOf['1s']);
+  assert.ok(plot.dots[1].y > yOf['1s']);
   assert.equal(plot.xTicks.length, 3);
-  assert.equal(plot.yTicks.length, 6);
-  assert.equal(plot.dots[0].title.includes('s'), true);
+  assert.equal(plot.yTicks.length, 9);
+  assert.equal(plot.dots[2].title.includes('ms'), true);
 });
 
 test('a processed time exactly 24 hours ago still counts', () => {

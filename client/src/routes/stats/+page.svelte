@@ -15,10 +15,32 @@
   /** @type {ReturnType<typeof setInterval> | undefined} */
   let clock;
   let refreshing = false;
+  let shownRate = data.perMinute || 0;
+  let rateTarget = shownRate;
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let rateTimer;
 
   $: plot = durationPlot(view.points || [], Date.parse(view.generatedAt) || 0);
+  $: followRate(view.perMinute || 0);
   $: ageLabel = statsUpdatedLabel(updatedAt, shownAt);
   $: colors = Object.fromEntries(DURATION_BUCKETS.map((bucket) => [bucket.id, bucket.color]));
+
+  function followRate(next) {
+    const value = Number.isFinite(next) ? next : 0;
+    rateTarget = value;
+    clearInterval(rateTimer);
+    if (typeof window === 'undefined' || shownRate >= value) {
+      shownRate = value;
+      return;
+    }
+    rateTimer = setInterval(() => {
+      shownRate += 1;
+      if (shownRate >= rateTarget) {
+        shownRate = rateTarget;
+        clearInterval(rateTimer);
+      }
+    }, 45);
+  }
 
   function rateText(rate) {
     if (rate == null) return '—';
@@ -76,6 +98,7 @@
     return () => {
       clearTimeout(timer);
       clearInterval(clock);
+      clearInterval(rateTimer);
       document.removeEventListener('visibilitychange', arm);
     };
   });
@@ -173,7 +196,10 @@
 
       <section class="space-y-3" data-stats-duration>
         <div>
-          <h2 class="type-section-title">Processing time</h2>
+          <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+            <h2 class="type-section-title">Processing time</h2>
+            <p class="text-sm font-semibold tabular-nums text-zinc-900 dark:text-zinc-50" data-stats-rate>{shownRate} docs/min</p>
+          </div>
           <p class="mt-1 text-xs leading-5 text-zinc-600 dark:text-zinc-400">From intake to processed, for documents processed in the last 30 days.</p>
         </div>
         <div class="rounded-lg border border-zinc-200 bg-white p-3 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
@@ -204,7 +230,7 @@
                 >{tick.label}</text>
               {/each}
               {#each plot.dots as dot}
-                <circle cx={dot.x} cy={dot.y} r="2.8" fill={dot.color} fill-opacity="0.9">
+                <circle cx={dot.x} cy={dot.y} r="2.24" fill={dot.color} fill-opacity="0.9">
                   <title>{dot.title}</title>
                 </circle>
               {/each}

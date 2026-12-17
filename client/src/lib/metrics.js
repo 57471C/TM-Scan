@@ -157,6 +157,7 @@ export function summarizeMetrics(rows, now = new Date()) {
   const day = 24 * 60 * 60 * 1000;
   const cutoff = { h24: at - day, d7: at - 7 * day, d30: at - 30 * day };
   const processed = { h24: 0, d7: 0, d30: 0 };
+  let perMinute = 0;
   const queues = { intake: 0, review: 0, processed: 0, exceptions: 0 };
   /** @type {Map<string, number>} */
   const mixCounts = new Map();
@@ -184,6 +185,7 @@ export function summarizeMetrics(rows, now = new Date()) {
     if (processedMs >= cutoff.h24) processed.h24 += 1;
     if (processedMs >= cutoff.d7) processed.d7 += 1;
     processed.d30 += 1;
+    if (processedMs >= at - 60 * 1000) perMinute += 1;
     mixCounts.set(templateKey, (mixCounts.get(templateKey) || 0) + 1);
     const intakeMs = timeMs(row?.intake_time);
     if (intakeMs == null) continue;
@@ -215,7 +217,7 @@ export function summarizeMetrics(rows, now = new Date()) {
 
   points.sort((a, b) => a.at - b.at || a.durationMs - b.durationMs);
 
-  return { processed, mix, queues, durations, templates, points };
+  return { processed, mix, queues, durations, templates, points, perMinute };
 }
 
 /**
@@ -297,6 +299,7 @@ function dayLabel(ms) {
 /** @param {number} ms */
 function durationLabel(ms) {
   const value = Math.max(0, ms);
+  if (value < 1000) return `${Math.round(value)}ms`;
   if (value < 60 * 1000) return `${Math.round(value / 1000)}s`;
   if (value < 60 * 60 * 1000) {
     const minutes = value / (60 * 1000);
@@ -317,10 +320,13 @@ function bucketIndex(durationMs) {
   return index < 0 ? DURATION_BUCKETS.length - 1 : index;
 }
 
-const Y_MIN_MS = 1000;
+const Y_MIN_MS = 50;
 const Y_MAX_MS = 24 * 60 * 60 * 1000;
 const Y_MARKS = [
-  { ms: Y_MIN_MS, label: '1s' },
+  { ms: 100, label: '100ms' },
+  { ms: 250, label: '250ms' },
+  { ms: 500, label: '500ms' },
+  { ms: 1000, label: '1s' },
   { ms: 60 * 1000, label: '1m' },
   { ms: 5 * 60 * 1000, label: '5m' },
   { ms: 30 * 60 * 1000, label: '30m' },
@@ -331,16 +337,17 @@ const Y_MARKS = [
 /**
  * Scatter layout for documents finished in the last 30 days.
  * X is when processing finished, tightened to the dates that have dots.
- * Y is duration on a log scale, shorter times toward the bottom.
+ * Y is duration on a log scale from 50ms. Shorter times sit higher, so a
+ * sub-second document is above the 1s line.
  * @param {{ at?: number, durationMs?: number }[]} points
  * @param {number} nowMs
  */
 export function durationPlot(points, nowMs) {
   const width = 640;
-  const height = 228;
-  const left = 44;
+  const height = 360;
+  const left = 56;
   const right = 12;
-  const top = 12;
+  const top = 14;
   const bottom = 28;
   const plotWidth = width - left - right;
   const plotHeight = height - top - bottom;
@@ -355,7 +362,7 @@ export function durationPlot(points, nowMs) {
   const yOf = (durationMs) => {
     const value = Math.min(Y_MAX_MS, Math.max(Y_MIN_MS, durationMs));
     const t = (Math.log(value) - Math.log(Y_MIN_MS)) / (Math.log(Y_MAX_MS) - Math.log(Y_MIN_MS));
-    return round(top + (1 - t) * plotHeight);
+    return round(top + t * plotHeight);
   };
   const yTicks = Y_MARKS.map((mark) => ({ y: yOf(mark.ms), label: mark.label }));
   const dots = finite.map((point) => {
