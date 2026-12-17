@@ -5,6 +5,7 @@ mod template;
 
 use anyhow::Result;
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tokio::time::{sleep, Duration};
@@ -225,6 +226,69 @@ async fn split_for_template(path: &Path, template: &template::Template) -> Resul
     Ok(true)
 }
 
+/// Live FileHold share. Moves into this tree pick a free `-N` name.
+const FILEHOLD_MOUNT: &str = "/mnt/fh";
+
+fn is_filehold_path(path: &Path) -> bool {
+    path.starts_with(FILEHOLD_MOUNT)
+}
+
+fn entry_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Insert `-n` before the extension. Zero keeps the original name.
+fn suffixed_file_name(file_name: &OsStr, n: u32) -> std::ffi::OsString {
+    if n == 0 {
+        return file_name.to_os_string();
+    }
+    let path = Path::new(file_name);
+    let stem = path.file_stem().unwrap_or(file_name);
+    let mut name = std::ffi::OsString::from(stem);
+    name.push(format!("-{n}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    name
+}
+
+/// True when the PDF, its `.json`, or its `.csv` is already in `dir`.
+fn paired_name_taken(dir: &Path, file_name: &OsStr) -> bool {
+    let pdf = dir.join(file_name);
+    entry_exists(&pdf)
+        || entry_exists(&pdf.with_extension("json"))
+        || entry_exists(&pdf.with_extension("csv"))
+}
+
+/// Lowest name whose PDF, `.json`, and `.csv` are all absent.
+fn lowest_free_paired_name(dir: &Path, file_name: &OsStr) -> Option<std::ffi::OsString> {
+    for n in 0..10_000u32 {
+        let candidate = suffixed_file_name(file_name, n);
+        if !paired_name_taken(dir, &candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// FileHold directories get the lowest free `-N` suffix. Other directories keep the name.
+fn clash_free_file_name(dir: &Path, file_name: &OsStr) -> Option<std::ffi::OsString> {
+    if !is_filehold_path(dir) {
+        return Some(file_name.to_os_string());
+    }
+    let free = lowest_free_paired_name(dir, file_name)?;
+    if free != file_name {
+        tracing::info!(
+            "Filename clash in {}: {:?} -> {:?}",
+            dir.display(),
+            file_name,
+            free
+        );
+    }
+    Some(free)
+}
+
 fn planned_rename(
     template: &template::Template,
     sidecar: &template::ReviewSidecar,
@@ -264,11 +328,15 @@ async fn maybe_rename(
     };
 
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let new_path = parent.join(&new_name);
-
-    if new_path == dest {
+    let planned = parent.join(&new_name);
+    if planned == dest {
         return dest.to_path_buf();
     }
+    let Some(free_name) = clash_free_file_name(parent, OsStr::new(&new_name)) else {
+        tracing::error!("No free filename for {} in {}", new_name, parent.display());
+        return dest.to_path_buf();
+    };
+    let new_path = parent.join(free_name);
 
     match tokio::fs::rename(dest, &new_path).await {
         Ok(()) => {
@@ -483,7 +551,11 @@ async fn process_pdf(
         "exceptions" => exceptions,
         _ => review,
     };
-    let dest = dest_dir.join(name);
+    let Some(dest_name) = clash_free_file_name(dest_dir, name) else {
+        tracing::error!("No free filename for {:?} in {}", name, dest_dir.display());
+        return;
+    };
+    let dest = dest_dir.join(dest_name);
     if let Err(e) = tokio::fs::rename(path, &dest).await {
         tracing::error!("Move failed for {:?}: {}", path, e);
         return;
@@ -698,10 +770,16 @@ async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
     let Some(name) = pdf.file_name() else {
         return Err("FileHold accepted the PDF, but it could not be moved to archive".to_string());
     };
-    let dest_pdf = archive_dir.join(name);
+    let Some(dest_name) = clash_free_file_name(archive_dir, name) else {
+        return Err(format!(
+            "FileHold accepted the PDF, but {} has no free name in archive",
+            name.to_string_lossy()
+        ));
+    };
+    let dest_pdf = archive_dir.join(dest_name);
     let src_json = pdf.with_extension("json");
     let dest_json = dest_pdf.with_extension("json");
-    if dest_pdf.exists() || dest_json.exists() {
+    if !is_filehold_path(archive_dir) && (dest_pdf.exists() || dest_json.exists()) {
         return Err(format!(
             "FileHold accepted the PDF, but {} is already in archive",
             name.to_string_lossy()
@@ -914,10 +992,16 @@ async fn relocate_outbound_pair(pdf: &Path, exceptions: &Path) -> Result<(), Str
     if let Err(err) = tokio::fs::create_dir_all(exceptions).await {
         return Err(format!("could not create exceptions ({err})"));
     }
-    let dest_pdf = exceptions.join(name);
+    let Some(dest_name) = clash_free_file_name(exceptions, name) else {
+        return Err(format!(
+            "{} has no free name in exceptions",
+            name.to_string_lossy()
+        ));
+    };
+    let dest_pdf = exceptions.join(dest_name);
     let src_json = pdf.with_extension("json");
     let dest_json = dest_pdf.with_extension("json");
-    if dest_pdf.exists() || dest_json.exists() {
+    if !is_filehold_path(exceptions) && (dest_pdf.exists() || dest_json.exists()) {
         return Err(format!(
             "{} is already in exceptions",
             name.to_string_lossy()
@@ -1836,6 +1920,80 @@ mod tests {
         .await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         assert!(processed.join("TAKEN-4.PDF").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filehold_paths_are_the_mount_only() {
+        assert!(super::is_filehold_path(std::path::Path::new(
+            "/mnt/fh/OutPut/-Archive"
+        )));
+        assert!(super::is_filehold_path(std::path::Path::new("/mnt/fh")));
+        assert!(!super::is_filehold_path(std::path::Path::new(
+            "/mnt/fh-other/file.pdf"
+        )));
+        assert!(!super::is_filehold_path(std::path::Path::new(
+            "/mnt/k_drive/Temp/TM-Scan/archive"
+        )));
+    }
+
+    #[test]
+    fn the_lowest_free_suffix_is_shared_by_pdf_json_and_csv() {
+        let root = scratch("clash-names");
+        let dir = root.join("archive");
+        let name = std::ffi::OsStr::new("17998158.pdf");
+        assert_eq!(
+            super::lowest_free_paired_name(&dir, name).unwrap(),
+            "17998158.pdf"
+        );
+        std::fs::write(dir.join("17998158.pdf"), b"pdf").unwrap();
+        assert_eq!(
+            super::lowest_free_paired_name(&dir, name).unwrap(),
+            "17998158-1.pdf"
+        );
+        std::fs::write(dir.join("17998158-1.json"), b"{}\n").unwrap();
+        assert_eq!(
+            super::lowest_free_paired_name(&dir, name).unwrap(),
+            "17998158-2.pdf"
+        );
+        std::fs::remove_file(dir.join("17998158-1.json")).unwrap();
+        std::fs::write(dir.join("17998158-2.pdf"), b"pdf").unwrap();
+        assert_eq!(
+            super::lowest_free_paired_name(&dir, name).unwrap(),
+            "17998158-1.pdf"
+        );
+        std::fs::write(dir.join("17998158-1.csv"), b"row\n").unwrap();
+        assert_eq!(
+            super::lowest_free_paired_name(&dir, name).unwrap(),
+            "17998158-3.pdf"
+        );
+        std::fs::write(dir.join("File.PDF"), b"pdf").unwrap();
+        std::fs::write(dir.join("File.json"), b"{}\n").unwrap();
+        assert_eq!(
+            super::lowest_free_paired_name(&dir, std::ffi::OsStr::new("File.PDF")).unwrap(),
+            "File-1.PDF"
+        );
+        assert_eq!(
+            super::clash_free_file_name(&dir, name).unwrap(),
+            "17998158.pdf"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_non_filehold_archive_refuses_an_existing_name() {
+        let root = scratch("clash-keep");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        write_pair(&processed, "17998158.pdf", &invoice_sidecar(true));
+        std::fs::write(archive.join("17998158.pdf"), b"keep").unwrap();
+        let err = super::move_sent_pair(&processed.join("17998158.pdf"), &archive)
+            .await
+            .unwrap_err();
+        assert!(err.contains("already in archive"));
+        assert_eq!(std::fs::read(archive.join("17998158.pdf")).unwrap(), b"keep");
+        assert!(processed.join("17998158.pdf").exists());
+        assert!(processed.join("17998158.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -18,6 +18,7 @@ import {
 } from '../access.js';
 import { assignTemplateSidecar } from '../validation.js';
 import { fileholdConfigured, fileholdRequest } from '../filehold.js';
+import { freePairedPdfName, isFileHoldPath } from '../clashName.js';
 import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
 
@@ -188,6 +189,25 @@ function accessInputRoot(root, inputRoot) {
   }
   if (isShareMap(root) && typeof root.source === 'string') return INPUT_ROOT;
   return null;
+}
+
+/**
+ * Destination PDF name. FileHold folders append the lowest free `-N`
+ * when that stem's PDF, JSON, or CSV is already there. Other folders keep the name.
+ * @param {string | null | undefined} dir
+ * @param {string} filename
+ */
+async function placedPdfName(dir, filename) {
+  if (typeof dir !== 'string' || !isFileHoldPath(dir)) return filename;
+  let names = [];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const free = freePairedPdfName(filename, names);
+  if (!free) throw new ShareError('No free filename');
+  return free;
 }
 
 /** A PDF name inside an absolute directory. `..` and a non-directory parent are rejected. */
@@ -363,10 +383,11 @@ export async function approveDocument({ root, filename, edits, user, now = new D
 
   const archiveName = prepared?.ok ? prepared.archiveName : name;
   const outboundDir = template?.outboundDir || folderDirectory(root, 'processed');
-  const finalPdf = fileInDirectory(outboundDir, archiveName);
+  const placedName = await placedPdfName(outboundDir, archiveName);
+  const finalPdf = fileInDirectory(outboundDir, placedName);
   const finalJson = finalPdf ? sidecarPath(finalPdf) : null;
   if (!finalPdf || !finalJson) throw new ShareError('FileHold document name is not ready');
-  if (await exists(finalPdf) || await exists(finalJson)) {
+  if (!isFileHoldPath(outboundDir || '') && (await exists(finalPdf) || await exists(finalJson))) {
     throw new ShareError(`${archiveName} is already in processed`);
   }
 
@@ -385,7 +406,7 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     throw error;
   }
 
-  return { filename: archiveName, queued: Boolean(prepared?.ok) };
+  return { filename: placedName, queued: Boolean(prepared?.ok) };
 }
 
 /**
@@ -449,10 +470,11 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     : assignTemplateSidecar(read.sidecar, template, name, now.toISOString());
 
   const reviewDir = template.reviewDir || folderDirectory(root, 'review');
-  const destPdf = fileInDirectory(reviewDir, name);
+  const placedName = await placedPdfName(reviewDir, name);
+  const destPdf = fileInDirectory(reviewDir, placedName);
   const destJson = destPdf ? sidecarPath(destPdf) : null;
   if (!destPdf || !destJson) throw new ShareError('Document not found', 404);
-  if (await exists(destPdf) || await exists(destJson)) {
+  if (!isFileHoldPath(reviewDir || '') && (await exists(destPdf) || await exists(destJson))) {
     throw new ShareError(`${name} is already in review`);
   }
 
@@ -480,7 +502,7 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     throw error;
   }
 
-  return { filename: name, templateId: template.id, templateName: template.name };
+  return { filename: placedName, templateId: template.id, templateName: template.name };
 }
 
 /** @param {string} jsonPath @param {string} message */
@@ -621,9 +643,11 @@ export async function moveDocument({ root, filename, user }) {
 
   const template = summary.template_id ? templates.get(summary.template_id) : null;
   const outboundDir = template?.outboundDir || folderDirectory(root, 'processed');
-  const destPdf = fileInDirectory(outboundDir, name);
+  const placedName = await placedPdfName(outboundDir, name);
+  const destPdf = fileInDirectory(outboundDir, placedName);
   const destGroup = destPdf ? documentGroup(destPdf) : null;
   if (!destPdf || !destGroup) throw new ShareError('Document not found', 404);
+  const fileHoldDest = isFileHoldPath(outboundDir || '');
 
   const pairs = [
     [srcGroup.csv, destGroup.csv],
@@ -636,7 +660,7 @@ export async function moveDocument({ root, filename, user }) {
     const kind = await folderEntryKind(fromPath, reviewDir);
     if (kind === 'missing' || kind === 'other') continue;
     if (kind !== 'file' && kind !== 'symlink') throw new ShareError('Document not found', 404);
-    if (await pathExists(toPath)) {
+    if (!fileHoldDest && (await pathExists(toPath))) {
       throw new ShareError(`${path.basename(toPath)} is already in processed`);
     }
     planned.push({ fromPath, toPath });
@@ -650,7 +674,7 @@ export async function moveDocument({ root, filename, user }) {
   const done = [];
   try {
     for (const entry of planned) {
-      if (await pathExists(entry.toPath)) {
+      if (!fileHoldDest && (await pathExists(entry.toPath))) {
         throw new ShareError(`${path.basename(entry.toPath)} is already in processed`);
       }
       await moveEntry(entry.fromPath, entry.toPath);
@@ -667,7 +691,7 @@ export async function moveDocument({ root, filename, user }) {
     throw error;
   }
 
-  return { filename: name, moved: planned.map((entry) => path.basename(entry.fromPath)) };
+  return { filename: placedName, moved: planned.map((entry) => path.basename(entry.fromPath)) };
 }
 
 /**
@@ -780,12 +804,15 @@ async function retryDetectDocument({ root, filename, user }) {
     shareIntake: folderDirectory(root, 'intake'),
     templateId: summary.template_id
   });
-  const destPdf = fileInDirectory(intakeDir, name);
+  const placedName = await placedPdfName(intakeDir, name);
+  const destPdf = fileInDirectory(intakeDir, placedName);
   if (!destPdf) throw new ShareError('This document has no template intake folder');
   if (path.resolve(path.dirname(destPdf)) === path.resolve(located.dir)) {
     throw new ShareError('This document has no template intake folder');
   }
-  if (await pathExists(destPdf)) throw new ShareError(`${name} is already in intake`);
+  if (!isFileHoldPath(intakeDir) && (await pathExists(destPdf))) {
+    throw new ShareError(`${name} is already in intake`);
+  }
 
   await mkdir(intakeDir, { recursive: true });
   await moveEntry(group.pdf, destPdf);
@@ -801,7 +828,7 @@ async function retryDetectDocument({ root, filename, user }) {
     }
     throw error;
   }
-  return { filename: name };
+  return { filename: placedName };
 }
 
 /**
@@ -892,12 +919,15 @@ async function sendDocumentToIntake({ root, folder, filename, user }) {
     template,
     shareIntake: folderDirectory(root, 'intake')
   });
-  const destPdf = fileInDirectory(intakeDir, name);
+  const placedName = await placedPdfName(intakeDir, name);
+  const destPdf = fileInDirectory(intakeDir, placedName);
   if (!destPdf) throw new ShareError('This document has no template intake folder');
   if (path.resolve(path.dirname(destPdf)) === path.resolve(located.dir)) {
     throw new ShareError('This document has no template intake folder');
   }
-  if (await pathExists(destPdf)) throw new ShareError(`${name} is already in intake`);
+  if (!isFileHoldPath(intakeDir) && (await pathExists(destPdf))) {
+    throw new ShareError(`${name} is already in intake`);
+  }
 
   await mkdir(intakeDir, { recursive: true });
   await moveEntry(group.pdf, destPdf);
@@ -917,7 +947,7 @@ async function sendDocumentToIntake({ root, folder, filename, user }) {
     }
     throw error;
   }
-  return { filename: name };
+  return { filename: placedName };
 }
 
 /**
