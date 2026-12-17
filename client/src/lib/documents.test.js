@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { indexRowFromSummary, rowVisible, stageTimes, workspaceLists } from './documents.js';
+import { documentQueryFilter, indexRowFromSummary, rowVisible, stageTimes, workspaceLists } from './documents.js';
 
 const templates = new Map([
   ['swp', { id: 'WHS_SWP', sourceId: 'swp', name: 'Safe Work Procedure' }],
@@ -60,4 +60,11 @@ test('grants hide other templates, exceptions, and archive', () => {
   assert.equal(whsLists.folders.find((folder) => folder.id === 'processed').count, 1);
   assert.equal(workspaceLists(rows, 'review', admin, templates).documents.length, 2);
   assert.equal(rowVisible(whs, { folder: 'archive', template_id: 'swp', status: 'approved', access_id: 'WHS_SWP' }), false);
+  const filter = documentQueryFilter(whs, templates);
+  assert.match(filter.where, /exceptions/);
+  assert.match(filter.where, /archive/);
+  assert.deepEqual(filter.params[0].slice().sort(), ['WHS', 'WHS_SWP', 'swp']);
+  const adminFilter = documentQueryFilter(admin, templates);
+  assert.equal(adminFilter.where, '');
+  assert.deepEqual(adminFilter.params, []);
 });

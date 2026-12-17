@@ -3,19 +3,26 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { parseUsers } from '../access.js';
 import {
   ADMIN_SEED_HASH,
+  SESSION_COOKIE,
   UserError,
   authenticate,
   createUser,
   deleteUser,
+  deleteUserFixtures,
   hashPassword,
   listUsers,
   loadUsers,
   passwordFingerprint,
   readSessionToken,
+  sessionDirectory,
+  sessionSecret,
   signSession,
   updateUser,
+  userFromCookies,
+  usersFilePath,
   verifyPassword
 } from './users.js';
 
@@ -102,4 +109,35 @@ test('a session cookie stops working after the password changes', async () => {
   assert.equal(readSessionToken(token, 'test-secret', payload.exp), null);
   const changed = await hashPassword('second', 4);
   assert.notEqual(passwordFingerprint(changed), payload.ph);
+});
+
+test('postgres keeps the bcrypt hashes and login reads that table', async () => {
+  const name = `zz-user-${process.pid}`;
+  try {
+    const fromFile = parseUsers(JSON.parse(await readFile(usersFilePath(), 'utf8')));
+    const stored = await loadUsers();
+    for (const username of Object.keys(fromFile)) {
+      assert.equal(Boolean(stored[username]), true);
+      assert.equal(stored[username].password_hash === fromFile[username].password_hash, true);
+      assert.deepEqual(stored[username].templates, fromFile[username].templates);
+      assert.equal(stored[username].is_admin, fromFile[username].templates.includes('*'));
+    }
+    await deleteUserFixtures([name]);
+    const created = await createUser({ username: name, password: 'zz-secret', templates: ['WHS'] });
+    assert.deepEqual(created, { username: name, templates: ['WHS'] });
+    const authed = await authenticate(name, 'zz-secret');
+    assert.equal(authed?.is_admin, false);
+    assert.equal(await authenticate(name, 'zz-nope'), null);
+    const secret = await sessionSecret(sessionDirectory());
+    const token = signSession(authed, secret);
+    const cookies = { get: (key) => (key === SESSION_COOKIE ? token : undefined) };
+    assert.equal((await userFromCookies(cookies))?.username, name);
+    await updateUser(name, { password: 'zz-next' });
+    assert.equal((await userFromCookies(cookies)) == null, true);
+    assert.equal((await authenticate(name, 'zz-next')) !== null, true);
+    const listed = await listUsers();
+    assert.equal(listed.some((user) => user.username === name && !('password_hash' in user)), true);
+  } finally {
+    await deleteUserFixtures([name]);
+  }
 });

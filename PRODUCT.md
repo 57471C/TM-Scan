@@ -31,7 +31,7 @@ Purpose-built internal operational tool coupled directly to Triple M's SMB share
 - Vite must preserve `server.host: true` and `allowedHosts: ['marker', 'localhost']` for VPN access.
 - OCR fallback is disabled; only the PDF text layer is used.
 - Routing: full matches go to `processed/`; low-confidence, incomplete, or `require_review: true` (SWP always requires human review) go to `review/`; unmatched go to `exceptions/`. A poll posts configured FileHold documents from `processed/`, with that template's metadata fields only, and moves the PDF and sidecar JSON to `{base}/archive`. A failed upload stays in `processed/` and is retried. Archive files older than 10 days are deleted on each poll.
-- Local auth (`POST /api/login`, `tm_scan_session` cookie, bcrypt hashes in `server/users.json`) with per-template access; `["*"]` required for `/users` and unmatched/exceptions; last admin cannot be deleted.
+- Local auth (`POST /api/login`, `tm_scan_session` cookie, bcrypt hashes in the PostgreSQL `users` table) with per-template access; `is_admin` or `["*"]` required for `/users` and unmatched/exceptions; last admin cannot be deleted.
 - Admin Settings page (accounts with `["*"]`) runs `scripts/` to stop/build/restart the Rust server and Vite client, and stores the SWP API token server-side; live server status indicator in header; template flowcharts in `templates` view and `/templates`. `GET /server-status` requires that same admin session.
 - Preserve existing Triple M / TM-Scan terminology (`intake`, `review`, `exceptions`, `processed`, `templates`, `sidecar`, `SWPD`, `AccountsAP`).
 

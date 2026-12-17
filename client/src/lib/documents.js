@@ -166,6 +166,51 @@ export function listDocument(row, templates = new Map()) {
 }
 
 /**
+ * Template ids a non-admin may see. Includes the grant, the template file id, and the sidecar id.
+ * @param {{ templates?: string[] } | null | undefined} user
+ * @param {Map<string, { id?: string, sourceId?: string }>} [templateIndex]
+ */
+export function visibleTemplateIds(user, templateIndex = new Map()) {
+  const grants = Array.isArray(user?.templates) ? user.templates : [];
+  /** @type {string[]} */
+  const ids = [];
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const text = value.trim();
+    if (!text || text === '*' || ids.includes(text)) return;
+    ids.push(text);
+  };
+  for (const grant of grants) add(grant);
+  const seen = new Set();
+  for (const template of templateIndex.values()) {
+    if (!template || seen.has(template)) continue;
+    seen.add(template);
+    const keys = [template.id, template.sourceId].filter((value) => typeof value === 'string' && value.trim());
+    if (grants.some((grant) => keys.some((id) => templateGrantCovers(grant, id)))) {
+      for (const id of keys) add(id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * SQL restriction for one user's grants. Admin has no restriction.
+ * @param {{ templates?: string[], is_admin?: boolean } | null | undefined} user
+ * @param {Map<string, { id?: string, sourceId?: string }>} [templateIndex]
+ */
+export function documentQueryFilter(user, templateIndex = new Map()) {
+  if (!user || isAdmin(user)) return { where: '', params: [] };
+  return {
+    where: `WHERE folder NOT IN ('exceptions', 'archive')
+      AND (
+        (template_id = ANY($1::text[]) AND status IS DISTINCT FROM 'unmatched')
+        OR (folder = 'processed' AND outbound AND outbound_ids && $1::text[])
+      )`,
+    params: [visibleTemplateIds(user, templateIndex)]
+  };
+}
+
+/**
  * Admin sees every row. Other users see granted templates, plus processed files
  * that sit in an outbound folder their grant owns. Exceptions and archive stay admin-only.
  * @param {{ templates?: string[] } | null | undefined} user

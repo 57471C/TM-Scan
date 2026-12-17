@@ -46,7 +46,7 @@ async function serverPids() {
     }
     if (isServerProcess(exe, cmdline)) found.push(name);
   }
-  return found.sort();
+  return found.sort((a, b) => Number(a) - Number(b));
 }
 
 function isClientProcess(exe, cmdline, cwd) {
@@ -96,7 +96,7 @@ async function clientPids() {
     }
     if (isClientProcess(exe, cmdline, cwd)) found.push(name);
   }
-  return found.sort();
+  return found.sort((a, b) => Number(a) - Number(b));
 }
 
 test('admin actions only map onto the known scripts', () => {

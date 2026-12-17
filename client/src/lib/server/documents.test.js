@@ -117,3 +117,48 @@ test('a move keeps the intake time and the seed flag does not run twice', async 
     await deleteDocumentFixtures([fromName, toName, `${prefix}-seed.pdf`], metaKey, on);
   }
 });
+
+test('a grant query returns that template and leaves exceptions out', async () => {
+  const prefix = `zz-docs-${process.pid}-grant`;
+  const whsName = `${prefix}-whs.pdf`;
+  const otherName = `${prefix}-other.pdf`;
+  const exceptionName = `${prefix}-ex.pdf`;
+  const templates = new Map([
+    ['swp', { id: 'WHS_SWP', sourceId: 'swp' }],
+    ['WHS_SWP', { id: 'WHS_SWP', sourceId: 'swp' }]
+  ]);
+  const user = { username: 'zz-user-whs', templates: ['WHS'], is_admin: false };
+  const blank = {
+    partCode: null,
+    jobNumber: null,
+    staffId: null,
+    docId: null,
+    swpd: null,
+    processedAt: null,
+    possiblyBlank: false,
+    lookupFailed: false,
+    outbound: false,
+    outboundIds: [],
+    fileholdError: null,
+    fileholdSent: false,
+    fileholdAttempts: 0,
+    fileholdNextRetryAt: null,
+    fileholdFailed: false
+  };
+  try {
+    await recordDocument({ ...blank, folder: 'review', filename: whsName, templateId: 'swp', status: 'matched' }, on);
+    await recordDocument(
+      { ...blank, folder: 'review', filename: otherName, templateId: 'AccountsAP', status: 'matched' },
+      on
+    );
+    await recordDocument(
+      { ...blank, folder: 'exceptions', filename: exceptionName, templateId: 'swp', status: 'unmatched' },
+      on
+    );
+    const visible = await loadDocumentRows({ ...on, user, templates });
+    const names = visible.filter((row) => row.filename.startsWith(prefix)).map((row) => row.filename);
+    assert.deepEqual(names, [whsName]);
+  } finally {
+    await deleteDocumentFixtures([whsName, otherName, exceptionName], undefined, on);
+  }
+});

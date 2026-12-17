@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { error, json } from '@sveltejs/kit';
 import {
   SESSION_COOKIE,
@@ -6,9 +5,9 @@ import {
   publicUser,
   sameOrigin,
   sessionCookieOptions,
+  sessionDirectory,
   sessionSecret,
-  signSession,
-  usersFilePath
+  signSession
 } from '$lib/server/users.js';
 
 export async function POST({ request, cookies, url }) {
@@ -23,11 +22,10 @@ export async function POST({ request, cookies, url }) {
 
   const username = typeof body?.username === 'string' ? body.username : '';
   const password = typeof body?.password === 'string' ? body.password : '';
-  const file = usersFilePath();
-  const user = await authenticate(username, password, file);
+  const user = await authenticate(username, password);
   if (!user) return json({ error: 'Invalid username or password' }, { status: 401 });
 
-  const secret = await sessionSecret(path.dirname(file));
+  const secret = await sessionSecret(sessionDirectory());
   cookies.set(SESSION_COOKIE, signSession(user, secret), sessionCookieOptions());
   return json(publicUser(user));
 }

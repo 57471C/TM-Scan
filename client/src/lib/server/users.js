@@ -3,7 +3,11 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
+import pg from 'pg';
 import { isAdmin, normalizeTemplates, parseUsers, validUsername } from '../access.js';
+import { databaseUrl, metricsLogText } from '../metrics.js';
+
+const { Pool } = pg;
 
 export const SESSION_COOKIE = 'tm_scan_session';
 export const SESSION_MAX_AGE = 60 * 60 * 24 * 7;
@@ -32,6 +36,63 @@ export function usersFilePath(env = process.env) {
   if (env.TM_SCAN_USERS) return env.TM_SCAN_USERS;
   if (env.TM_SCAN_CONFIG) return path.join(path.dirname(env.TM_SCAN_CONFIG), 'users.json');
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../server/users.json');
+}
+
+/** Directory that holds the session secret. Accounts themselves live in PostgreSQL. */
+export function sessionDirectory(env = process.env) {
+  return path.dirname(usersFilePath(env));
+}
+
+const USER_SCHEMA = `
+CREATE TABLE IF NOT EXISTS users (
+  username TEXT PRIMARY KEY,
+  password_hash TEXT NOT NULL,
+  templates TEXT[] NOT NULL DEFAULT '{}',
+  is_admin BOOLEAN NOT NULL DEFAULT false
+);
+`;
+
+/** @type {Pool | null} */
+let pool = null;
+/** @type {string} */
+let poolUrl = '';
+/** @type {Promise<void> | null} */
+let schemaPromise = null;
+
+function getPool() {
+  const url = databaseUrl(process.env);
+  if (!pool || poolUrl !== url) {
+    if (pool) pool.end().catch(() => {});
+    poolUrl = url;
+    pool = new Pool({
+      connectionString: url,
+      connectionTimeoutMillis: 3000,
+      max: 4
+    });
+    pool.on('error', (error) => {
+      console.error('users', metricsLogText(error));
+    });
+  }
+  return pool;
+}
+
+function ensureSchema() {
+  if (!schemaPromise) {
+    schemaPromise = getPool()
+      .query(USER_SCHEMA)
+      .then(() => {})
+      .catch((error) => {
+        schemaPromise = null;
+        throw error;
+      });
+  }
+  return schemaPromise;
+}
+
+/** @param {unknown} error */
+function databaseError(error) {
+  console.error('users', metricsLogText(error));
+  return new Error('Could not read users');
 }
 
 export function sessionCookieOptions() {
@@ -186,7 +247,7 @@ function usersToJson(users) {
 
 /** @param {Record<string, { templates: string[] }>} users */
 function countAdmins(users) {
-  return Object.values(users).filter((user) => user.templates.includes('*')).length;
+  return Object.values(users).filter((user) => user.admin || user.templates.includes('*')).length;
 }
 
 /** @param {unknown} templates */
@@ -229,14 +290,136 @@ async function readUsers(file) {
   }
 }
 
-/** @param {string} [file] */
-export async function loadUsers(file = usersFilePath()) {
-  return readUsers(file);
+/**
+ * @param {import('pg').PoolClient | import('pg').Pool} client
+ */
+async function selectUsers(client) {
+  const result = await client.query(
+    'SELECT username, password_hash, templates, is_admin FROM users ORDER BY username'
+  );
+  /** @type {Record<string, { username: string, password_hash: string, templates: string[], admin: boolean, is_admin: boolean }>} */
+  const users = {};
+  for (const row of result.rows) {
+    const templates = Array.isArray(row.templates) ? row.templates.map((id) => String(id)) : [];
+    const admin = row.is_admin === true || templates.includes('*');
+    users[row.username] = {
+      username: row.username,
+      password_hash: row.password_hash,
+      templates,
+      admin,
+      is_admin: admin
+    };
+  }
+  return users;
+}
+
+/** Copy users.json the first time the table is empty. A missing file seeds admin. */
+async function ensureUsers() {
+  await ensureSchema();
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('LOCK TABLE users IN EXCLUSIVE MODE');
+    const count = await client.query('SELECT count(*)::int AS n FROM users');
+    if (count.rows[0].n === 0) {
+      for (const record of await importOrSeed()) {
+        await client.query(
+          `INSERT INTO users (username, password_hash, templates, is_admin)
+           VALUES ($1, $2, $3::text[], $4)
+           ON CONFLICT (username) DO NOTHING`,
+          [record.username, record.password_hash, record.templates, record.templates.includes('*')]
+        );
+      }
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      /* already aborted */
+    }
+    throw databaseError(error);
+  } finally {
+    client.release();
+  }
+}
+
+async function importOrSeed() {
+  const file = usersFilePath();
+  try {
+    const parsed = parseUsers(JSON.parse(await readFile(file, 'utf8')));
+    return Object.values(parsed);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return seedRecords();
+    throw error;
+  }
+}
+
+async function readUsersFromDb() {
+  try {
+    await ensureUsers();
+    return await selectUsers(getPool());
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Could not read users') throw error;
+    throw databaseError(error);
+  }
+}
+
+/**
+ * @param {(client: import('pg').PoolClient, users: Record<string, { username: string, password_hash: string, templates: string[], admin: boolean, is_admin: boolean }>) => Promise<any>} fn
+ */
+async function withUsers(fn) {
+  await ensureUsers();
+  const client = await getPool().connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('LOCK TABLE users IN EXCLUSIVE MODE');
+    const users = await selectUsers(client);
+    const result = await fn(client, users);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      /* already aborted */
+    }
+    if (error instanceof UserError) throw error;
+    if (error instanceof Error && error.message === 'Could not read users') throw error;
+    throw databaseError(error);
+  } finally {
+    client.release();
+  }
+}
+
+/** @param {import('pg').PoolClient} client @param {{ username: string, password_hash: string, templates: string[] }} user */
+function upsertUser(client, user) {
+  const admin = user.templates.includes('*');
+  return client.query(
+    `INSERT INTO users (username, password_hash, templates, is_admin)
+     VALUES ($1, $2, $3::text[], $4)
+     ON CONFLICT (username) DO UPDATE SET
+       password_hash = EXCLUDED.password_hash,
+       templates = EXCLUDED.templates,
+       is_admin = EXCLUDED.is_admin`,
+    [user.username, user.password_hash, user.templates, admin]
+  );
+}
+
+/** A file path keeps the JSON store for tests. Production reads and writes PostgreSQL. */
+function usesFile(file) {
+  return typeof file === 'string' && file.length > 0;
 }
 
 /** @param {string} [file] */
-export async function listUsers(file = usersFilePath()) {
-  const users = await readUsers(file);
+export async function loadUsers(file) {
+  if (usesFile(file)) return readUsers(file);
+  return readUsersFromDb();
+}
+
+/** @param {string} [file] */
+export async function listUsers(file) {
+  const users = await loadUsers(file);
   return Object.values(users)
     .map(publicUser)
     .sort((a, b) => a.username.localeCompare(b.username));
@@ -247,8 +430,8 @@ export async function listUsers(file = usersFilePath()) {
  * @param {string} password
  * @param {string} [file]
  */
-export async function authenticate(username, password, file = usersFilePath()) {
-  const users = await readUsers(file);
+export async function authenticate(username, password, file) {
+  const users = await loadUsers(file);
   const user = validUsername(username) ? users[username] : null;
   const hash = user?.password_hash || DUMMY_HASH;
   const matches = await verifyPassword(typeof password === 'string' ? password : '', hash);
@@ -260,19 +443,29 @@ export async function authenticate(username, password, file = usersFilePath()) {
  * @param {{ username?: unknown, password?: unknown, templates?: unknown }} input
  * @param {string} [file]
  */
-export function createUser(input, file = usersFilePath()) {
-  return withLock(file, async () => {
-    const username = input?.username;
-    if (!validUsername(username)) throw new UserError('Invalid username');
-    const password = checkedPassword(input?.password);
-    const templates = checkedTemplates(input?.templates);
-    const users = await readUsers(file);
-    if (users[username]) throw new UserError('Username already exists', 409);
-    const password_hash = await hashPassword(password);
-    users[username] = { username, password_hash, templates, admin: templates.includes('*') };
-    await writeUsersFile(file, usersToJson(users));
-    return publicUser(users[username]);
-  });
+export function createUser(input, file) {
+  const username = input?.username;
+  if (!validUsername(username)) return Promise.reject(new UserError('Invalid username'));
+  const password = checkedPassword(input?.password);
+  const templates = checkedTemplates(input?.templates);
+  if (usesFile(file)) {
+    return withLock(file, async () => {
+      const users = await readUsers(file);
+      if (users[username]) throw new UserError('Username already exists', 409);
+      const password_hash = await hashPassword(password);
+      users[username] = { username, password_hash, templates, admin: templates.includes('*') };
+      await writeUsersFile(file, usersToJson(users));
+      return publicUser(users[username]);
+    });
+  }
+  return withLock('pg-users', () =>
+    withUsers(async (client, users) => {
+      if (users[username]) throw new UserError('Username already exists', 409);
+      const password_hash = await hashPassword(password);
+      await upsertUser(client, { username, password_hash, templates });
+      return publicUser({ username, templates });
+    })
+  );
 }
 
 /**
@@ -280,58 +473,99 @@ export function createUser(input, file = usersFilePath()) {
  * @param {{ password?: unknown, templates?: unknown }} patch
  * @param {string} [file]
  */
-export function updateUser(username, patch, file = usersFilePath()) {
-  return withLock(file, async () => {
-    if (!validUsername(username)) throw new UserError('User not found', 404);
-    const hasPassword = Boolean(patch) && Object.prototype.hasOwnProperty.call(patch, 'password');
-    const hasTemplates = Boolean(patch) && Object.prototype.hasOwnProperty.call(patch, 'templates');
-    if (!hasPassword && !hasTemplates) throw new UserError('Nothing to update');
-    const users = await readUsers(file);
-    const current = users[username];
-    if (!current) throw new UserError('User not found', 404);
-    let templates = current.templates;
-    if (hasTemplates) {
-      templates = checkedTemplates(patch.templates);
-      if (current.admin && !templates.includes('*') && countAdmins(users) <= 1) {
-        throw new UserError('Cannot remove the last admin');
+export function updateUser(username, patch, file) {
+  if (!validUsername(username)) return Promise.reject(new UserError('User not found', 404));
+  const hasPassword = Boolean(patch) && Object.prototype.hasOwnProperty.call(patch, 'password');
+  const hasTemplates = Boolean(patch) && Object.prototype.hasOwnProperty.call(patch, 'templates');
+  if (!hasPassword && !hasTemplates) return Promise.reject(new UserError('Nothing to update'));
+  if (usesFile(file)) {
+    return withLock(file, async () => {
+      const users = await readUsers(file);
+      const current = users[username];
+      if (!current) throw new UserError('User not found', 404);
+      let templates = current.templates;
+      if (hasTemplates) {
+        templates = checkedTemplates(patch.templates);
+        if (current.admin && !templates.includes('*') && countAdmins(users) <= 1) {
+          throw new UserError('Cannot remove the last admin');
+        }
       }
-    }
-    let password_hash = current.password_hash;
-    if (hasPassword) password_hash = await hashPassword(checkedPassword(patch.password));
-    users[username] = { username, password_hash, templates, admin: templates.includes('*') };
-    await writeUsersFile(file, usersToJson(users));
-    return publicUser(users[username]);
-  });
+      let password_hash = current.password_hash;
+      if (hasPassword) password_hash = await hashPassword(checkedPassword(patch.password));
+      users[username] = { username, password_hash, templates, admin: templates.includes('*') };
+      await writeUsersFile(file, usersToJson(users));
+      return publicUser(users[username]);
+    });
+  }
+  return withLock('pg-users', () =>
+    withUsers(async (client, users) => {
+      const current = users[username];
+      if (!current) throw new UserError('User not found', 404);
+      let templates = current.templates;
+      if (hasTemplates) {
+        templates = checkedTemplates(patch.templates);
+        if (current.admin && !templates.includes('*') && countAdmins(users) <= 1) {
+          throw new UserError('Cannot remove the last admin');
+        }
+      }
+      let password_hash = current.password_hash;
+      if (hasPassword) password_hash = await hashPassword(checkedPassword(patch.password));
+      await upsertUser(client, { username, password_hash, templates });
+      return publicUser({ username, templates });
+    })
+  );
 }
 
 /**
  * @param {string} username
  * @param {string} [file]
  */
-export function deleteUser(username, file = usersFilePath()) {
-  return withLock(file, async () => {
-    if (!validUsername(username)) throw new UserError('User not found', 404);
-    const users = await readUsers(file);
-    const current = users[username];
-    if (!current) throw new UserError('User not found', 404);
-    if (current.admin && countAdmins(users) <= 1) throw new UserError('Cannot delete the last admin');
-    delete users[username];
-    await writeUsersFile(file, usersToJson(users));
-    return { ok: true };
-  });
+export function deleteUser(username, file) {
+  if (!validUsername(username)) return Promise.reject(new UserError('User not found', 404));
+  if (usesFile(file)) {
+    return withLock(file, async () => {
+      const users = await readUsers(file);
+      const current = users[username];
+      if (!current) throw new UserError('User not found', 404);
+      if (current.admin && countAdmins(users) <= 1) throw new UserError('Cannot delete the last admin');
+      delete users[username];
+      await writeUsersFile(file, usersToJson(users));
+      return { ok: true };
+    });
+  }
+  return withLock('pg-users', () =>
+    withUsers(async (client, users) => {
+      const current = users[username];
+      if (!current) throw new UserError('User not found', 404);
+      if (current.admin && countAdmins(users) <= 1) throw new UserError('Cannot delete the last admin');
+      await client.query('DELETE FROM users WHERE username = $1', [username]);
+      return { ok: true };
+    })
+  );
+}
+
+/**
+ * Remove test accounts. Production names and admins are left in place.
+ * @param {string[]} usernames
+ */
+export async function deleteUserFixtures(usernames) {
+  const names = (usernames || []).filter((name) => validUsername(name) && name.startsWith('zz-user-'));
+  if (names.length === 0) return;
+  await ensureUsers();
+  await getPool().query('DELETE FROM users WHERE username = ANY($1::text[]) AND is_admin = false', [names]);
 }
 
 /**
  * @param {{ get: (name: string) => string | undefined }} cookies
  * @param {string} [file]
  */
-export async function userFromCookies(cookies, file = usersFilePath()) {
+export async function userFromCookies(cookies, file) {
   const token = cookies.get(SESSION_COOKIE);
   if (!token) return null;
-  const secret = await sessionSecret(path.dirname(file));
+  const secret = await sessionSecret(usesFile(file) ? path.dirname(file) : sessionDirectory());
   const payload = readSessionToken(token, secret);
   if (!payload) return null;
-  const users = await readUsers(file);
+  const users = await loadUsers(file);
   const user = users[payload.u];
   if (!user || passwordFingerprint(user.password_hash) !== payload.ph) return null;
   return user;

@@ -1,5 +1,12 @@
 import pg from 'pg';
-import { documentsEnabled, documentFilename, documentFolder, stageTimes, timeStamp } from '../documents.js';
+import {
+  documentQueryFilter,
+  documentsEnabled,
+  documentFilename,
+  documentFolder,
+  stageTimes,
+  timeStamp
+} from '../documents.js';
 import { databaseUrl, metricsLogText } from '../metrics.js';
 
 const { Pool } = pg;
@@ -270,20 +277,24 @@ function mapRow(row) {
 }
 
 /**
- * Every indexed document. The review page filters this in memory.
- * @param {{ env?: NodeJS.ProcessEnv | Record<string, string | undefined> }} [options]
+ * Indexed documents visible to this user. Admin reads every row. Other users are
+ * limited to their granted templates. Omit `user` to read the whole table.
+ * @param {{ env?: NodeJS.ProcessEnv | Record<string, string | undefined>, user?: { templates?: string[], is_admin?: boolean } | null, templates?: Map<string, { id?: string, sourceId?: string }> }} [options]
  */
 export async function loadDocumentRows(options = {}) {
   const env = options.env || process.env;
   if (!documentsEnabled(env)) return [];
   await ensureSchema();
+  const filter = documentQueryFilter(options.user, options.templates);
   const result = await getPool().query(
     `SELECT folder, filename, template_id, status, part_code, job_number, staff_id, doc_id, swpd,
             processed_at, intake_time, review_time, processed_time, exception_time,
             possibly_blank, lookup_failed, outbound, outbound_ids,
             filehold_error, filehold_sent, filehold_attempts, filehold_next_retry_at, filehold_failed
      FROM documents
-     ORDER BY folder, filename`
+     ${filter.where}
+     ORDER BY folder, filename`,
+    filter.params
   );
   return result.rows.map(mapRow);
 }

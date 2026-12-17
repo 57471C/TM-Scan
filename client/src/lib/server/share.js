@@ -391,7 +391,7 @@ function leavesShareProcessed(root, dir) {
  */
 async function loadIndexedWorkspace(root, folder, user) {
   const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
-  const listed = workspaceLists(await loadDocumentRows(), folder, user, templates);
+  const listed = workspaceLists(await loadDocumentRows({ user, templates }), folder, user, templates);
   /** @type {{ id: string, missing: boolean, error: string | null, count: number }[]} */
   const folders = [];
   for (const item of listed.folders) {

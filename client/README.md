@@ -45,9 +45,9 @@ Restarting the client runs `npm run dev -- --host` so the `marker` hostname keep
 
 Sign in on the review page. `POST /api/login` checks the password and sets the `tm_scan_session` cookie. Review, processed, and exceptions listings, file downloads, and moves require that session.
 
-Accounts live in `server/users.json`, next to `config.json`. Each entry has `username`, a bcrypt `password_hash`, and `templates`. `["*"]` grants every template, including unmatched and exception documents, and is the only grant that can open the Users and Settings pages. Other accounts see only documents whose `template_id` is in their list.
+Accounts live in the `users` table on the TM-Scan database: `username`, bcrypt `password_hash`, `templates`, and `is_admin`. `["*"]` grants every template, including unmatched and exception documents, and is the only grant that can open the Users and Settings pages. Other accounts see only documents covered by their templates.
 
-Git ignores `server/users.json`. A missing file is seeded with username `admin`, password `admin`, and `templates: ["*"]`. The password is stored only as a hash. An admin can add, edit, and delete users from the Users page. The last admin cannot be deleted.
+The first start copies `server/users.json` when that file exists and the table is empty. A missing file seeds username `admin`, password `admin`, and `templates: ["*"]`. The password is stored only as a hash. An admin can add, edit, and delete users from the Users page. The last admin cannot be deleted.
 
 ## Approve
 

@@ -263,9 +263,11 @@ export function parseUsers(parsed) {
   return users;
 }
 
-/** A user with `templates: ["*"]` can manage users and see unmatched documents. */
+/** A user with `is_admin` or `templates: ["*"]` can manage users and see unmatched documents. */
 export function isAdmin(user) {
-  return Boolean(user && Array.isArray(user.templates) && user.templates.includes('*'));
+  if (!user) return false;
+  if (user.is_admin === true) return true;
+  return Array.isArray(user.templates) && user.templates.includes('*');
 }
 
 /** @param {{ username: string, templates?: string[] } | null | undefined} user */
