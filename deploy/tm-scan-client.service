@@ -1,0 +1,17 @@
+[Unit]
+Description=TM-Scan Vite review client
+After=tm-scan-db.service
+Requires=tm-scan-db.service
+
+[Service]
+Type=simple
+User=terry
+Group=terry
+WorkingDirectory=/home/terry/TM-Scan/client
+Environment=HOME=/home/terry
+ExecStart=/usr/bin/npm run dev -- --host marker
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

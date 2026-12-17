@@ -1,0 +1,18 @@
+[Unit]
+Description=TM-Scan document scanner
+After=tm-scan-db.service
+Requires=tm-scan-db.service
+
+[Service]
+Type=simple
+User=terry
+Group=terry
+WorkingDirectory=/home/terry/TM-Scan/server
+ExecStart=/home/terry/TM-Scan/server/target/release/tm-scan
+Restart=on-failure
+RestartSec=5
+# Settings Stop waits up to 180s for the current PDF. Match that before SIGKILL.
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

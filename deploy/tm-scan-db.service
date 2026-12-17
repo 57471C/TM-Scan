@@ -1,0 +1,16 @@
+[Unit]
+Description=TM-Scan PostgreSQL cluster
+After=network.target
+
+[Service]
+Type=forking
+User=terry
+Group=terry
+PIDFile=/home/terry/TM-Scan/.pgdata/postmaster.pid
+ExecStart=/usr/lib/postgresql/16/bin/pg_ctl -D /home/terry/TM-Scan/.pgdata -l /home/terry/TM-Scan/.pgdata/server.log -w start
+ExecStop=/usr/lib/postgresql/16/bin/pg_ctl -D /home/terry/TM-Scan/.pgdata stop
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
