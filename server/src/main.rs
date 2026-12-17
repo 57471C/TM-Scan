@@ -1,4 +1,5 @@
 mod config;
+mod metrics;
 mod ocr;
 mod swp_api;
 mod template;
@@ -728,6 +729,11 @@ async fn process_pdf(
         return;
     }
 
+    if !source_file.is_empty() {
+        let template_id = hit.as_ref().map(|found| found.template.id.as_str());
+        metrics::record(&source_file, &source_file, template_id, "intake").await;
+    }
+
     let matched = hit.as_ref().map(|hit| hit.template);
     let mut sidecar = sidecar_for(matched, extracted, &source_file);
 
@@ -753,7 +759,12 @@ async fn process_pdf(
             }
         }
         match split_for_template(path, template).await {
-            Ok(true) => return,
+            Ok(true) => {
+                if !source_file.is_empty() {
+                    metrics::forget(&source_file).await;
+                }
+                return;
+            }
             Ok(false) => {}
             Err(e) => tracing::error!("Split failed for {:?}: {:#}", path, e),
         }
@@ -824,6 +835,19 @@ async fn process_pdf(
 
     let final_path = maybe_rename(&dest, matched, &sidecar).await;
     write_template_csv(&final_path, matched, &sidecar).await;
+    if !source_file.is_empty() {
+        let final_name = final_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(source_file.as_str());
+        metrics::record(
+            &source_file,
+            final_name,
+            sidecar.template_id.as_deref(),
+            place,
+        )
+        .await;
+    }
 }
 
 async fn write_template_csv(
@@ -976,7 +1000,10 @@ async fn send_one(
     }
     if sidecar.filehold_sent {
         match move_sent_pair(pdf, archive).await {
-            Ok(()) => tracing::info!("Moved already accepted {:?} to archive", pdf),
+            Ok(()) => {
+                tracing::info!("Moved already accepted {:?} to archive", pdf);
+                note_archived(pdf, sidecar.template_id.as_deref()).await;
+            }
             Err(message) => tracing::error!("{message}"),
         }
         return;
@@ -1001,7 +1028,10 @@ async fn send_one(
                 return;
             }
             match move_sent_pair(pdf, archive).await {
-                Ok(()) => tracing::info!("FileHold accepted {:?}; moved to archive", pdf),
+                Ok(()) => {
+                    tracing::info!("FileHold accepted {:?}; moved to archive", pdf);
+                    note_archived(pdf, sidecar.template_id.as_deref()).await;
+                }
                 Err(message) => {
                     sidecar.filehold_error = Some(message.clone());
                     if let Err(err) = template::write_review_sidecar(pdf, &sidecar).await {
@@ -1026,6 +1056,13 @@ async fn send_one(
             }
         }
     }
+}
+
+async fn note_archived(pdf: &Path, template_id: Option<&str>) {
+    let Some(name) = pdf.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    metrics::record(name, name, template_id, "archived").await;
 }
 
 async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<(), String> {
@@ -1358,7 +1395,12 @@ async fn send_outbounds(
 /// any partial sidecar out of outbound so FileHold is not retried.
 async fn move_invalid_sidecar(pdf: &Path, exceptions: &Path, reason: &str) {
     match relocate_outbound_pair(pdf, exceptions).await {
-        Ok(()) => tracing::error!("Moved {:?} to exceptions because {reason}", pdf),
+        Ok(()) => {
+            tracing::error!("Moved {:?} to exceptions because {reason}", pdf);
+            if let Some(name) = pdf.file_name().and_then(|name| name.to_str()) {
+                metrics::record(name, name, None, "exceptions").await;
+            }
+        }
         Err(err) => {
             tracing::error!(
                 "Could not move {:?} to exceptions because {reason}: {err}",

@@ -23,6 +23,7 @@ import { fileholdConfigured, fileholdRequest } from '../filehold.js';
 import { freePairedPdfName, isFileHoldPath } from '../clashName.js';
 import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
+import { forgetStage, recordStage } from './metrics.js';
 
 export class ShareError extends Error {
   /**
@@ -430,6 +431,13 @@ export async function approveDocument({ root, filename, edits, user, now = new D
     throw error;
   }
 
+  await recordStage({
+    fromFilename: name,
+    filename: placedName,
+    templateId: summary.template_id,
+    status: 'processed',
+    at: now
+  });
   return { filename: placedName, queued: Boolean(prepared?.ok) };
 }
 
@@ -526,6 +534,13 @@ export async function assignTemplateDocument({ root, filename, templateId, user,
     throw error;
   }
 
+  await recordStage({
+    fromFilename: name,
+    filename: placedName,
+    templateId: template.sourceId || template.id,
+    status: 'review',
+    at: now
+  });
   return { filename: placedName, templateId: template.id, templateName: template.name };
 }
 
@@ -606,6 +621,7 @@ export async function deleteDocument({ root, folder, filename, user }) {
     if (await removeFolderEntry(target, folderDir)) removed.push(path.basename(target));
   }
   if (!removed.includes(name)) throw new ShareError('Document not found', 404);
+  await forgetStage(name);
   return { filename: name, folder, removed };
 }
 
@@ -715,6 +731,13 @@ export async function moveDocument({ root, filename, user }) {
     throw error;
   }
 
+  await recordStage({
+    fromFilename: name,
+    filename: placedName,
+    templateId: summary.template_id,
+    status: 'processed',
+    at: new Date()
+  });
   return { filename: placedName, moved: planned.map((entry) => path.basename(entry.fromPath)) };
 }
 
@@ -852,6 +875,13 @@ async function retryDetectDocument({ root, filename, user }) {
     }
     throw error;
   }
+  await recordStage({
+    fromFilename: name,
+    filename: placedName,
+    templateId: summary.template_id,
+    status: 'intake',
+    at: new Date()
+  });
   return { filename: placedName };
 }
 
@@ -971,6 +1001,13 @@ async function sendDocumentToIntake({ root, folder, filename, user }) {
     }
     throw error;
   }
+  await recordStage({
+    fromFilename: name,
+    filename: placedName,
+    templateId: summary.template_id,
+    status: 'intake',
+    at: new Date()
+  });
   return { filename: placedName };
 }
 
@@ -1312,6 +1349,59 @@ async function loadTemplateIndex(templatesDir) {
     }
   }
   return index;
+}
+
+/** @param {Map<string, { id?: string, sourceId?: string, name?: string, intakeDir?: string, reviewDir?: string, exceptionsDir?: string, outboundDir?: string }>} index */
+function uniqueTemplates(index) {
+  const seen = new Set();
+  const list = [];
+  for (const template of index.values()) {
+    if (!template || seen.has(template)) continue;
+    seen.add(template);
+    list.push(template);
+  }
+  return list;
+}
+
+/** Template ids and display names for the Stats filter. */
+export async function metricTemplateCatalog(root) {
+  const index = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  return uniqueTemplates(index).map((template) => ({
+    id: template.id,
+    sourceId: template.sourceId,
+    name: template.name
+  }));
+}
+
+/**
+ * Folders for the one-time metrics backfill.
+ * Archive is first so a later live folder overwrites the same filename.
+ * @param {string | Record<string, string>} root
+ */
+export async function metricFolders(root) {
+  const index = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  /** @type {{ dir: string, status: string }[]} */
+  const folders = [];
+  const seen = new Set();
+  const push = (dir, status) => {
+    if (typeof dir !== 'string' || dir.trim() === '') return;
+    const resolved = path.resolve(dir);
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    folders.push({ dir: resolved, status });
+  };
+  push(archiveDirectory(root), 'archived');
+  for (const template of uniqueTemplates(index)) {
+    push(template.intakeDir, 'intake');
+    push(template.reviewDir, 'review');
+    push(template.exceptionsDir, 'exceptions');
+    push(template.outboundDir, 'processed');
+  }
+  push(folderDirectory(root, 'intake'), 'intake');
+  push(folderDirectory(root, 'review'), 'review');
+  push(folderDirectory(root, 'exceptions'), 'exceptions');
+  push(folderDirectory(root, 'processed'), 'processed');
+  return folders;
 }
 
 /** @param {string} jsonPath */

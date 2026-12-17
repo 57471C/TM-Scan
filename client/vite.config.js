@@ -22,6 +22,11 @@ function keepSvelteInlineStyleQuery() {
 
 export default defineConfig({
   plugins: [keepSvelteInlineStyleQuery(), sveltekit()],
+  // Vite's SSR runner turns pg's CommonJS entry into an ESM module and then
+  // `require` is missing. Node can load the package itself.
+  ssr: {
+    external: ['pg']
+  },
   resolve: {
     // vite-plugin-svelte sets resolve.conditions to ['svelte']. Vite 6
     // replaces the default client conditions with that list, so `browser`

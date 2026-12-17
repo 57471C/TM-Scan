@@ -1411,6 +1411,13 @@
       </div>
       <div class="hidden h-4 w-px bg-zinc-300 sm:block dark:bg-zinc-700" aria-hidden="true"></div>
       <div class="flex items-center gap-2">
+        <a
+          href="/stats"
+          class="motion-btn rounded-md border border-zinc-300 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
+          data-stats-link
+        >
+          Stats
+        </a>
         {#if data.user.admin}
           <a
             href="/users"
