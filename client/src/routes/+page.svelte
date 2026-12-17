@@ -10,6 +10,14 @@
   import { cleanCapturedText } from '$lib/fieldCapture.js';
   import { fieldStyle } from '$lib/highlight.js';
   import { filterDocuments, queueRowText } from '$lib/queueFilter.js';
+  import {
+    captureScrollTop,
+    filenamesIn,
+    queueSelections,
+    rememberSelection,
+    restoreScrollTop,
+    retainFilenames
+  } from '$lib/queueSelection.js';
   import { nextSort, readQueueSort, sortDocuments } from '$lib/queueSort.js';
   import LoginForm from '$lib/LoginForm.svelte';
   import PdfPreview from '$lib/PdfPreview.svelte';
@@ -440,8 +448,24 @@
     goto(href);
   }
 
-  /** @type {string[]} */
-  let checked = [];
+  /** Checked filenames for this folder. The store survives a document-list reload. */
+  $: checked = filenamesIn($queueSelections, data.folder);
+
+  /** @param {string[]} names */
+  function setChecked(names) {
+    const folder = data.folder;
+    queueSelections.update((current) => rememberSelection(current, folder, names));
+  }
+
+  /** @param {string} filename @param {boolean} on */
+  function toggleFilename(filename, on) {
+    if (!filename) return;
+    if (on) {
+      if (!checked.includes(filename)) setChecked([...checked, filename]);
+      return;
+    }
+    if (checked.includes(filename)) setChecked(checked.filter((name) => name !== filename));
+  }
   /** @type {string[]} */
   let pendingNames = [];
   /** @type {HTMLDialogElement | null} */
@@ -456,8 +480,10 @@
   $: allChecked = visibleNames.length > 0 && selectedCount === visibleNames.length;
   $: someChecked = selectedCount > 0 && !allChecked;
   $: if (selectAllEl) selectAllEl.indeterminate = someChecked;
-  $: if (checked.some((name) => !visibleNames.includes(name))) {
-    checked = checked.filter((name) => visibleNames.includes(name));
+  $: {
+    const present = (data.documents || []).map((doc) => doc.filename);
+    const kept = retainFilenames(checked, present);
+    if (kept.length !== checked.length) setChecked(kept);
   }
 
   function syncSelectAll() {
@@ -467,7 +493,16 @@
   }
 
   function toggleVisible() {
-    checked = allChecked ? [] : [...visibleNames];
+    if (allChecked) {
+      const visible = new Set(visibleNames);
+      setChecked(checked.filter((name) => !visible.has(name)));
+    } else {
+      const next = checked.slice();
+      for (const name of visibleNames) {
+        if (!next.includes(name)) next.push(name);
+      }
+      setChecked(next);
+    }
     // Chromium restores the clicked checkbox after click listeners run.
     // The row boxes update from state; the header box has to be set again after that.
     requestAnimationFrame(syncSelectAll);
@@ -517,7 +552,7 @@
       if (failed.length > 0) params.set('moveFailed', String(failed.length));
       const open = data.selected?.filename || '';
       if (open && !moved.includes(open)) params.set('doc', open);
-      checked = checked.filter((name) => !moved.includes(name));
+      setChecked(checked.filter((name) => !moved.includes(name)));
       await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
     } catch {
       moveError = 'Could not move these documents';
@@ -555,7 +590,7 @@
       if (failed.length > 0) params.set('retryFailed', String(failed.length));
       const open = data.selected?.filename || '';
       if (open) params.set('doc', open);
-      checked = checked.filter((name) => !retried.includes(name));
+      setChecked(checked.filter((name) => !retried.includes(name)));
       await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
     } catch {
       moveError = 'Could not queue these documents';
@@ -592,7 +627,7 @@
       if (failed.length > 0) params.set('detectFailed', String(failed.length));
       const open = data.selected?.filename || '';
       if (open && !returned.includes(open)) params.set('doc', open);
-      checked = checked.filter((name) => !returned.includes(name));
+      setChecked(checked.filter((name) => !returned.includes(name)));
       await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
     } catch {
       moveError = 'Could not return these documents to intake';
@@ -627,7 +662,7 @@
       const params = new URLSearchParams({ folder: data.folder, sentIntake: filename });
       const open = data.selected?.filename || '';
       if (open && open !== filename) params.set('doc', open);
-      checked = checked.filter((name) => name !== filename);
+      setChecked(checked.filter((name) => name !== filename));
       await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
     } catch {
       moveError = 'Could not send this document to intake';
@@ -1098,6 +1133,47 @@
   }
   $: if (pageIndex >= totalPages) pageIndex = totalPages - 1;
   $: pagedDocuments = sortedDocuments.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
+  let queueScrollTop = 0;
+  /** @type {typeof data.documents | null} */
+  let trackedDocuments = null;
+  let trackedFolder = '';
+  let trackedPage = 0;
+  let trackedSelection = '';
+
+  function rememberQueueScroll() {
+    queueScrollTop = captureScrollTop(queueScrollEl);
+  }
+
+  // Read the scroll position before Svelte patches the rows, then put it back
+  // once the updated rows are in the document. Opening a different PDF still
+  // scrolls that row into view.
+  $: if ((data.documents || null) !== trackedDocuments) {
+    const folder = data.folder;
+    const page = pageIndex;
+    const selection = currentSelectedKey;
+    const preserve =
+      trackedDocuments !== null &&
+      folder === trackedFolder &&
+      page === trackedPage &&
+      selection === trackedSelection;
+    const top = queueScrollEl ? captureScrollTop(queueScrollEl) : queueScrollTop;
+    queueScrollTop = top;
+    trackedDocuments = data.documents || null;
+    trackedFolder = folder;
+    trackedPage = page;
+    trackedSelection = selection;
+    if (preserve) {
+      tick().then(() => {
+        if (data.folder === folder && pageIndex === page && currentSelectedKey === selection) {
+          restoreScrollTop(queueScrollEl, top);
+        }
+      });
+    }
+  } else if (data.folder !== trackedFolder || pageIndex !== trackedPage || currentSelectedKey !== trackedSelection) {
+    trackedFolder = data.folder;
+    trackedPage = pageIndex;
+    trackedSelection = currentSelectedKey;
+  }
   $: if ((data.notice || '') !== lastNoticeValue) {
     lastNoticeValue = data.notice || '';
     visibleNotice = lastNoticeValue;
@@ -1513,6 +1589,7 @@
         bind:this={queueScrollEl}
         class="queue-scroll min-h-0 flex-1 overflow-auto"
         style="--queue-thead-h: {queueTheadHeight}px"
+        on:scroll={rememberQueueScroll}
       >
         <table class="w-full border-collapse text-sm" style="width: max(100%, {tableWidth(columnWidths)}px); table-layout: fixed">
           <caption class="sr-only">PDFs in {data.folder}</caption>
@@ -1589,12 +1666,12 @@
             </tr>
           </thead>
           <tbody>
-            {#if data.documents.length === 0}
+            {#if pagedDocuments.length === 0}
               <tr>
                 <td class="border-b border-zinc-200/70 px-3 py-8 text-center text-sm text-zinc-600 dark:border-zinc-800/80 dark:text-zinc-400" colspan={COLUMNS.length + 2}>
-                  {#if activeFolder?.missing}
+                  {#if data.documents.length === 0 && activeFolder?.missing}
                     The {data.folder} folder is not on the share.
-                  {:else if data.folder === 'review'}
+                  {:else if data.documents.length === 0 && data.folder === 'review'}
                     <div class="mx-auto flex max-w-sm flex-col items-center gap-2 py-2">
                       <svg viewBox="0 0 20 20" class="h-5 w-5 text-emerald-600 dark:text-emerald-400" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M16.5 10A6.5 6.5 0 1 1 3.5 10A6.5 6.5 0 0 1 16.5 10ZM7.25 10.25L9.25 12.25L13 8.25" />
@@ -1611,18 +1688,14 @@
                         {/if}
                       </div>
                     </div>
-                  {:else}
+                  {:else if data.documents.length === 0}
                     No PDFs in {data.folder} for {data.user.username}.
+                  {:else}
+                    No PDFs match this filter.
                   {/if}
                 </td>
               </tr>
-            {:else if pagedDocuments.length === 0}
-              <tr>
-                <td class="border-b border-zinc-200/70 px-3 py-8 text-center text-sm text-zinc-600 dark:border-zinc-800/80 dark:text-zinc-400" colspan={COLUMNS.length + 2}>
-                  No PDFs match this filter.
-                </td>
-              </tr>
-            {:else}
+            {/if}
               {#each pagedDocuments as doc (doc.filename)}
                 {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
@@ -1643,8 +1716,8 @@
                       type="checkbox"
                       aria-label="Select {doc.filename}"
                       data-select={doc.filename}
-                      value={doc.filename}
-                      bind:group={checked}
+                      checked={checked.includes(doc.filename)}
+                      on:change={(event) => toggleFilename(doc.filename, event.currentTarget.checked)}
                     />
                   </td>
                   <td class="overflow-hidden px-2 py-1 font-medium" title={doc.filename}>
@@ -1731,7 +1804,6 @@
                   </td>
                 </tr>
               {/each}
-            {/if}
           </tbody>
         </table>
       </div>
@@ -2293,7 +2365,7 @@
         const many = pendingNames.length > 1;
         return async ({ result, update }) => {
           if (result.type !== 'failure') {
-            if (many) checked = [];
+            if (many) setChecked(checked.filter((name) => !pendingNames.includes(name)));
             closeDelete();
           }
           await update();
