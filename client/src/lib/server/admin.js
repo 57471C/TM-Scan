@@ -42,6 +42,16 @@ export function chooseClientPort(isFree, preferred = PREFERRED_CLIENT_PORT) {
   throw new Error('No free port for the Vite client.');
 }
 
+/** Stop waits out the scanner grace period (scripts/lib.sh, default 180s) before it can report. */
+const SERVER_STOP_TIMEOUT_MS = 210 * 1000;
+
+/** @param {string} op */
+export function timeoutFor(op) {
+  if (op.startsWith('build-')) return 10 * 60 * 1000;
+  if (op === 'stop-server' || op === 'restart-server') return SERVER_STOP_TIMEOUT_MS;
+  return 30 * 1000;
+}
+
 function tail(text) {
   const value = String(text || '');
   return value.length <= 8000 ? value : value.slice(-8000);
@@ -106,6 +116,5 @@ export async function runAdminOp(op, env = process.env) {
       output: `${line}\nThe Vite client will disconnect, then come back with npm run dev -- --host on port 5173.`
     };
   }
-  const timeoutMs = op.startsWith('build-') ? 10 * 60 * 1000 : 30 * 1000;
-  return runCaptured(script, env, timeoutMs);
+  return runCaptured(script, env, timeoutFor(op));
 }

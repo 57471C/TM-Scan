@@ -173,10 +173,11 @@ kill_pids() {
   done
 }
 
-# Kill every tm-scan process. The scanner lock is released when its holder
-# exits, so this is what clears a stale lock before Restart starts again.
+# Ask every tm-scan process to finish the PDF it is on, then exit.
+# SIGTERM is that request. SIGKILL is only after the grace period, so a stuck
+# process cannot block the next Start. The lock is released when the holder exits.
 stop_server() {
-  local pids left
+  local pids left i tries grace
   pids=$(server_pids | join_pids)
   if [[ -z "$pids" ]]; then
     log_line "stop-server: not running"
@@ -186,11 +187,23 @@ stop_server() {
     log_line "stop-server: dry-run pids=$pids"
     return 0
   fi
+  log_line "stop-server: stopping pids=$pids"
   server_pids | kill_pids -TERM
+  grace=${TM_SCAN_STOP_GRACE_SECS:-180}
+  case "$grace" in
+    ''|*[!0-9]*) grace=180 ;;
+  esac
+  tries=$((grace * 4))
+  if [[ "$tries" -lt 1 ]]; then
+    tries=1
+  fi
   left=$(server_pids | join_pids)
   if [[ -n "$left" ]]; then
-    sleep 0.4
-    left=$(server_pids | join_pids)
+    for i in $(seq 1 "$tries"); do
+      sleep 0.25
+      left=$(server_pids | join_pids)
+      [[ -z "$left" ]] && break
+    done
   fi
   if [[ -n "$left" ]]; then
     server_pids | kill_pids -KILL
@@ -201,7 +214,7 @@ stop_server() {
     log_line "stop-server: killed pids=$pids still running pids=$left"
     return 1
   fi
-  log_line "stop-server: killed pids=$pids"
+  log_line "stop-server: stopped pids=$pids"
 }
 
 start_server() {

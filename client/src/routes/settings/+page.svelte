@@ -9,7 +9,7 @@
   const services = [
     {
       label: 'Rust server',
-      detail: 'Scan watcher. Build runs cargo build --release.',
+      detail: 'Scan watcher. Stop finishes the current PDF, then exits. Build runs cargo build --release.',
       ops: [
         { id: 'stop-server', label: 'Stop' },
         { id: 'build-server', label: 'Build' },

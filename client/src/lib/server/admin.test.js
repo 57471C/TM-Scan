@@ -10,6 +10,7 @@ import {
   chooseClientPort,
   repoRoot,
   runAdminOp,
+  timeoutFor,
   scriptPath
 } from './admin.js';
 
@@ -145,7 +146,7 @@ test('a tm-scan server matches by executable or command line, including a replac
   assert.match(result.stdout, /^no empty$/m);
 });
 
-test('stop logs the killed pids and refuses to finish while one remains', async () => {
+test('stop waits for the scanner to exit and kills only a process that stays up', async () => {
   const lib = path.join(root, 'scripts', 'lib.sh');
   const logDir = await mkdtemp(path.join(tmpdir(), 'tm-scan-stop-'));
   const gone = await exec('bash', [
@@ -154,6 +155,7 @@ test('stop logs the killed pids and refuses to finish while one remains', async 
      source ${JSON.stringify(lib)}
      unset TM_SCAN_DRY_RUN
      LOG_DIR=${JSON.stringify(logDir)}
+     export TM_SCAN_STOP_GRACE_SECS=2
      server_pids() {
        local n=0
        [[ -f "$LOG_DIR/calls" ]] && n=$(cat "$LOG_DIR/calls")
@@ -161,13 +163,17 @@ test('stop logs the killed pids and refuses to finish while one remains', async 
        printf '%s' "$n" > "$LOG_DIR/calls"
        if [[ "$n" -le 2 ]]; then printf '111\\n222\\n'; fi
      }
-     kill_pids() { cat >/dev/null; }
+     kill_pids() { printf '%s\\n' "$1" >> "$LOG_DIR/signals"; cat >/dev/null; }
      sleep() { :; }
      stop_server
-     printf 'exit %s\\n' $?`
+     printf 'exit %s\\n' $?
+     printf 'signals %s\\n' "$(paste -sd, "$LOG_DIR/signals")"`
   ]);
-  assert.match(gone.stdout, /stop-server: killed pids=111,222/);
+  assert.match(gone.stdout, /stop-server: stopping pids=111,222/);
+  assert.match(gone.stdout, /stop-server: stopped pids=111,222/);
   assert.match(gone.stdout, /exit 0/);
+  assert.match(gone.stdout, /signals -TERM/);
+  assert.doesNotMatch(gone.stdout, /-KILL/);
   assert.doesNotMatch(gone.stdout, /still running/);
 
   const stuck = await exec('bash', [
@@ -176,14 +182,26 @@ test('stop logs the killed pids and refuses to finish while one remains', async 
      source ${JSON.stringify(lib)}
      unset TM_SCAN_DRY_RUN
      LOG_DIR=${JSON.stringify(logDir)}
+     export TM_SCAN_STOP_GRACE_SECS=1
+     : > "$LOG_DIR/signals"
      server_pids() { printf '3530986\\n'; }
-     kill_pids() { cat >/dev/null; }
+     kill_pids() { printf '%s\\n' "$1" >> "$LOG_DIR/signals"; cat >/dev/null; }
      sleep() { :; }
      stop_server
-     printf 'exit %s\\n' $?`
+     printf 'exit %s\\n' $?
+     printf 'signals %s\\n' "$(paste -sd, "$LOG_DIR/signals")"`
   ]);
   assert.match(stuck.stdout, /stop-server: killed pids=3530986 still running pids=3530986/);
+  assert.match(stuck.stdout, /signals -TERM,-KILL/);
   assert.match(stuck.stdout, /exit 1/);
+});
+
+test('server stop and restart wait longer than the scanner grace period', () => {
+  assert.equal(timeoutFor('stop-server'), 210 * 1000);
+  assert.equal(timeoutFor('restart-server'), 210 * 1000);
+  assert.ok(timeoutFor('stop-server') > 180 * 1000);
+  assert.equal(timeoutFor('stop-client'), 30 * 1000);
+  assert.equal(timeoutFor('build-server'), 10 * 60 * 1000);
 });
 
 test('a vite dev server matches npm, vite, and this client directory only', async () => {

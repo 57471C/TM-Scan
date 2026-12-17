@@ -8,7 +8,67 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::time::{sleep, Duration};
+
+/// Set by SIGTERM or SIGINT. Checked between PDFs, never in the middle of one.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn stop_requested() -> bool {
+    STOP_REQUESTED.load(Ordering::SeqCst)
+}
+
+fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn watch_stop_signals() {
+    tokio::spawn(async {
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::error!("Could not listen for SIGTERM: {err}");
+                return;
+            }
+        };
+        let mut interrupt = match signal(SignalKind::interrupt()) {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::error!("Could not listen for SIGINT: {err}");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = terminate.recv() => {
+                tracing::info!("SIGTERM received; finishing the current PDF");
+            }
+            _ = interrupt.recv() => {
+                tracing::info!("SIGINT received; finishing the current PDF");
+            }
+        }
+        request_stop();
+    });
+}
+
+/// True when stop was requested. Wakes within 250ms during the poll sleep.
+async fn pause_for_poll(seconds: u64) -> bool {
+    pause_while(&STOP_REQUESTED, Duration::from_secs(seconds)).await
+}
+
+async fn pause_while(flag: &AtomicBool, duration: Duration) -> bool {
+    let step = Duration::from_millis(250);
+    let mut left = duration;
+    while !left.is_zero() {
+        if flag.load(Ordering::SeqCst) {
+            return true;
+        }
+        let slice = if left < step { left } else { step };
+        sleep(slice).await;
+        left = left.saturating_sub(slice);
+    }
+    flag.load(Ordering::SeqCst)
+}
 
 const OCR_PREVIEW_CHARS: usize = 2000;
 /// New PDFs OCR'd from one intake folder before FileHold runs. OCR stays one file at a time.
@@ -858,6 +918,13 @@ async fn send_processed_with(
     }
     pdfs.sort();
     for pdf in pdfs {
+        if stop_requested() {
+            tracing::info!(
+                "Stop requested; leaving the rest of {}",
+                processed.display()
+            );
+            break;
+        }
         send_one(&pdf, exceptions, archive, templates, upload, now).await;
     }
 }
@@ -1058,8 +1125,8 @@ async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
 }
 
 /// One scanner holds this for its whole life. The kernel drops it when the
-/// process exits, so Settings Stop/Restart clears a stale lock by killing
-/// every tm-scan process.
+/// process exits. Settings Stop asks that process to finish the current PDF
+/// and exit, which releases the lock.
 mod scanner_lock {
     use std::fs::{File, OpenOptions, TryLockError};
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -1194,6 +1261,7 @@ async fn main() -> Result<()> {
         tracing::info!("  template: {} ({}) split={:?}", t.id, t.name, t.split);
     }
     tracing::info!("Ready");
+    watch_stop_signals();
 
     let routes = template::intake_routes(
         &templates,
@@ -1225,26 +1293,46 @@ async fn main() -> Result<()> {
     tracing::info!("Checking for existing PDFs in intake...");
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut current: HashSet<PathBuf> = HashSet::new();
-    for route in &routes {
-        scan_intake(route, &templates, &seen, &mut current).await;
+    if !stop_requested() {
+        for route in &routes {
+            if stop_requested() {
+                break;
+            }
+            scan_intake(route, &templates, &seen, &mut current).await;
+        }
     }
-    send_outbounds(&routes, &cfg.archive, &templates).await;
-    purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
+    if !stop_requested() {
+        send_outbounds(&routes, &cfg.archive, &templates).await;
+    }
+    if !stop_requested() {
+        purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
+    }
 
     seen.clear();
 
-    loop {
-        sleep(Duration::from_secs(cfg.poll_interval_secs)).await;
-
+    while !stop_requested() {
+        if pause_for_poll(cfg.poll_interval_secs).await {
+            break;
+        }
         current.clear();
         for route in &routes {
+            if stop_requested() {
+                break;
+            }
             scan_intake(route, &templates, &seen, &mut current).await;
         }
-
+        if stop_requested() {
+            break;
+        }
         seen = current.clone();
         send_outbounds(&routes, &cfg.archive, &templates).await;
+        if stop_requested() {
+            break;
+        }
         purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
     }
+    tracing::info!("Stopped");
+    Ok(())
 }
 
 /// Post each distinct outbound folder. Accepted PDFs all move to the shared archive.
@@ -1259,6 +1347,9 @@ async fn send_outbounds(
             continue;
         }
         seen.push(route.outbound.clone());
+        if stop_requested() {
+            break;
+        }
         send_processed(&route.outbound, &route.exceptions, archive, templates).await;
     }
 }
@@ -1362,6 +1453,13 @@ async fn scan_intake(
         );
     }
     for path in &batch {
+        if stop_requested() {
+            tracing::info!(
+                "Stop requested; leaving the rest of {}",
+                route.intake.display()
+            );
+            break;
+        }
         process_pdf(
             path,
             &route.review,
@@ -1379,6 +1477,25 @@ mod tests {
     use super::ocr_preview;
     use std::collections::HashSet;
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn pause_returns_as_soon_as_stop_is_requested() {
+        let flag = AtomicBool::new(true);
+        let started = std::time::Instant::now();
+        assert!(super::pause_while(&flag, Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn pause_waits_out_the_interval_when_stop_is_not_requested() {
+        let flag = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        assert!(!super::pause_while(&flag, Duration::from_millis(300)).await);
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn intake_pass_takes_ten_new_pdfs_and_leaves_the_rest_unseen() {
