@@ -584,6 +584,169 @@ async fn delete_blank_page(path: &Path) {
     }
 }
 
+/// The upright pass missed, or it named a template and left a required field empty.
+fn needs_orientation(
+    templates: &[template::Template],
+    hit: Option<&template::Classified>,
+    extracted: &ocr::ExtractedText,
+) -> bool {
+    if templates.is_empty() {
+        return false;
+    }
+    match hit {
+        None => true,
+        Some(hit) => sidecar_for(Some(hit.template), extracted.clone(), "").status != "matched",
+    }
+}
+
+/// `Some` is a template hit. The bool is true when every required field is present.
+fn judge_orientation<'a>(
+    templates: &'a [template::Template],
+    candidate: &ocr::ExtractedText,
+) -> Option<(template::Classified<'a>, bool)> {
+    let hit = template::classify(templates, &candidate.text, &candidate.boxes)?;
+    let complete = sidecar_for(Some(hit.template), candidate.clone(), "").status == "matched";
+    Some((hit, complete))
+}
+
+/// First complete quarter-turn wins. When the upright page matched nothing,
+/// the first classifying turn is kept if none of the turns are complete.
+/// `turns` is `(degrees, classified, complete)` in the order they were read.
+fn choose_orientation(original_unmatched: bool, turns: &[(u16, bool, bool)]) -> Option<u16> {
+    if let Some((degrees, _, _)) = turns.iter().copied().find(|(_, _, complete)| *complete) {
+        return Some(degrees);
+    }
+    if original_unmatched {
+        return turns
+            .iter()
+            .copied()
+            .find(|(_, classified, _)| *classified)
+            .map(|(degrees, _, _)| degrees);
+    }
+    None
+}
+
+fn adopt_rotation<'a>(
+    path: &Path,
+    hit: &mut Option<template::Classified<'a>>,
+    extracted: &mut ocr::ExtractedText,
+    page_read: &mut bool,
+    degrees: u16,
+    candidate: ocr::ExtractedText,
+    classified: template::Classified<'a>,
+) {
+    if candidate.text.chars().any(|ch| !ch.is_whitespace()) {
+        *page_read = true;
+    }
+    *extracted = candidate;
+    *hit = Some(classified);
+    tracing::info!("Applied {degrees} degree rotation to {:?}", path);
+    log_match_path(path, "orientation", hit.as_ref());
+}
+
+async fn read_rotated_extract(
+    path: &Path,
+    page: &ocr::RenderedPage,
+    degrees: u16,
+) -> Option<ocr::ExtractedText> {
+    match page.extract_rotated(degrees).await {
+        Ok(extracted) => Some(extracted),
+        Err(err) => {
+            tracing::error!(
+                "Rotated OCR at {degrees} degrees failed for {:?}: {err:#}",
+                path
+            );
+            None
+        }
+    }
+}
+
+/// One confident OSD angle, or 90 then 180 then 270. Runs on the intake task
+/// that already holds the concurrency permit, so the extra reads count against it.
+async fn correct_orientation<'a>(
+    path: &Path,
+    templates: &'a [template::Template],
+    hit: &mut Option<template::Classified<'a>>,
+    extracted: &mut ocr::ExtractedText,
+    page_read: &mut bool,
+) -> Option<u16> {
+    let page = match ocr::render_orientation_page(path).await {
+        Ok(page) => page,
+        Err(err) => {
+            tracing::error!("Orientation render failed for {:?}: {err:#}", path);
+            return None;
+        }
+    };
+    let report = match page.orientation().await {
+        Ok(report) => report,
+        Err(err) => {
+            tracing::error!("OSD failed for {:?}: {err:#}", path);
+            None
+        }
+    };
+    match ocr::osd_plan(report) {
+        ocr::OsdPlan::KeepUpright => {
+            tracing::info!("Orientation for {:?}: 0 degrees", path);
+            Some(0)
+        }
+        ocr::OsdPlan::RotateOnce(degrees) => {
+            let Some(candidate) = read_rotated_extract(path, &page, degrees).await else {
+                return None;
+            };
+            let Some((classified, complete)) = judge_orientation(templates, &candidate) else {
+                tracing::info!(
+                    "OSD rotation of {degrees} degrees did not match {:?}; keeping the first extract",
+                    path
+                );
+                return None;
+            };
+            if !complete && hit.is_some() {
+                tracing::info!(
+                    "OSD rotation of {degrees} degrees did not match {:?}; keeping the first extract",
+                    path
+                );
+                return None;
+            }
+            adopt_rotation(
+                path, hit, extracted, page_read, degrees, candidate, classified,
+            );
+            Some(degrees)
+        }
+        ocr::OsdPlan::TryRemaining => {
+            let original_unmatched = hit.is_none();
+            let mut seen = Vec::new();
+            let mut kept = Vec::new();
+            for degrees in [90u16, 180, 270] {
+                let Some(candidate) = read_rotated_extract(path, &page, degrees).await else {
+                    seen.push((degrees, false, false));
+                    continue;
+                };
+                let (classified, complete) = match judge_orientation(templates, &candidate) {
+                    Some((_, complete)) => (true, complete),
+                    None => (false, false),
+                };
+                seen.push((degrees, classified, complete));
+                kept.push((degrees, candidate));
+                if complete {
+                    break;
+                }
+            }
+            if let Some(degrees) = choose_orientation(original_unmatched, &seen) {
+                if let Some((_, candidate)) = kept.into_iter().find(|(turn, _)| *turn == degrees) {
+                    if let Some((classified, _)) = judge_orientation(templates, &candidate) {
+                        adopt_rotation(
+                            path, hit, extracted, page_read, degrees, candidate, classified,
+                        );
+                        return Some(degrees);
+                    }
+                }
+            }
+            tracing::info!("Orientation did not change the match for {:?}", path);
+            None
+        }
+    }
+}
+
 async fn process_pdf(
     path: &PathBuf,
     review: &PathBuf,
@@ -658,6 +821,14 @@ async fn process_pdf(
         }
         hit
     };
+
+    // The first text layer or OCR pass missed, or it left a required field empty.
+    // Orientation stays on this task, so the extra reads count against max_concurrent.
+    let mut applied_rotation = None;
+    if needs_orientation(templates, hit.as_ref(), &extracted) {
+        applied_rotation =
+            correct_orientation(path, templates, &mut hit, &mut extracted, &mut page_read).await;
+    }
 
     // Upright text and the bottom-right barcode missed. Portrait drawings print
     // the job number down the right edge, so read that strip on its side.
@@ -751,9 +922,15 @@ async fn process_pdf(
 
     let matched = hit.as_ref().map(|hit| hit.template);
     let mut sidecar = sidecar_for(matched, extracted, &source_file);
+    if applied_rotation.unwrap_or(0) != 0 {
+        // Field extraction already used these boxes. They sit in the upright
+        // raster, and the review preview draws boxes on the original PDF.
+        sidecar.ocr_boxes.clear();
+    }
 
     if let Some(template) = matched {
-        if template::wants_bottom_right_barcode(template) {
+        // A turned page skips this crop: it was taken from the stored PDF's corner.
+        if template::wants_bottom_right_barcode(template) && applied_rotation.unwrap_or(0) == 0 {
             // Text extraction already filled job_number. A readable JobCard
             // barcode replaces it before rename and the Vision lookup.
             // The Production intake read above is reused so the page is not rendered twice.
@@ -784,7 +961,8 @@ async fn process_pdf(
             Ok(false) => {}
             Err(e) => tracing::error!("Split failed for {:?}: {:#}", path, e),
         }
-        if template::swp_needs_sticker(template, &sidecar) {
+        // Sticker crops use original-page coordinates, so a turned page skips them.
+        if template::swp_needs_sticker(template, &sidecar) && applied_rotation.unwrap_or(0) == 0 {
             match ocr::ocr_sticker_region(path, &sidecar.ocr_boxes).await {
                 Ok(sticker) => {
                     tracing::info!("Sticker OCR for {:?}: {}", path, sticker.trim());
@@ -2013,6 +2191,70 @@ mod tests {
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../templates/{name}"));
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn extracted(text: &str) -> super::ocr::ExtractedText {
+        super::ocr::ExtractedText {
+            text: text.into(),
+            method: super::ocr::METHOD_OCR,
+            boxes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn orientation_runs_when_the_page_is_unmatched_or_incomplete() {
+        let templates = vec![load_template("Accounts_AccountsAP.json")];
+        let unmatched = extracted("nothing useful");
+        assert!(super::needs_orientation(&templates, None, &unmatched));
+        assert!(!super::needs_orientation(&[], None, &unmatched));
+
+        let incomplete_text = "AccountsAP\ninvoice only";
+        let incomplete_hit =
+            super::template::classify(&templates, incomplete_text, &[]).expect("keyword");
+        assert!(super::needs_orientation(
+            &templates,
+            Some(&incomplete_hit),
+            &extracted(incomplete_text)
+        ));
+
+        let complete_text = "AccountsAP\nBAYFORD-500560";
+        let complete_hit =
+            super::template::classify(&templates, complete_text, &[]).expect("barcode");
+        assert!(!super::needs_orientation(
+            &templates,
+            Some(&complete_hit),
+            &extracted(complete_text)
+        ));
+    }
+
+    #[test]
+    fn judge_orientation_marks_a_complete_accounts_match() {
+        let templates = vec![load_template("Accounts_AccountsAP.json")];
+        let (hit, complete) =
+            super::judge_orientation(&templates, &extracted("AccountsAP\nBAYFORD-500560")).unwrap();
+        assert_eq!(hit.template.id, "AccountsAP");
+        assert!(complete);
+        let (_hit, complete) =
+            super::judge_orientation(&templates, &extracted("AccountsAP\ninvoice only")).unwrap();
+        assert!(!complete);
+        assert!(super::judge_orientation(&templates, &extracted("no keywords")).is_none());
+    }
+
+    #[test]
+    fn orientation_fallback_stops_at_the_first_complete_match() {
+        let turns = [(90, true, false), (180, true, true), (270, true, true)];
+        assert_eq!(super::choose_orientation(true, &turns), Some(180));
+        assert_eq!(super::choose_orientation(false, &turns), Some(180));
+
+        let later = [(90, false, false), (180, true, false), (270, true, true)];
+        assert_eq!(super::choose_orientation(true, &later), Some(270));
+
+        let partial = [(90, true, false), (180, false, false), (270, true, false)];
+        assert_eq!(super::choose_orientation(true, &partial), Some(90));
+        assert_eq!(super::choose_orientation(false, &partial), None);
+
+        let none = [(90, false, false), (180, false, false), (270, false, false)];
+        assert_eq!(super::choose_orientation(true, &none), None);
     }
 
     fn scratch(label: &str) -> std::path::PathBuf {

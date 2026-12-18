@@ -24,6 +24,10 @@
 //! degrees counter-clockwise so a sideways title block reads left to right.
 //! `process_pdf` uses it only after the upright extract missed Production_jobcard,
 //! and again on the sticker-crop retries when that read failed.
+//!
+//! [`render_orientation_page`] renders page 1 so Tesseract OSD (`--psm 0`) can
+//! name one clockwise quarter-turn. The same raster is rotated and read again.
+//! A weak or failed OSD report leaves the caller to try 90, 180, and 270.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -65,6 +69,9 @@ const ZBAR_Y800: c_ulong = 0x3030_3859;
 const FALLBACK_PAGE_PX: (u32, u32) = (2480, 3506);
 /// Whitespace does not count. `pdftotext -layout` pads short pages with spaces.
 const MIN_TEXT_LAYER_CHARS: usize = 50;
+/// OSD confidence below this is treated as a miss. A noise page scored under 1;
+/// readable pages scored above 4 even at 72 DPI, and higher at 300 DPI.
+const OSD_MIN_CONFIDENCE: f32 = 2.0;
 
 pub const METHOD_TEXT_LAYER: &str = "text-layer";
 pub const METHOD_OCR: &str = "ocr";
@@ -89,6 +96,189 @@ pub struct ExtractedText {
     pub method: &'static str,
     /// Word boxes from the OCR pass. Empty when the text layer was used.
     pub boxes: Vec<OcrBox>,
+}
+
+/// Clockwise quarter-turn from Tesseract OSD (`Rotate:` and its confidence).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageOrientation {
+    pub degrees: u16,
+    pub confidence: f32,
+}
+
+/// Page 1 as an 8-bit raster. OSD and the rotated OCR passes share it.
+#[derive(Clone)]
+pub struct RenderedPage {
+    image: std::sync::Arc<GrayImage>,
+}
+
+/// True when OSD names a quarter-turn firmly enough to trust that one angle.
+pub fn osd_is_confident(page: &PageOrientation) -> bool {
+    page.confidence >= OSD_MIN_CONFIDENCE && matches!(page.degrees, 0 | 90 | 180 | 270)
+}
+
+/// What to do with one OSD report. A confident angle is used once.
+/// A miss or a weak report leaves the caller to try 90, 180, and 270.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdPlan {
+    KeepUpright,
+    RotateOnce(u16),
+    TryRemaining,
+}
+
+pub fn osd_plan(report: Option<PageOrientation>) -> OsdPlan {
+    match report.filter(osd_is_confident) {
+        Some(page) if page.degrees == 0 => OsdPlan::KeepUpright,
+        Some(page) => OsdPlan::RotateOnce(page.degrees),
+        None => OsdPlan::TryRemaining,
+    }
+}
+
+/// `Rotate:` is the clockwise correction. `Orientation in degrees` is not.
+pub fn parse_osd_report(text: &str) -> Option<PageOrientation> {
+    let mut degrees = None;
+    let mut confidence = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Rotate:") {
+            degrees = rest.trim().parse::<u16>().ok();
+        } else if let Some(rest) = line.strip_prefix("Orientation confidence:") {
+            confidence = rest.trim().parse::<f32>().ok();
+        }
+    }
+    let degrees = degrees?;
+    let confidence = confidence?;
+    if !matches!(degrees, 0 | 90 | 180 | 270) || !confidence.is_finite() || confidence < 0.0 {
+        return None;
+    }
+    Some(PageOrientation {
+        degrees,
+        confidence,
+    })
+}
+
+/// Render page 1 in grayscale for OSD and for a later quarter-turn OCR.
+pub async fn render_orientation_page(path: &Path) -> Result<RenderedPage> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        ensure_pdf_file(&path)?;
+        let work = temp_work_dir()?;
+        let _cleanup = RemoveDir(work.clone());
+        let image = render_first_page_gray(&path, &work)?;
+        let image = read_pgm(&image)?;
+        Ok(RenderedPage {
+            image: std::sync::Arc::new(image),
+        })
+    })
+    .await
+    .context("Orientation render task panicked")?
+}
+
+impl RenderedPage {
+    /// `Ok(None)` when Tesseract has no quarter-turn to report.
+    pub async fn orientation(&self) -> Result<Option<PageOrientation>> {
+        let image = std::sync::Arc::clone(&self.image);
+        tokio::task::spawn_blocking(move || read_orientation(&image))
+            .await
+            .context("OSD task panicked")?
+    }
+
+    /// OCR the page after a clockwise quarter-turn. `0` reads the raster as rendered.
+    pub async fn extract_rotated(&self, degrees: u16) -> Result<ExtractedText> {
+        let image = std::sync::Arc::clone(&self.image);
+        tokio::task::spawn_blocking(move || extract_rotated(&image, degrees))
+            .await
+            .context("Rotated page OCR task panicked")?
+    }
+}
+
+fn read_orientation(image: &GrayImage) -> Result<Option<PageOrientation>> {
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let path = work.join("page.pgm");
+    write_pgm(&path, image)?;
+    let report = match tesseract_osd(&path) {
+        Ok(report) => report,
+        Err(err) => {
+            tracing::info!("OSD did not report a rotation: {err:#}");
+            return Ok(None);
+        }
+    };
+    Ok(parse_osd_report(&report))
+}
+
+fn tesseract_osd(image: &Path) -> Result<String> {
+    let output = Command::new("tesseract")
+        .arg(image)
+        .arg("stdout")
+        .arg("--dpi")
+        .arg(RENDER_DPI)
+        .arg("--psm")
+        .arg("0")
+        .arg("-l")
+        .arg("osd")
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run tesseract OSD (install tesseract-ocr and osd traineddata)")?;
+    if !output.status.success() {
+        bail!(
+            "tesseract OSD failed ({}): {}",
+            output.status,
+            command_output(&output)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = stdout.trim();
+    if !stdout.is_empty() {
+        return Ok(stdout.to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+fn extract_rotated(image: &GrayImage, degrees: u16) -> Result<ExtractedText> {
+    let rotated = rotate_gray(image, degrees)?;
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let path = work.join("page.pgm");
+    write_pgm(&path, &rotated)?;
+    let (text, boxes) = tesseract_image(&path, &work, "6")?;
+    Ok(ExtractedText {
+        text,
+        method: METHOD_OCR,
+        boxes,
+    })
+}
+
+fn render_first_page_gray(pdf: &Path, work: &Path) -> Result<PathBuf> {
+    let prefix = work.join("orient");
+    let rendered = Command::new("pdftoppm")
+        .arg("-gray")
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg("1")
+        .arg("-r")
+        .arg(RENDER_DPI)
+        .arg("-singlefile")
+        .arg(pdf)
+        .arg(&prefix)
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run pdftoppm (install poppler-utils)")?;
+    if !rendered.status.success() {
+        bail!(
+            "pdftoppm failed ({}): {}",
+            rendered.status,
+            command_output(&rendered)
+        );
+    }
+    let image = work.join("orient.pgm");
+    if !image.is_file() {
+        bail!(
+            "pdftoppm did not write a grayscale page at {}",
+            image.display()
+        );
+    }
+    Ok(image)
 }
 
 /// One Tesseract pass over the top-right sticker crop.
@@ -540,6 +730,51 @@ fn right_hand_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
         x = page_w - 1;
     }
     (x, 0, (page_w - x).max(1), page_h)
+}
+
+/// Clockwise quarter-turn. `0` copies the raster. `270` is one counter-clockwise turn.
+fn rotate_gray(image: &GrayImage, degrees: u16) -> Result<GrayImage> {
+    match degrees {
+        0 => Ok(GrayImage {
+            width: image.width,
+            height: image.height,
+            bytes: image.bytes.clone(),
+        }),
+        90 => rotate_gray_cw(image),
+        180 => rotate_gray_cw(&rotate_gray_cw(image)?),
+        270 => rotate_gray_ccw(image),
+        _ => bail!("rotation {degrees} is not a quarter turn"),
+    }
+}
+
+/// 90 degrees clockwise. Pixel `(x, y)` moves to `(height - 1 - y, x)`.
+fn rotate_gray_cw(image: &GrayImage) -> Result<GrayImage> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width == 0 || height == 0 {
+        bail!("empty grayscale image");
+    }
+    let need = width
+        .checked_mul(height)
+        .context("grayscale size overflow")?;
+    if image.bytes.len() < need {
+        bail!("grayscale raster is short");
+    }
+    let mut bytes = vec![0u8; need];
+    for y in 0..height {
+        for x in 0..width {
+            let src = y * width + x;
+            let nx = height - 1 - y;
+            let ny = x;
+            let dst = ny * height + nx;
+            bytes[dst] = image.bytes[src];
+        }
+    }
+    Ok(GrayImage {
+        width: image.height,
+        height: image.width,
+        bytes,
+    })
 }
 
 /// 90 degrees counter-clockwise. Pixel `(x, y)` moves to `(y, width - 1 - x)`.
@@ -1208,6 +1443,80 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             bytes: vec![],
         };
         assert!(rotate_gray_ccw(&empty).is_err());
+    }
+
+    #[test]
+    fn parse_osd_report_reads_the_clockwise_correction() {
+        let report = "\
+Page number: 0
+Orientation in degrees: 90
+Rotate: 270
+Orientation confidence: 9.17
+Script: Latin
+Script confidence: 2.40
+";
+        let page = parse_osd_report(report).unwrap();
+        assert_eq!(page.degrees, 270);
+        assert!(page.confidence > 9.0);
+        assert!(osd_is_confident(&page));
+        assert_eq!(osd_plan(Some(page)), OsdPlan::RotateOnce(270));
+    }
+
+    #[test]
+    fn parse_osd_report_rejects_a_weak_or_unusable_angle() {
+        assert!(parse_osd_report("Rotate: 270\n").is_none());
+        assert!(parse_osd_report("Orientation confidence: 5\n").is_none());
+        assert!(parse_osd_report("Rotate: 45\nOrientation confidence: 9\n").is_none());
+        assert!(parse_osd_report("Rotate: 90\nOrientation confidence: -1\n").is_none());
+        assert!(parse_osd_report("Rotate: 90\nOrientation confidence: nan\n").is_none());
+        let low = parse_osd_report("Rotate: 180\nOrientation confidence: 1.5\n").unwrap();
+        assert!(!osd_is_confident(&low));
+        assert_eq!(osd_plan(Some(low)), OsdPlan::TryRemaining);
+        let upright = parse_osd_report("Rotate: 0\nOrientation confidence: 2.0\n").unwrap();
+        assert!(osd_is_confident(&upright));
+        assert_eq!(osd_plan(Some(upright)), OsdPlan::KeepUpright);
+        assert_eq!(osd_plan(None), OsdPlan::TryRemaining);
+    }
+
+    #[test]
+    fn rotate_gray_turns_by_quarter() {
+        let square = GrayImage {
+            width: 2,
+            height: 2,
+            bytes: vec![1, 2, 3, 4],
+        };
+        assert_eq!(rotate_gray(&square, 0).unwrap().bytes, vec![1, 2, 3, 4]);
+        assert_eq!(rotate_gray(&square, 90).unwrap().bytes, vec![3, 1, 4, 2]);
+        assert_eq!(rotate_gray(&square, 180).unwrap().bytes, vec![4, 3, 2, 1]);
+        assert_eq!(rotate_gray(&square, 270).unwrap().bytes, vec![2, 4, 1, 3]);
+        let turned = rotate_gray(&square, 90).unwrap();
+        assert_eq!(rotate_gray(&turned, 270).unwrap().bytes, square.bytes);
+
+        let wide = GrayImage {
+            width: 3,
+            height: 2,
+            bytes: vec![1, 2, 3, 4, 5, 6],
+        };
+        let clockwise = rotate_gray(&wide, 90).unwrap();
+        assert_eq!(clockwise.width, 2);
+        assert_eq!(clockwise.height, 3);
+        assert_eq!(clockwise.bytes, vec![4, 1, 5, 2, 6, 3]);
+        let half = rotate_gray(&wide, 180).unwrap();
+        assert_eq!(half.width, 3);
+        assert_eq!(half.height, 2);
+        assert_eq!(half.bytes, vec![6, 5, 4, 3, 2, 1]);
+        assert_eq!(
+            rotate_gray(&wide, 270).unwrap().bytes,
+            rotate_gray_ccw(&wide).unwrap().bytes
+        );
+
+        assert!(rotate_gray(&square, 45).is_err());
+        let empty = GrayImage {
+            width: 0,
+            height: 1,
+            bytes: vec![],
+        };
+        assert!(rotate_gray(&empty, 90).is_err());
     }
 
     #[test]
