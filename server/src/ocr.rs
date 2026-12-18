@@ -25,6 +25,13 @@
 //! `process_pdf` uses it only after the upright extract missed Production_jobcard,
 //! and again on the sticker-crop retries when that read failed.
 //!
+//! [`ocr_top_margin`] reads the band above the drawing border. On a landscape
+//! sheet the job number is already upright there.
+//! [`ocr_rotated_left_strip`] crops the left-hand strip and rotates it 90
+//! degrees clockwise. The job number runs up that edge, so the clockwise turn
+//! reads it left to right. `process_pdf` uses both only after the right-edge
+//! strip also missed, and again on the sticker-crop retries when that read failed.
+//!
 //! [`render_orientation_page`] renders page 1 so Tesseract OSD (`--psm 0`) can
 //! name one clockwise quarter-turn. The same raster is rotated and read again.
 //! A weak or failed OSD report leaves the caller to try 90, 180, and 270.
@@ -64,6 +71,13 @@ const BOTTOM_RIGHT_Y_PERCENT: u32 = 72;
 /// Portrait drawings print the title block down the right edge. The strip
 /// starts at 80% of the page width and runs the full height.
 const RIGHT_STRIP_X_PERCENT: u32 = 80;
+/// Landscape drawings print the job number above the border. The border
+/// starts about 13% down an A4 sheet. 12% keeps that line and leaves the
+/// legend out. At 14% Tesseract reads the legend and drops the job number.
+const TOP_MARGIN_H_PERCENT: u32 = 12;
+/// The job number runs up the left edge, outside the border. The border
+/// starts about 13% across. 15% keeps the line and leaves the drawing body out.
+const LEFT_STRIP_W_PERCENT: u32 = 15;
 /// zbar grayscale fourcc `Y800`.
 const ZBAR_Y800: c_ulong = 0x3030_3859;
 const FALLBACK_PAGE_PX: (u32, u32) = (2480, 3506);
@@ -730,6 +744,123 @@ fn right_hand_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
         x = page_w - 1;
     }
     (x, 0, (page_w - x).max(1), page_h)
+}
+
+/// Crop the band above the drawing border and read it upright.
+/// The word boxes are in the crop, not the page. Callers keep the text and
+/// leave those boxes out of page-coordinate extracts.
+pub async fn ocr_top_margin(path: &Path) -> Result<ExtractedText> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || top_margin(&path))
+        .await
+        .context("Top-margin OCR task panicked")?
+}
+
+fn top_margin(path: &Path) -> Result<ExtractedText> {
+    ensure_pdf_file(path)?;
+    let (page_w, page_h) = page_size_px(path);
+    let (x, y, w, h) = top_margin_window(page_w, page_h);
+    tracing::info!(
+        "Top margin crop for {:?}: x={} y={} w={} h={} (page {}x{})",
+        path,
+        x,
+        y,
+        w,
+        h,
+        page_w,
+        page_h
+    );
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let image = render_region_gray(path, &work, x, y, w, h)?;
+    let (text, boxes) = tesseract_image(&image, &work, "6")?;
+    tracing::info!(
+        "Top margin OCR for {:?}: {} chars, {} word boxes",
+        path,
+        text.len(),
+        boxes.len()
+    );
+    Ok(ExtractedText {
+        text,
+        method: METHOD_OCR,
+        boxes,
+    })
+}
+
+/// Top 12% of the page, full width. `(x, y, w, h)` at 300 DPI.
+fn top_margin_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    let page_w = page_w.max(1);
+    let page_h = page_h.max(1);
+    let mut h = page_h.saturating_mul(TOP_MARGIN_H_PERCENT) / 100;
+    if h == 0 {
+        h = 1;
+    }
+    if h > page_h {
+        h = page_h;
+    }
+    (0, 0, page_w, h)
+}
+
+/// Crop the left-hand strip of page 1 and rotate it 90 degrees clockwise.
+/// The job number runs up that edge, so a clockwise turn reads it left to
+/// right. The right-edge title is printed downward and stays counter-clockwise.
+///
+/// The word boxes are in the rotated image, not the page. Callers keep the text
+/// and leave those boxes out of page-coordinate extracts.
+pub async fn ocr_rotated_left_strip(path: &Path) -> Result<ExtractedText> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || rotated_left_strip(&path))
+        .await
+        .context("Rotated left-edge OCR task panicked")?
+}
+
+fn rotated_left_strip(path: &Path) -> Result<ExtractedText> {
+    ensure_pdf_file(path)?;
+    let (page_w, page_h) = page_size_px(path);
+    let (x, y, w, h) = left_hand_window(page_w, page_h);
+    tracing::info!(
+        "Rotated left strip for {:?}: x={} y={} w={} h={} (page {}x{})",
+        path,
+        x,
+        y,
+        w,
+        h,
+        page_w,
+        page_h
+    );
+    let work = temp_work_dir()?;
+    let _cleanup = RemoveDir(work.clone());
+    let image = render_region_gray(path, &work, x, y, w, h)?;
+    let gray = read_pgm(&image)?;
+    let rotated = rotate_gray(&gray, 90)?;
+    let rotated_path = work.join("left.pgm");
+    write_pgm(&rotated_path, &rotated)?;
+    let (text, boxes) = tesseract_image(&rotated_path, &work, "6")?;
+    tracing::info!(
+        "Rotated left OCR for {:?}: {} chars, {} word boxes",
+        path,
+        text.len(),
+        boxes.len()
+    );
+    Ok(ExtractedText {
+        text,
+        method: METHOD_OCR,
+        boxes,
+    })
+}
+
+/// Leftmost 15% of the page, full height. `(x, y, w, h)` at 300 DPI.
+fn left_hand_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
+    let page_w = page_w.max(1);
+    let page_h = page_h.max(1);
+    let mut w = page_w.saturating_mul(LEFT_STRIP_W_PERCENT) / 100;
+    if w == 0 {
+        w = 1;
+    }
+    if w > page_w {
+        w = page_w;
+    }
+    (0, 0, w, page_h)
 }
 
 /// Clockwise quarter-turn. `0` copies the raster. `270` is one counter-clockwise turn.
@@ -1416,6 +1547,26 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
     }
 
     #[test]
+    fn top_margin_window_is_the_band_above_the_border() {
+        let (x, y, w, h) = top_margin_window(3555, 2485);
+        assert_eq!(x, 0);
+        assert_eq!(y, 0);
+        assert_eq!(w, 3555);
+        assert_eq!(h, 2485 * 12 / 100);
+        assert_eq!(top_margin_window(1, 1), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn left_hand_window_is_the_margin_outside_the_border() {
+        let (x, y, w, h) = left_hand_window(2479, 3538);
+        assert_eq!(x, 0);
+        assert_eq!(y, 0);
+        assert_eq!(w, 2479 * 15 / 100);
+        assert_eq!(h, 3538);
+        assert_eq!(left_hand_window(1, 1), (0, 0, 1, 1));
+    }
+
+    #[test]
     fn rotate_gray_ccw_turns_the_right_edge_upright() {
         let square = GrayImage {
             width: 2,
@@ -1545,6 +1696,26 @@ Script confidence: 2.40
         }
         let extracted = ocr_rotated_right_strip(card).await.unwrap();
         assert!(extracted.text.contains("17997682"), "{}", extracted.text);
+    }
+
+    #[tokio::test]
+    async fn top_margin_reads_the_job_number_above_the_border() {
+        let card = Path::new("/mnt/fh/InPut/Production/Exceptions/1_879.pdf");
+        if !card.is_file() {
+            return;
+        }
+        let extracted = ocr_top_margin(card).await.unwrap();
+        assert!(extracted.text.contains("17943949"), "{}", extracted.text);
+    }
+
+    #[tokio::test]
+    async fn rotated_left_strip_reads_the_upward_job_number() {
+        let card = Path::new("/mnt/fh/InPut/Production/Exceptions/1_875.pdf");
+        if !card.is_file() {
+            return;
+        }
+        let extracted = ocr_rotated_left_strip(card).await.unwrap();
+        assert!(extracted.text.contains("17967997"), "{}", extracted.text);
     }
 
     #[test]

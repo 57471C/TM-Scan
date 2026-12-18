@@ -284,15 +284,67 @@ async fn read_rotated_title(path: &Path, templates: &[template::Template]) -> Ro
     }
 }
 
-/// When the rotated strip matches Production_jobcard, append its text and
-/// return the hit. Word boxes stay out of the page extract: they use rotated
-/// image coordinates, and the cell-below job-number read would pick the wrong box.
+/// Top margin for a Production intake page that the upright extract and the
+/// right-edge strip did not match. Other intakes skip the render. A failed
+/// read leaves `extracted` empty so the sticker-crop retries can try again.
+async fn read_top_margin(path: &Path, templates: &[template::Template]) -> RotatedTitle {
+    if !intake_has_jobcard(templates) {
+        return RotatedTitle {
+            attempted: false,
+            extracted: None,
+        };
+    }
+    match ocr::ocr_top_margin(path).await {
+        Ok(extracted) => RotatedTitle {
+            attempted: true,
+            extracted: Some(extracted),
+        },
+        Err(err) => {
+            tracing::error!("Top-margin OCR failed for {:?}: {err:#}", path);
+            RotatedTitle {
+                attempted: true,
+                extracted: None,
+            }
+        }
+    }
+}
+
+/// Left edge for a Production intake page that the top margin did not match.
+/// Other intakes skip the render. A failed read leaves `extracted` empty so
+/// the sticker-crop retries can try again.
+async fn read_left_edge(path: &Path, templates: &[template::Template]) -> RotatedTitle {
+    if !intake_has_jobcard(templates) {
+        return RotatedTitle {
+            attempted: false,
+            extracted: None,
+        };
+    }
+    match ocr::ocr_rotated_left_strip(path).await {
+        Ok(extracted) => RotatedTitle {
+            attempted: true,
+            extracted: Some(extracted),
+        },
+        Err(err) => {
+            tracing::error!("Rotated left-edge OCR failed for {:?}: {err:#}", path);
+            RotatedTitle {
+                attempted: true,
+                extracted: None,
+            }
+        }
+    }
+}
+
+/// When a margin crop matches Production_jobcard, append its text and return
+/// the hit. Word boxes stay out of the page extract: they use crop coordinates,
+/// and the cell-below job-number read would pick the wrong box.
+/// `label` is the match-path name (`rotated-title`, `top-margin`, `rotated-left`).
 fn take_rotated_title<'a>(
     path: &Path,
     templates: &'a [template::Template],
     rotated: &RotatedTitle,
     extracted: &mut ocr::ExtractedText,
     page_read: &mut bool,
+    label: &str,
 ) -> Option<template::Classified<'a>> {
     let Some(strip) = rotated.extracted.as_ref() else {
         return None;
@@ -301,7 +353,7 @@ fn take_rotated_title<'a>(
         *page_read = true;
     }
     let hit = template::classify_jobcard_rotated(templates, &strip.text);
-    log_match_path(path, "rotated-title", hit.as_ref());
+    log_match_path(path, label, hit.as_ref());
     if hit.is_some() {
         append_rotated_title(extracted, &strip.text);
     }
@@ -922,8 +974,47 @@ async fn process_pdf(
             &rotated_title,
             &mut extracted,
             &mut page_read,
+            "rotated-title",
         ) {
             hit = Some(rotated_hit);
+        }
+    }
+
+    // The job number on these drawings sits outside the border: across the
+    // top margin when the sheet is landscape, or up the left edge when it is
+    // portrait. Same acceptance rule as the right-edge strip.
+    let mut top_margin = RotatedTitle {
+        attempted: false,
+        extracted: None,
+    };
+    let mut left_edge = RotatedTitle {
+        attempted: false,
+        extracted: None,
+    };
+    if hit.is_none() {
+        top_margin = read_top_margin(path, templates).await;
+        if let Some(margin_hit) = take_rotated_title(
+            path,
+            templates,
+            &top_margin,
+            &mut extracted,
+            &mut page_read,
+            "top-margin",
+        ) {
+            hit = Some(margin_hit);
+        }
+    }
+    if hit.is_none() {
+        left_edge = read_left_edge(path, templates).await;
+        if let Some(margin_hit) = take_rotated_title(
+            path,
+            templates,
+            &left_edge,
+            &mut extracted,
+            &mut page_read,
+            "rotated-left",
+        ) {
+            hit = Some(margin_hit);
         }
     }
 
@@ -950,8 +1041,37 @@ async fn process_pdf(
                             &rotated_title,
                             &mut extracted,
                             &mut page_read,
+                            "rotated-title",
                         ) {
                             hit = Some(rotated_hit);
+                            break;
+                        }
+                    }
+                    if top_margin.attempted && top_margin.extracted.is_none() {
+                        top_margin = read_top_margin(path, templates).await;
+                        if let Some(margin_hit) = take_rotated_title(
+                            path,
+                            templates,
+                            &top_margin,
+                            &mut extracted,
+                            &mut page_read,
+                            "top-margin",
+                        ) {
+                            hit = Some(margin_hit);
+                            break;
+                        }
+                    }
+                    if left_edge.attempted && left_edge.extracted.is_none() {
+                        left_edge = read_left_edge(path, templates).await;
+                        if let Some(margin_hit) = take_rotated_title(
+                            path,
+                            templates,
+                            &left_edge,
+                            &mut extracted,
+                            &mut page_read,
+                            "rotated-left",
+                        ) {
+                            hit = Some(margin_hit);
                             break;
                         }
                     }
@@ -1026,6 +1146,26 @@ async fn process_pdf(
                     .and_then(|field| field.value.as_deref())
                     .unwrap_or("");
                 tracing::info!("job_number from rotated title block for {:?}: {job}", path);
+            }
+        }
+        if let Some(strip) = top_margin.extracted.as_ref() {
+            if template::fill_job_number_from_rotated_title(template, &mut sidecar, &strip.text) {
+                let job = sidecar
+                    .fields
+                    .get("job_number")
+                    .and_then(|field| field.value.as_deref())
+                    .unwrap_or("");
+                tracing::info!("job_number from top margin for {:?}: {job}", path);
+            }
+        }
+        if let Some(strip) = left_edge.extracted.as_ref() {
+            if template::fill_job_number_from_rotated_title(template, &mut sidecar, &strip.text) {
+                let job = sidecar
+                    .fields
+                    .get("job_number")
+                    .and_then(|field| field.value.as_deref())
+                    .unwrap_or("");
+                tracing::info!("job_number from left edge for {:?}: {job}", path);
             }
         }
         match split_for_template(path, template).await {
