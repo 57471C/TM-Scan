@@ -74,6 +74,15 @@ fn database_url() -> String {
     }
 }
 
+/// Production writes the index. Tests do not, unless `TM_SCAN_DOCUMENTS=on`.
+fn indexing_enabled() -> bool {
+    match std::env::var("TM_SCAN_DOCUMENTS") {
+        Ok(value) if value.eq_ignore_ascii_case("off") => false,
+        Ok(value) if value.eq_ignore_ascii_case("on") => true,
+        _ => !cfg!(test),
+    }
+}
+
 fn clean_filename(name: &str) -> Option<&str> {
     let name = name.trim();
     if name.is_empty()
@@ -378,6 +387,9 @@ async fn guarded(write: impl std::future::Future<Output = Result<(), tokio_postg
 
 /// Remember a PDF that is still waiting in intake. An existing row is left as it is.
 pub(crate) async fn ensure_intake(filename: &str) {
+    if !indexing_enabled() {
+        return;
+    }
     let Some(name) = clean_filename(filename) else {
         return;
     };
@@ -406,6 +418,9 @@ pub(crate) async fn note_moved(
     sidecar: &crate::template::ReviewSidecar,
     outbound: bool,
 ) {
+    if !indexing_enabled() {
+        return;
+    }
     let (Some(from_folder), Some(from_name), Some(folder), Some(to_name)) = (
         clean_folder(from_folder),
         clean_filename(from_name),
@@ -428,6 +443,9 @@ pub(crate) async fn note_bare(
     to_name: &str,
     status: &str,
 ) {
+    if !indexing_enabled() {
+        return;
+    }
     let (Some(from_folder), Some(from_name), Some(folder), Some(to_name)) = (
         clean_folder(from_folder),
         clean_filename(from_name),
@@ -467,6 +485,9 @@ pub(crate) async fn note_bare(
 
 /// Drop a row when the PDF was deleted or split away.
 pub(crate) async fn forget(folder: &str, filename: &str) {
+    if !indexing_enabled() {
+        return;
+    }
     let (Some(folder), Some(name)) = (clean_folder(folder), clean_filename(filename)) else {
         return;
     };

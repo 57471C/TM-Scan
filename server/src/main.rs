@@ -417,6 +417,13 @@ async fn split_for_template(path: &Path, template: &template::Template) -> Resul
         anyhow::bail!("pdfseparate failed for {:?}", path);
     }
 
+    for companion in [path.with_extension("json"), path.with_extension("csv")] {
+        match tokio::fs::remove_file(&companion).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::error!("Split delete failed for {:?}: {}", companion, err),
+        }
+    }
     let _ = tokio::fs::remove_file(path).await;
     tracing::info!("Split complete; original removed");
     Ok(true)
@@ -468,10 +475,68 @@ fn lowest_free_paired_name(dir: &Path, file_name: &OsStr) -> Option<std::ffi::Os
     None
 }
 
+/// True when `dir` has a PDF of this name. Case is ignored, matching FileHold.
+fn pdf_name_present(dir: &Path, file_name: &OsStr) -> bool {
+    let wanted = file_name.to_string_lossy();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&wanted)
+        }),
+        Err(_) => entry_exists(&dir.join(file_name)),
+    }
+}
+
+fn remove_companion_file(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => tracing::info!("Removed orphan companion {:?}", path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::error!("Could not remove orphan companion {:?}: {}", path, err),
+    }
+}
+
+/// Drop a leftover `.json` or `.csv` when that stem has no PDF.
+/// FileHold treats either companion as a taken name, which would save the
+/// next PDF as `name-1.pdf` and write a second sidecar beside the leftover.
+fn release_orphan_companions(dir: &Path, file_name: &OsStr) {
+    if pdf_name_present(dir, file_name) {
+        return;
+    }
+    let pdf = dir.join(file_name);
+    let mut wanted = Vec::new();
+    for companion in [pdf.with_extension("json"), pdf.with_extension("csv")] {
+        if let Some(name) = companion.file_name() {
+            wanted.push(name.to_string_lossy().to_ascii_lowercase());
+        }
+        remove_companion_file(&companion);
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if wanted.iter().any(|item| item == &lower) {
+            remove_companion_file(&dir.join(name));
+        }
+    }
+}
+
 /// FileHold directories get the lowest free `-N` suffix. Other directories keep the name.
+/// The first suffix with no PDF loses any leftover sidecar before the name is chosen.
 fn clash_free_file_name(dir: &Path, file_name: &OsStr) -> Option<std::ffi::OsString> {
     if !is_filehold_path(dir) {
         return Some(file_name.to_os_string());
+    }
+    for n in 0..10_000u32 {
+        let candidate = suffixed_file_name(file_name, n);
+        if pdf_name_present(dir, &candidate) {
+            continue;
+        }
+        release_orphan_companions(dir, &candidate);
+        break;
     }
     let free = lowest_free_paired_name(dir, file_name)?;
     if free != file_name {
@@ -540,12 +605,22 @@ async fn maybe_rename(
             let old_json = dest.with_extension("json");
             let new_json = new_path.with_extension("json");
             if let Err(err) = tokio::fs::rename(&old_json, &new_json).await {
-                tracing::error!(
-                    "JSON rename failed {:?} -> {:?}: {}",
-                    old_json,
-                    new_json,
-                    err
-                );
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::error!(
+                        "JSON rename failed {:?} -> {:?}: {}",
+                        old_json,
+                        new_json,
+                        err
+                    );
+                    if let Err(back) = tokio::fs::rename(&new_path, dest).await {
+                        tracing::error!(
+                            "Could not move {:?} back after the sidecar rename failed: {}",
+                            new_path,
+                            back
+                        );
+                    }
+                    return dest.to_path_buf();
+                }
             }
             let old_csv = dest.with_extension("csv");
             let new_csv = new_path.with_extension("csv");
@@ -1418,8 +1493,24 @@ async fn purge_archive(archive: &Path, now: std::time::SystemTime) {
         if age >= cutoff {
             continue;
         }
+        let removing_pdf = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+        if removing_pdf {
+            for companion in [path.with_extension("json"), path.with_extension("csv")] {
+                match tokio::fs::remove_file(&companion).await {
+                    Ok(()) => {
+                        tracing::info!("Deleted archived companion with its PDF: {:?}", companion)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => tracing::error!("Could not delete {:?}: {}", companion, err),
+                }
+            }
+        }
         match tokio::fs::remove_file(&path).await {
             Ok(()) => tracing::info!("Deleted archived file older than 10 days: {:?}", path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::error!("Could not delete {:?}: {}", path, err),
         }
     }
@@ -2624,8 +2715,10 @@ mod tests {
         let old_pdf = archive.join("old.pdf");
         let old_json = archive.join("old.json");
         let fresh = archive.join("fresh.pdf");
+        let old_csv = archive.join("old.csv");
         std::fs::write(&old_pdf, b"%PDF-1.4\n").unwrap();
         std::fs::write(&old_json, b"{}\n").unwrap();
+        std::fs::write(&old_csv, b"row\n").unwrap();
         std::fs::write(&fresh, b"%PDF-1.4\n").unwrap();
         std::fs::create_dir(archive.join("keep-dir")).unwrap();
         let now = std::time::SystemTime::now();
@@ -2641,6 +2734,7 @@ mod tests {
         super::purge_archive(&archive, now).await;
         assert!(!old_pdf.exists());
         assert!(!old_json.exists());
+        assert!(!old_csv.exists());
         assert!(fresh.exists());
         assert!(archive.join("keep-dir").is_dir());
 
@@ -3116,6 +3210,30 @@ mod tests {
             super::clash_free_file_name(&dir, name).unwrap(),
             "17998158.pdf"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_orphan_sidecar_is_removed_when_the_pdf_is_gone() {
+        let root = scratch("orphan-sidecar");
+        let dir = root.join("archive");
+        let name = std::ffi::OsStr::new("17998158.pdf");
+        std::fs::write(dir.join("17998158.json"), b"{}\n").unwrap();
+        std::fs::write(dir.join("17998158.csv"), b"row\n").unwrap();
+        super::release_orphan_companions(&dir, name);
+        assert!(!dir.join("17998158.json").exists());
+        assert!(!dir.join("17998158.csv").exists());
+
+        std::fs::write(dir.join("17998158.pdf"), b"%PDF").unwrap();
+        std::fs::write(dir.join("17998158.json"), b"{}\n").unwrap();
+        super::release_orphan_companions(&dir, name);
+        assert!(dir.join("17998158.pdf").exists());
+        assert!(dir.join("17998158.json").exists());
+
+        std::fs::write(dir.join("17998158-1.json"), b"{}\n").unwrap();
+        super::release_orphan_companions(&dir, std::ffi::OsStr::new("17998158-1.pdf"));
+        assert!(!dir.join("17998158-1.json").exists());
+        assert!(dir.join("17998158.json").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

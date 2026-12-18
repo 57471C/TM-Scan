@@ -20,7 +20,7 @@ import {
 } from '../access.js';
 import { assignTemplateSidecar } from '../validation.js';
 import { fileholdConfigured, fileholdRequest } from '../filehold.js';
-import { freePairedPdfName, isFileHoldPath } from '../clashName.js';
+import { freePairedPdfName, isFileHoldPath, pairedNames, suffixedFileName } from '../clashName.js';
 import { documentGroup, sidecarPath } from '../paths.js';
 import { shareRootFrom } from '../shareLayout.js';
 import { indexRowFromSummary, workspaceLists } from '../documents.js';
@@ -198,13 +198,89 @@ function accessInputRoot(root, inputRoot) {
 }
 
 /**
+ * Delete one sidecar or CSV. A missing companion is fine.
+ * A regular file or symlink that cannot be removed is an error, so the PDF
+ * is not deleted or renamed while its `.json` stays behind.
+ * A directory is left in place.
+ * @param {string} full
+ * @param {string} folderDir
+ * @returns {Promise<boolean>}
+ */
+async function removeCompanion(full, folderDir) {
+  const kind = await folderEntryKind(full, folderDir);
+  if (kind === 'missing' || kind === 'other') return false;
+  if (kind !== 'file' && kind !== 'symlink') {
+    throw new ShareError(`Could not delete ${path.basename(full)}`);
+  }
+  if (!(await removeFolderEntry(full, folderDir)) || (await pathExists(full))) {
+    throw new ShareError(`Could not delete ${path.basename(full)}`);
+  }
+  return true;
+}
+
+/**
+ * Delete a same-stem JSON or CSV when that PDF is not in the folder.
+ * A live PDF keeps its companions. Comparison ignores case, matching FileHold.
+ * @param {string} dir
+ * @param {string} filename
+ */
+export async function clearOrphanCompanions(dir, filename) {
+  const name = safePdfName(filename);
+  if (!name || typeof dir !== 'string' || !dir.trim()) return;
+  const folder = path.resolve(dir);
+  /** @type {string[]} */
+  let names = [];
+  try {
+    names = await readdir(folder);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (names.some((entry) => entry.toLowerCase() === name.toLowerCase())) return;
+  const companions = new Set(pairedNames(name).slice(1).map((entry) => entry.toLowerCase()));
+  for (const entry of names) {
+    if (!companions.has(entry.toLowerCase())) continue;
+    await removeCompanion(path.join(folder, entry), folder);
+  }
+}
+
+/**
+ * Drop leftover sidecars that would force `name-1.pdf`.
+ * Stops at the first suffix whose PDF is absent and clears that stem only.
+ * @param {string} dir
+ * @param {string} filename
+ */
+async function clearBlockingOrphans(dir, filename) {
+  const name = safePdfName(filename);
+  if (!name) return;
+  /** @type {string[]} */
+  let names = [];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  const occupied = new Set(names.map((entry) => entry.toLowerCase()));
+  for (let n = 0; n < 10000; n++) {
+    const candidate = suffixedFileName(name, n);
+    const [pdf] = pairedNames(candidate);
+    if (occupied.has(pdf.toLowerCase())) continue;
+    await clearOrphanCompanions(dir, candidate);
+    return;
+  }
+}
+
+/**
  * Destination PDF name. FileHold folders append the lowest free `-N`
  * when that stem's PDF, JSON, or CSV is already there. Other folders keep the name.
+ * An orphan JSON or CSV is removed first so a send back to intake can reuse the stem.
  * @param {string | null | undefined} dir
  * @param {string} filename
  */
 async function placedPdfName(dir, filename) {
   if (typeof dir !== 'string' || !isFileHoldPath(dir)) return filename;
+  await clearBlockingOrphans(dir, filename);
+  /** @type {string[]} */
   let names = [];
   try {
     names = await readdir(dir);
@@ -828,10 +904,11 @@ export async function deleteDocument({ root, folder, filename, user }) {
   const folderDir = located.dir;
   /** @type {string[]} */
   const removed = [];
-  for (const target of [group.csv, group.json, group.pdf]) {
-    if (await removeFolderEntry(target, folderDir)) removed.push(path.basename(target));
+  for (const target of [group.csv, group.json]) {
+    if (await removeCompanion(target, folderDir)) removed.push(path.basename(target));
   }
-  if (!removed.includes(name)) throw new ShareError('Document not found', 404);
+  if (!(await removeFolderEntry(group.pdf, folderDir))) throw new ShareError('Document not found', 404);
+  removed.push(name);
   await forgetStage(name);
   await forgetDocument(folder, name);
   return { filename: name, folder, removed };
@@ -1086,11 +1163,15 @@ async function retryDetectDocument({ root, filename, user }) {
   }
 
   await mkdir(intakeDir, { recursive: true });
-  await moveEntry(group.pdf, destPdf);
   try {
-    await removeFolderEntry(group.json, located.dir);
-    await removeFolderEntry(group.csv, located.dir);
-    await removeFolderEntry(sidecarPath(destPdf), intakeDir);
+    const destGroup = documentGroup(destPdf);
+    if (destGroup) {
+      await removeCompanion(destGroup.json, intakeDir);
+      await removeCompanion(destGroup.csv, intakeDir);
+    }
+    await moveEntry(group.pdf, destPdf);
+    await removeCompanion(group.json, located.dir);
+    await removeCompanion(group.csv, located.dir);
   } catch (error) {
     try {
       if (await pathExists(destPdf)) await moveEntry(destPdf, group.pdf);
@@ -1217,15 +1298,15 @@ async function sendDocumentToIntake({ root, folder, filename, user }) {
   }
 
   await mkdir(intakeDir, { recursive: true });
-  await moveEntry(group.pdf, destPdf);
   try {
-    await removeFolderEntry(group.json, located.dir);
-    await removeFolderEntry(group.csv, located.dir);
     const destGroup = documentGroup(destPdf);
     if (destGroup) {
-      await removeFolderEntry(destGroup.json, intakeDir);
-      await removeFolderEntry(destGroup.csv, intakeDir);
+      await removeCompanion(destGroup.json, intakeDir);
+      await removeCompanion(destGroup.csv, intakeDir);
     }
+    await moveEntry(group.pdf, destPdf);
+    await removeCompanion(group.json, located.dir);
+    await removeCompanion(group.csv, located.dir);
   } catch (error) {
     try {
       if (await pathExists(destPdf)) await moveEntry(destPdf, group.pdf);

@@ -49,6 +49,15 @@ fn database_url() -> String {
     }
 }
 
+/// Production writes metrics. Tests do not, unless `TM_SCAN_METRICS=on`.
+fn metrics_enabled() -> bool {
+    match std::env::var("TM_SCAN_METRICS") {
+        Ok(value) if value.eq_ignore_ascii_case("off") => false,
+        Ok(value) if value.eq_ignore_ascii_case("on") => true,
+        _ => !cfg!(test),
+    }
+}
+
 fn metric_filename(name: &str) -> Option<&str> {
     let name = name.trim();
     if name.is_empty() || name.len() > 255 {
@@ -190,6 +199,9 @@ async fn apply_stage(
 
 /// Insert or update one document. `from` is the previous filename when a move renamed it.
 pub(crate) async fn record(from: &str, to: &str, template_id: Option<&str>, status: &str) {
+    if !metrics_enabled() {
+        return;
+    }
     let Some(to_name) = metric_filename(to) else {
         tracing::warn!("Processing metrics skipped a row: rejected filename");
         return;
@@ -231,6 +243,9 @@ pub(crate) async fn record(from: &str, to: &str, template_id: Option<&str>, stat
 
 /// Drop a row when the original PDF was split away or deleted.
 pub(crate) async fn forget(filename: &str) {
+    if !metrics_enabled() {
+        return;
+    }
     let Some(name) = metric_filename(filename) else {
         return;
     };

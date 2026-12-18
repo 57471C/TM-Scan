@@ -17,6 +17,7 @@ import {
   openPdf,
   retryProcessedDocuments,
   clearFileHoldRetry,
+  clearOrphanCompanions,
   intakeDirectoryForException,
   intakeDirectoryForTemplate,
   retryDetectDocuments,
@@ -1483,6 +1484,36 @@ test('intakeDirectoryForTemplate prefers the template intake and falls back to t
     () => intakeDirectoryForTemplate({ template: { intakeDir: '' }, shareIntake: '' }),
     (error) => error instanceof ShareError && /no template intake/.test(error.message)
   );
+});
+
+test('clearOrphanCompanions deletes a sidecar that has no PDF', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-orphan-'));
+  try {
+    await writeFile(path.join(dir, '17998158.json'), '{}\n');
+    await writeFile(path.join(dir, '17998158.csv'), 'row\n');
+    await writeFile(path.join(dir, 'keep.pdf'), '%PDF\n');
+    await writeFile(path.join(dir, 'keep.json'), '{"keep":true}\n');
+    await writeFile(path.join(dir, 'Keep.PDF'), '%PDF\n');
+    await writeFile(path.join(dir, 'Keep.json'), '{"case":true}\n');
+    await writeFile(path.join(dir, '17998158-1.json'), '{"suffix":true}\n');
+
+    await clearOrphanCompanions(dir, '17998158.pdf');
+    await assert.rejects(readFile(path.join(dir, '17998158.json')));
+    await assert.rejects(readFile(path.join(dir, '17998158.csv')));
+    assert.equal(await readFile(path.join(dir, 'keep.json'), 'utf8'), '{"keep":true}\n');
+    assert.equal(await readFile(path.join(dir, 'Keep.json'), 'utf8'), '{"case":true}\n');
+
+    await clearOrphanCompanions(dir, 'keep.pdf');
+    assert.equal(await readFile(path.join(dir, 'keep.json'), 'utf8'), '{"keep":true}\n');
+    await clearOrphanCompanions(dir, 'Keep.pdf');
+    assert.equal(await readFile(path.join(dir, 'Keep.json'), 'utf8'), '{"case":true}\n');
+
+    await clearOrphanCompanions(dir, '17998158-1.pdf');
+    await assert.rejects(readFile(path.join(dir, '17998158-1.json')));
+    assert.equal(await readFile(path.join(dir, 'keep.pdf'), 'utf8'), '%PDF\n');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('admin send to intake deletes the sidecar and uses the template intake', async () => {
