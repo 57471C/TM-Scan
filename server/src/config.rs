@@ -16,7 +16,8 @@ pub struct Config {
     pub intake: PathBuf,
     pub review: PathBuf,
     pub processed: PathBuf,
-    /// Sent FileHold documents land here. A FileHold base uses `{base}/archive`.
+    /// Sent FileHold documents land here. A flat FileHold base uses `{base}/archive`.
+    /// A mounted share uses `{base}/OutPut/-Archive` when that directory exists.
     /// Omitted or empty, with no base, means `<processed parent>/archive`.
     #[serde(default)]
     pub archive: PathBuf,
@@ -29,10 +30,11 @@ pub struct Config {
     /// Zero is raised to 1 so a poll cannot wait on an empty semaphore.
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
-    /// Optional FileHold share. When this is an absolute path and `input`,
-    /// `review`, `exceptions`, and `output` exist under it, those replace
-    /// intake, review, exceptions, and processed. Empty keeps the JSON paths.
-    /// Templates are always loaded from [`crate::template::TEMPLATE_DIR`].
+    /// Optional FileHold share. An absolute path replaces intake, review,
+    /// exceptions, and processed when the share has either the flat folders
+    /// `input`, `review`, `exceptions`, and `output`, or the mounted folders
+    /// `InPut`, `InPut/Review`, `InPut/Exceptions`, and `OutPut`. Empty keeps
+    /// the JSON paths. Templates stay in [`crate::template::TEMPLATE_DIR`].
     #[serde(default)]
     pub base_directory: String,
 }
@@ -77,6 +79,18 @@ impl Config {
         let Some(base) = filehold_base(&self.base_directory) else {
             return;
         };
+        if self.apply_flat_filehold_base(&base) || self.apply_mounted_filehold_base(&base) {
+            return;
+        }
+        tracing::warn!(
+            "FileHold base directory {} is set but its intake folders are missing; keeping configured paths",
+            base.display()
+        );
+    }
+
+    /// `input`, `review`, `exceptions`, and `output` under the base.
+    /// Sent documents then use `{base}/archive`.
+    fn apply_flat_filehold_base(&mut self, base: &Path) -> bool {
         let intake = base.join("input");
         let review = base.join("review");
         let exceptions = base.join("exceptions");
@@ -86,18 +100,12 @@ impl Config {
             || !is_directory(&exceptions)
             || !is_directory(&processed)
         {
-            tracing::warn!(
-                "FileHold base directory {} is set but input, review, exceptions, or output is missing; keeping configured paths",
-                base.display()
-            );
-            return;
+            return false;
         }
         self.intake = intake;
         self.review = review;
         self.exceptions = exceptions;
         self.processed = processed;
-        // Sent documents always land in {base}/archive, even when config.json
-        // names a different archive directory.
         self.archive = base.join("archive");
         if let Err(err) = std::fs::create_dir_all(&self.archive) {
             tracing::error!(
@@ -106,6 +114,34 @@ impl Config {
                 err
             );
         }
+        true
+    }
+
+    /// The mounted share: `InPut`, department folders, and `OutPut/-Archive`.
+    /// Review and exceptions for a document that has no department folder are
+    /// `InPut/Review` and `InPut/Exceptions`. The archive directory is not created.
+    fn apply_mounted_filehold_base(&mut self, base: &Path) -> bool {
+        let Some(input) = child_dir(base, &["InPut", "input"]) else {
+            return false;
+        };
+        let Some(output) = child_dir(base, &["OutPut", "output"]) else {
+            return false;
+        };
+        let Some(archive) = child_dir(&output, &["-Archive"]) else {
+            return false;
+        };
+        let Some(review) = ensure_child_dir(&input, "Review") else {
+            return false;
+        };
+        let Some(exceptions) = ensure_child_dir(&input, "Exceptions") else {
+            return false;
+        };
+        self.intake = input;
+        self.review = review;
+        self.exceptions = exceptions;
+        self.processed = output;
+        self.archive = archive;
+        true
     }
 
     fn validate(&self) -> Result<()> {
@@ -144,6 +180,31 @@ fn is_directory(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_dir())
         .unwrap_or(false)
+}
+
+fn child_dir(parent: &Path, names: &[&str]) -> Option<PathBuf> {
+    names
+        .iter()
+        .map(|name| parent.join(name))
+        .find(|path| is_directory(path))
+}
+
+fn ensure_child_dir(parent: &Path, name: &str) -> Option<PathBuf> {
+    let path = parent.join(name);
+    if is_directory(&path) {
+        return Some(path);
+    }
+    match std::fs::create_dir(&path) {
+        Ok(()) => {
+            tracing::info!("Created FileHold directory {}", path.display());
+            Some(path)
+        }
+        Err(_) if is_directory(&path) => Some(path),
+        Err(err) => {
+            tracing::error!("Could not create {}: {}", path.display(), err);
+            None
+        }
+    }
 }
 
 fn default_exceptions_dir(intake: &Path) -> PathBuf {
@@ -531,6 +592,51 @@ mod tests {
         assert_eq!(cfg.processed, base.join("output"));
         assert_eq!(cfg.archive, base.join("archive"));
         assert!(cfg.archive.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_mounted_filehold_share_uses_input_output_and_keeps_its_archive() {
+        let base = scratch_dir();
+        let input = base.join("InPut");
+        let output = base.join("OutPut");
+        fs::create_dir(&input).unwrap();
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(output.join("-Archive")).unwrap();
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+            "review": "/mnt/k_drive/Temp/TM-Scan/review",
+            "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+            "archive": "/custom/archive",
+            "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
+            "base_directory": base.display().to_string()
+        }))
+        .unwrap();
+        cfg.apply_defaults();
+        assert_eq!(cfg.intake, input);
+        assert_eq!(cfg.review, input.join("Review"));
+        assert_eq!(cfg.exceptions, input.join("Exceptions"));
+        assert_eq!(cfg.processed, output);
+        assert_eq!(cfg.archive, output.join("-Archive"));
+        assert!(cfg.review.is_dir());
+        assert!(cfg.exceptions.is_dir());
+        assert!(!base.join("archive").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_mounted_share_without_an_archive_keeps_configured_paths() {
+        let base = scratch_dir();
+        fs::create_dir(base.join("InPut")).unwrap();
+        fs::create_dir(base.join("OutPut")).unwrap();
+        let mut cfg = config_with_base(&base);
+        cfg.apply_defaults();
+        assert_eq!(
+            cfg.intake,
+            PathBuf::from("/mnt/k_drive/Temp/TM-Scan/intake")
+        );
+        assert!(!base.join("InPut").join("Review").exists());
+        assert!(!base.join("archive").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

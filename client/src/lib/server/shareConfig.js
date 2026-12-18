@@ -83,12 +83,29 @@ async function resolveBase(fallback, baseDirectory) {
     return applyBaseDirectory(fallback, stored, () => false);
   }
   const root = path.resolve(stored);
-  const names = ['input', 'review', 'exceptions', 'output', 'templates'];
+  const candidates = [
+    'input',
+    'InPut',
+    'review',
+    'Review',
+    'exceptions',
+    'Exceptions',
+    'output',
+    'OutPut',
+    'templates',
+    '-Template',
+    path.join('InPut', 'Review'),
+    path.join('InPut', 'Exceptions'),
+    path.join('input', 'Review'),
+    path.join('input', 'Exceptions'),
+    path.join('OutPut', '-Archive'),
+    path.join('output', '-Archive')
+  ];
   /** @type {Set<string>} */
   const existing = new Set();
   await Promise.all(
-    names.map(async (name) => {
-      const dir = path.join(root, name);
+    candidates.map(async (name) => {
+      const dir = path.resolve(root, name);
       if (await directoryExists(dir)) existing.add(dir);
     })
   );

@@ -55,6 +55,34 @@ test('a complete FileHold base maps input and output and leaves templates on the
   assert.equal(shareDisplayRoot(applied), base);
 });
 
+test('a mounted FileHold share uses InPut, Review, Exceptions, and OutPut', () => {
+  const base = '/mnt/fh';
+  const present = new Set([
+    path.join(base, 'InPut'),
+    path.join(base, 'InPut', 'Review'),
+    path.join(base, 'InPut', 'Exceptions'),
+    path.join(base, 'OutPut'),
+    path.join(base, 'OutPut', '-Archive')
+  ]);
+  const applied = applyBaseDirectory(configured, base, (dir) => present.has(dir));
+  assert.equal(applied.usingBase, true);
+  assert.equal(applied.intake, path.join(base, 'InPut'));
+  assert.equal(applied.review, path.join(base, 'InPut', 'Review'));
+  assert.equal(applied.exceptions, path.join(base, 'InPut', 'Exceptions'));
+  assert.equal(applied.processed, path.join(base, 'OutPut'));
+  assert.equal(applied.templates, TEMPLATE_DIR);
+  assert.equal(shareDisplayRoot(applied), base);
+});
+
+test('a mounted share without OutPut/-Archive keeps the config.json paths', () => {
+  const base = '/mnt/fh';
+  const present = new Set([path.join(base, 'InPut'), path.join(base, 'OutPut')]);
+  const applied = applyBaseDirectory(configured, base, (dir) => present.has(dir));
+  assert.equal(applied.usingBase, false);
+  assert.equal(applied.intake, configured.intake);
+  assert.equal(applied.processed, configured.processed);
+});
+
 test('a base templates directory does not replace the FileHold template folder', () => {
   const base = '/mnt/filehold/TM-Scan';
   const present = new Set(

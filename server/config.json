@@ -1,10 +1,10 @@
 {
-  "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
-  "review": "/mnt/k_drive/Temp/TM-Scan/review",
-  "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+  "intake": "/mnt/fh/InPut",
+  "review": "/mnt/fh/InPut/Review",
+  "processed": "/mnt/fh/OutPut",
   "archive": "/mnt/fh/OutPut/-Archive",
-  "exceptions": "/mnt/k_drive/Temp/TM-Scan/exceptions",
-  "base_directory": "",
+  "exceptions": "/mnt/fh/InPut/Exceptions",
+  "base_directory": "/mnt/fh",
   "poll_interval_secs": 5,
   "max_concurrent": 4
 }

@@ -84,6 +84,27 @@ test('the review share follows a FileHold base whose subfolders exist', async ()
   }
 });
 
+test('the review share follows a mounted FileHold base', async () => {
+  const { dir, file } = await tempConfig({ archive: '/custom/archive' });
+  const base = path.join(dir, 'share');
+  try {
+    await mkdir(path.join(base, 'InPut', 'Review'), { recursive: true });
+    await mkdir(path.join(base, 'InPut', 'Exceptions'), { recursive: true });
+    await mkdir(path.join(base, 'OutPut', '-Archive'), { recursive: true });
+    await saveBaseDirectory(base, file);
+    const share = await activeShare({}, file);
+    assert.equal(share.usingBase, true);
+    assert.equal(share.intake, path.join(base, 'InPut'));
+    assert.equal(share.review, path.join(base, 'InPut', 'Review'));
+    assert.equal(share.exceptions, path.join(base, 'InPut', 'Exceptions'));
+    assert.equal(share.processed, path.join(base, 'OutPut'));
+    assert.equal(share.templates, TEMPLATE_DIR);
+    assert.equal(share.root, base);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('a base directory with a missing output folder keeps config.json paths', async () => {
   const { dir, file } = await tempConfig();
   const base = path.join(dir, 'filehold');

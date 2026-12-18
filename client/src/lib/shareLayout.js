@@ -51,8 +51,23 @@ export function configuredPaths(json) {
 }
 
 /**
- * Use `{base}/input`, `review`, `exceptions`, and `output` only when the base is an
- * absolute path and those four directories exist. Templates always stay in TEMPLATE_DIR.
+ * First candidate that is an existing directory.
+ * @param {string} parent
+ * @param {string[]} names
+ * @param {(dir: string) => boolean} isDirectory
+ */
+function firstExisting(parent, names, isDirectory) {
+  for (const name of names) {
+    const dir = path.join(parent, name);
+    if (isDirectory(dir)) return dir;
+  }
+  return '';
+}
+
+/**
+ * Use the flat `input`, `review`, `exceptions`, and `output` folders when all four
+ * exist. Otherwise use the mounted share: `InPut`, `InPut/Review`, `InPut/Exceptions`,
+ * and `OutPut`, which also requires `OutPut/-Archive`. Templates always stay in TEMPLATE_DIR.
  * @param {{ intake: string, review: string, processed: string, exceptions: string, templates: string }} configured
  * @param {unknown} baseDirectory
  * @param {(dir: string) => boolean} isDirectory
@@ -72,20 +87,33 @@ export function applyBaseDirectory(configured, baseDirectory, isDirectory) {
   };
   if (!stored || !path.isAbsolute(stored)) return kept;
   const root = path.resolve(stored);
-  const derived = {
+  const flat = {
     intake: path.join(root, FILEHOLD_DIR_NAMES.intake),
     review: path.join(root, FILEHOLD_DIR_NAMES.review),
     exceptions: path.join(root, FILEHOLD_DIR_NAMES.exceptions),
-    processed: path.join(root, FILEHOLD_DIR_NAMES.processed),
-    templates: TEMPLATE_DIR
+    processed: path.join(root, FILEHOLD_DIR_NAMES.processed)
   };
-  const ready = ['intake', 'review', 'exceptions', 'processed'].every((key) => isDirectory(derived[key]));
-  if (!ready) return kept;
+  if (['intake', 'review', 'exceptions', 'processed'].every((key) => isDirectory(flat[key]))) {
+    return {
+      ...flat,
+      templates: TEMPLATE_DIR,
+      baseDirectory: stored,
+      usingBase: true,
+      templatesFromBase: false,
+      baseAbsolute: true
+    };
+  }
+  const input = firstExisting(root, ['InPut', 'input'], isDirectory);
+  const output = firstExisting(root, ['OutPut', 'output'], isDirectory);
+  const archive = output ? firstExisting(output, ['-Archive'], isDirectory) : '';
+  const review = input ? firstExisting(input, ['Review', 'review'], isDirectory) : '';
+  const exceptions = input ? firstExisting(input, ['Exceptions', 'exceptions'], isDirectory) : '';
+  if (!input || !output || !archive || !review || !exceptions) return kept;
   return {
-    intake: derived.intake,
-    review: derived.review,
-    exceptions: derived.exceptions,
-    processed: derived.processed,
+    intake: input,
+    review,
+    exceptions,
+    processed: output,
     templates: TEMPLATE_DIR,
     baseDirectory: stored,
     usingBase: true,

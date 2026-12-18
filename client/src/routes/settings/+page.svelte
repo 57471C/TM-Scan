@@ -61,7 +61,7 @@
       return 'Base directory must be an absolute path, so the config.json paths stay in use.';
     }
     if (share.usingBase) {
-      return 'input, review, exceptions, and output are present. Templates stay in /mnt/fh/InPut/-Template.';
+      return 'FileHold folders are in use. Templates stay in /mnt/fh/InPut/-Template.';
     }
     return 'Saved, but input, review, exceptions, or output is missing, so the config.json paths stay in use.';
   }
