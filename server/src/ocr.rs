@@ -32,6 +32,15 @@
 //! reads it left to right. `process_pdf` uses both only after the right-edge
 //! strip also missed, and again on the sticker-crop retries when that read failed.
 //!
+//! Those three crops, and any later crop read only for the job number, try a
+//! digit pass before the usual read. The raster is already grayscale. A mild
+//! contrast boost and an adaptive threshold are written to a second image
+//! used only by that pass:
+//! `tesseract <cleaned> stdout --psm 7 -c tessedit_char_whitelist=0123456789`
+//! (plus `--dpi 300`, because the crop is rendered at [`RENDER_DPI`]). The
+//! text is kept only when it is exactly eight digits. Any other result,
+//! including a failed pass, keeps the raw-crop Tesseract read.
+//!
 //! [`render_orientation_page`] renders page 1 so Tesseract OSD (`--psm 0`) can
 //! name one clockwise quarter-turn. The same raster is rotated and read again.
 //! A weak or failed OSD report leaves the caller to try 90, 180, and 270.
@@ -86,6 +95,14 @@ const MIN_TEXT_LAYER_CHARS: usize = 50;
 /// OSD confidence below this is treated as a miss. A noise page scored under 1;
 /// readable pages scored above 4 even at 72 DPI, and higher at 300 DPI.
 const OSD_MIN_CONFIDENCE: f32 = 2.0;
+/// Pull gray values this far from the crop mean before the job-number threshold.
+/// 1.25 is a mild boost: black stays black, and a faint stroke moves a little
+/// further from the paper.
+const JOB_NUMBER_CONTRAST: f32 = 1.25;
+/// Local window, in 300 DPI pixels, for the job-number threshold. Odd.
+const JOB_NUMBER_WINDOW: u32 = 35;
+/// A pixel this far below its local mean becomes black. The rest stays white.
+const JOB_NUMBER_THRESHOLD_C: i32 = 10;
 
 pub const METHOD_TEXT_LAYER: &str = "text-layer";
 pub const METHOD_OCR: &str = "ocr";
@@ -445,6 +462,80 @@ fn tesseract_image(image: &Path, work: &Path, psm: &str) -> Result<(String, Vec<
     Ok((text, parse_tsv(&tsv)))
 }
 
+/// Read a crop that is used only for the job number.
+///
+/// `raw` is the unprocessed crop and stays the fallback input. The cleaned
+/// image is a different file, passed only to the digit command. An exact
+/// eight-digit stdout is the result. Otherwise the raw crop is read with the
+/// usual page-segmentation pass.
+fn ocr_job_number_crop(
+    image: &GrayImage,
+    raw: &Path,
+    work: &Path,
+) -> Result<(String, Vec<OcrBox>)> {
+    match digit_job_number(image, work) {
+        Ok(Some(job)) => {
+            tracing::info!("Digit OCR accepted job number {job}");
+            return Ok((format!("{job}\n"), Vec::new()));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::info!("Digit OCR failed ({err:#}); using the raw job-number crop");
+        }
+    }
+    tesseract_image(raw, work, "6")
+}
+
+/// Grayscale, contrast, and threshold, then one single-line digit read.
+/// `Ok(None)` means the text was not exactly eight digits.
+fn digit_job_number(image: &GrayImage, work: &Path) -> Result<Option<String>> {
+    let cleaned = clean_job_number_image(image)?;
+    let path = work.join("job-digits.pgm");
+    write_pgm(&path, &cleaned)?;
+    let text = tesseract_digits(&path)?;
+    if let Some(job) = accept_eight_digits(&text) {
+        return Ok(Some(job));
+    }
+    let shown: String = text.trim().chars().take(40).collect();
+    tracing::info!("Digit OCR {shown:?} is not 8 digits; using the raw job-number crop");
+    Ok(None)
+}
+
+/// `tesseract <cleaned> stdout --dpi 300 --psm 7 -c tessedit_char_whitelist=0123456789`
+fn tesseract_digits(image: &Path) -> Result<String> {
+    let output = Command::new("tesseract")
+        .arg(image)
+        .arg("stdout")
+        .arg("--dpi")
+        .arg(RENDER_DPI)
+        .arg("--psm")
+        .arg("7")
+        .arg("-c")
+        .arg("tessedit_char_whitelist=0123456789")
+        .stdin(Stdio::null())
+        .output()
+        .context("Failed to run tesseract (install the tesseract-ocr system package)")?;
+    if !output.status.success() {
+        bail!(
+            "tesseract failed ({}): {}",
+            output.status,
+            command_output(&output)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Eight ASCII digits, ignoring whitespace. A longer run, a shorter run, or
+/// any other character is not a job number from this pass.
+fn accept_eight_digits(text: &str) -> Option<String> {
+    let digits: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if digits.len() == 8 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
 /// Re-read the upper-right sticker. Page-segmentation 6 runs first; psm 11
 /// is the second attempt. Callers stop when one attempt classifies.
 pub async fn ocr_top_right_retries(path: &Path) -> Result<Vec<OcrAttempt>> {
@@ -538,8 +629,12 @@ fn top_right_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
 /// and read it with Tesseract. The title block on a portrait drawing runs down
 /// that edge; after the rotation it reads left to right.
 ///
+/// A cleaned digit-only pass runs first. An exact eight-digit read is the
+/// text. Otherwise the raw rotated strip is read as before.
+///
 /// The word boxes are in the rotated image, not the page. Callers keep the text
-/// and leave those boxes out of page-coordinate extracts.
+/// and leave those boxes out of page-coordinate extracts. The digit pass has
+/// no word boxes.
 pub async fn ocr_rotated_right_strip(path: &Path) -> Result<ExtractedText> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || rotated_right_strip(&path))
@@ -721,7 +816,7 @@ fn rotated_right_strip(path: &Path) -> Result<ExtractedText> {
     let rotated = rotate_gray_ccw(&gray)?;
     let rotated_path = work.join("title.pgm");
     write_pgm(&rotated_path, &rotated)?;
-    let (text, boxes) = tesseract_image(&rotated_path, &work, "6")?;
+    let (text, boxes) = ocr_job_number_crop(&rotated, &rotated_path, &work)?;
     tracing::info!(
         "Rotated title OCR for {:?}: {} chars, {} word boxes",
         path,
@@ -747,8 +842,13 @@ fn right_hand_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
 }
 
 /// Crop the band above the drawing border and read it upright.
+///
+/// A cleaned digit-only pass runs first. An exact eight-digit read is the
+/// text. Otherwise the raw margin is read as before.
+///
 /// The word boxes are in the crop, not the page. Callers keep the text and
-/// leave those boxes out of page-coordinate extracts.
+/// leave those boxes out of page-coordinate extracts. The digit pass has
+/// no word boxes.
 pub async fn ocr_top_margin(path: &Path) -> Result<ExtractedText> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || top_margin(&path))
@@ -773,7 +873,8 @@ fn top_margin(path: &Path) -> Result<ExtractedText> {
     let work = temp_work_dir()?;
     let _cleanup = RemoveDir(work.clone());
     let image = render_region_gray(path, &work, x, y, w, h)?;
-    let (text, boxes) = tesseract_image(&image, &work, "6")?;
+    let gray = read_pgm(&image)?;
+    let (text, boxes) = ocr_job_number_crop(&gray, &image, &work)?;
     tracing::info!(
         "Top margin OCR for {:?}: {} chars, {} word boxes",
         path,
@@ -805,8 +906,12 @@ fn top_margin_window(page_w: u32, page_h: u32) -> (u32, u32, u32, u32) {
 /// The job number runs up that edge, so a clockwise turn reads it left to
 /// right. The right-edge title is printed downward and stays counter-clockwise.
 ///
+/// A cleaned digit-only pass runs first. An exact eight-digit read is the
+/// text. Otherwise the raw rotated strip is read as before.
+///
 /// The word boxes are in the rotated image, not the page. Callers keep the text
-/// and leave those boxes out of page-coordinate extracts.
+/// and leave those boxes out of page-coordinate extracts. The digit pass has
+/// no word boxes.
 pub async fn ocr_rotated_left_strip(path: &Path) -> Result<ExtractedText> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || rotated_left_strip(&path))
@@ -835,7 +940,7 @@ fn rotated_left_strip(path: &Path) -> Result<ExtractedText> {
     let rotated = rotate_gray(&gray, 90)?;
     let rotated_path = work.join("left.pgm");
     write_pgm(&rotated_path, &rotated)?;
-    let (text, boxes) = tesseract_image(&rotated_path, &work, "6")?;
+    let (text, boxes) = ocr_job_number_crop(&rotated, &rotated_path, &work)?;
     tracing::info!(
         "Rotated left OCR for {:?}: {} chars, {} word boxes",
         path,
@@ -946,6 +1051,121 @@ fn write_pgm(path: &Path, image: &GrayImage) -> Result<()> {
     std::fs::write(path, raw)
         .with_context(|| format!("Failed to write rotated title {}", path.display()))?;
     Ok(())
+}
+
+/// Clean a job-number crop for the digit pass.
+///
+/// The render is already one grayscale channel. Values are pulled slightly
+/// away from the sample mean, then each pixel is compared with its local mean.
+/// Dark strokes stay black and the paper stays white. The returned raster is
+/// a new buffer; the raw crop is not changed.
+fn clean_job_number_image(image: &GrayImage) -> Result<GrayImage> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width == 0 || height == 0 {
+        bail!("empty job-number crop");
+    }
+    let need = width
+        .checked_mul(height)
+        .context("grayscale size overflow")?;
+    if image.bytes.len() < need {
+        bail!("grayscale raster is short");
+    }
+    let gray = GrayImage {
+        width: image.width,
+        height: image.height,
+        bytes: image.bytes[..need].to_vec(),
+    };
+    let boosted = boost_contrast(&gray, JOB_NUMBER_CONTRAST);
+    adaptive_threshold(&boosted, JOB_NUMBER_WINDOW, JOB_NUMBER_THRESHOLD_C)
+}
+
+fn boost_contrast(image: &GrayImage, factor: f32) -> GrayImage {
+    let count = image.bytes.len().max(1) as f32;
+    let mean = image
+        .bytes
+        .iter()
+        .map(|pixel| f32::from(*pixel))
+        .sum::<f32>()
+        / count;
+    let bytes = image
+        .bytes
+        .iter()
+        .map(|pixel| {
+            let value = mean + (f32::from(*pixel) - mean) * factor;
+            value.round().clamp(0.0, 255.0) as u8
+        })
+        .collect();
+    GrayImage {
+        width: image.width,
+        height: image.height,
+        bytes,
+    }
+}
+
+/// Local-mean threshold. `window` is forced to an odd size of at least 3.
+/// A pixel strictly darker than `local mean - c` becomes black.
+fn adaptive_threshold(image: &GrayImage, window: u32, c: i32) -> Result<GrayImage> {
+    let width = image.width as usize;
+    let height = image.height as usize;
+    if width == 0 || height == 0 {
+        bail!("empty grayscale image");
+    }
+    let need = width
+        .checked_mul(height)
+        .context("grayscale size overflow")?;
+    if image.bytes.len() < need {
+        bail!("grayscale raster is short");
+    }
+    let window = odd_window(window);
+    let half = window / 2;
+    let integral = integral_image(image, width, height);
+    let stride = width + 1;
+    let mut bytes = vec![0u8; need];
+    for y in 0..height {
+        for x in 0..width {
+            let x0 = x.saturating_sub(half);
+            let y0 = y.saturating_sub(half);
+            let x1 = (x + half + 1).min(width);
+            let y1 = (y + half + 1).min(height);
+            let area = ((x1 - x0) * (y1 - y0)) as i64;
+            let sum = rect_sum(&integral, stride, x0, y0, x1, y1) as i64;
+            let mean = sum / area;
+            let pixel = i64::from(image.bytes[y * width + x]);
+            bytes[y * width + x] = if pixel > mean - i64::from(c) { 255 } else { 0 };
+        }
+    }
+    Ok(GrayImage {
+        width: image.width,
+        height: image.height,
+        bytes,
+    })
+}
+
+fn odd_window(window: u32) -> usize {
+    let mut window = window.max(3) as usize;
+    if window % 2 == 0 {
+        window += 1;
+    }
+    window
+}
+
+fn integral_image(image: &GrayImage, width: usize, height: usize) -> Vec<u64> {
+    let stride = width + 1;
+    let mut integral = vec![0u64; stride * (height + 1)];
+    for y in 0..height {
+        let mut row_sum = 0u64;
+        for x in 0..width {
+            row_sum += u64::from(image.bytes[y * width + x]);
+            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row_sum;
+        }
+    }
+    integral
+}
+
+fn rect_sum(integral: &[u64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
+    let at = |x, y| integral[y * stride + x];
+    at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0)
 }
 
 #[link(name = "dl")]
@@ -1728,6 +1948,111 @@ Script confidence: 2.40
         assert_eq!(image.bytes, vec![0, 255, 128, 64]);
         assert!(parse_pgm(b"P5\n1 1\n65535\n\x00\x00").is_err());
         assert!(parse_pgm(b"P5\n2 2\n255\n\x00").is_err());
+    }
+
+    #[test]
+    fn eight_digit_read_keeps_only_a_job_number() {
+        assert_eq!(
+            accept_eight_digits("17975679\n").as_deref(),
+            Some("17975679")
+        );
+        assert_eq!(
+            accept_eight_digits(" 1797 5679 \r\n").as_deref(),
+            Some("17975679")
+        );
+        assert!(accept_eight_digits("1797567").is_none());
+        assert!(accept_eight_digits("179756791").is_none());
+        assert!(accept_eight_digits("17975679\n14975679").is_none());
+        assert!(accept_eight_digits("14975679x").is_none());
+        assert!(accept_eight_digits("").is_none());
+    }
+
+    #[test]
+    fn contrast_boost_is_mild_and_flat_gray_stays_put() {
+        let image = GrayImage {
+            width: 2,
+            height: 1,
+            bytes: vec![100, 180],
+        };
+        assert_eq!(boost_contrast(&image, 1.25).bytes, vec![90, 190]);
+        let flat = GrayImage {
+            width: 1,
+            height: 1,
+            bytes: vec![140],
+        };
+        assert_eq!(boost_contrast(&flat, JOB_NUMBER_CONTRAST).bytes, vec![140]);
+    }
+
+    #[test]
+    fn adaptive_threshold_keeps_a_dark_pixel_on_white() {
+        let mut bytes = vec![255u8; 9];
+        bytes[4] = 0;
+        let image = GrayImage {
+            width: 3,
+            height: 3,
+            bytes,
+        };
+        let out = adaptive_threshold(&image, 3, 10).unwrap();
+        assert_eq!(out.bytes, vec![255, 255, 255, 255, 0, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn job_number_clean_thresholds_a_stroke_and_leaves_the_raw_crop() {
+        let mut bytes = vec![200u8; 49];
+        for y in 0..7 {
+            bytes[y * 7 + 3] = 40;
+        }
+        let image = GrayImage {
+            width: 7,
+            height: 7,
+            bytes: bytes.clone(),
+        };
+        let cleaned = clean_job_number_image(&image).unwrap();
+        assert_eq!(image.bytes, bytes);
+        assert_eq!(cleaned.width, 7);
+        assert_eq!(cleaned.height, 7);
+        assert_eq!(cleaned.bytes[3], 0);
+        assert_eq!(cleaned.bytes[0], 255);
+        let flat = GrayImage {
+            width: 5,
+            height: 5,
+            bytes: vec![180; 25],
+        };
+        let cleaned = clean_job_number_image(&flat).unwrap();
+        assert!(cleaned.bytes.iter().all(|pixel| *pixel == 255));
+        assert!(clean_job_number_image(&GrayImage {
+            width: 0,
+            height: 1,
+            bytes: vec![],
+        })
+        .is_err());
+        assert!(clean_job_number_image(&GrayImage {
+            width: 2,
+            height: 2,
+            bytes: vec![1, 2],
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn digit_pass_writes_a_cleaned_file_and_blank_paper_is_not_a_job_number() {
+        let work = temp_work_dir().unwrap();
+        let _cleanup = RemoveDir(work.clone());
+        let image = GrayImage {
+            width: 200,
+            height: 80,
+            bytes: vec![255; 200 * 80],
+        };
+        let raw = work.join("raw.pgm");
+        write_pgm(&raw, &image).unwrap();
+        let (text, _boxes) = ocr_job_number_crop(&image, &raw, &work).unwrap();
+        assert!(work.join("job-digits.pgm").is_file());
+        assert_eq!(read_pgm(&raw).unwrap().bytes, image.bytes);
+        assert!(accept_eight_digits(&text).is_none(), "{text:?}");
+        let cleaned = read_pgm(&work.join("job-digits.pgm")).unwrap();
+        assert_eq!(cleaned.width, image.width);
+        assert_eq!(cleaned.height, image.height);
+        assert_ne!(raw, work.join("job-digits.pgm"));
     }
 
     #[tokio::test]
