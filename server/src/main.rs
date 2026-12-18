@@ -77,8 +77,11 @@ async fn pause_while(flag: &AtomicBool, duration: Duration) -> bool {
 }
 
 const OCR_PREVIEW_CHARS: usize = 2000;
-/// New PDFs taken from one intake folder before FileHold runs.
+/// New PDFs taken from one intake folder on each pass.
 const PDFS_PER_PASS: usize = 10;
+/// Outbound FileHold posts at once. They run off the intake poll, so a timeout
+/// does not hold the next batch. Two is the cap; one slow call leaves the other slot free.
+const FILEHOLD_CONCURRENCY: usize = 2;
 /// One immediate attempt plus four backed-off retries. The next failure pauses automatic retries.
 const MAX_FILEHOLD_ATTEMPTS: u32 = 5;
 
@@ -1029,9 +1032,12 @@ async fn process_pdf(
             Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
         }
 
-        maybe_rename(&dest, matched, &sidecar).await
+        let final_path = maybe_rename(&dest, matched, &sidecar).await;
+        // CSV is part of the same publish. The FileHold task lists this folder
+        // under the same lock, so it must not see the PDF without its companions.
+        write_template_csv(&final_path, matched, &sidecar).await;
+        final_path
     };
-    write_template_csv(&final_path, matched, &sidecar).await;
     let final_name = final_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1119,20 +1125,13 @@ impl FileHoldUpload for LiveUpload {
     }
 }
 
-async fn send_processed_with(
-    processed: &Path,
-    exceptions: &Path,
-    archive: &Path,
-    templates: &[template::Template],
-    upload: &impl FileHoldUpload,
-    now: std::time::SystemTime,
-) {
+async fn list_outbound_pdfs(processed: &Path) -> Option<Vec<PathBuf>> {
     let mut pdfs = Vec::new();
     let mut entries = match tokio::fs::read_dir(processed).await {
         Ok(entries) => entries,
         Err(err) => {
             tracing::error!("Could not read processed {}: {}", processed.display(), err);
-            return;
+            return None;
         }
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1146,8 +1145,27 @@ async fn send_processed_with(
             pdfs.push(path);
         }
     }
+    Some(pdfs)
+}
+
+async fn send_processed_with(
+    processed: &Path,
+    exceptions: &Path,
+    archive: &Path,
+    templates: &[template::Template],
+    upload: &impl FileHoldUpload,
+    now: std::time::SystemTime,
+) {
+    // Same lock as intake publish, so this list is only complete PDF pairs.
+    let Some(mut pdfs) = ({
+        let _destination = DESTINATION_MOVE.lock().await;
+        list_outbound_pdfs(processed).await
+    }) else {
+        return;
+    };
     pdfs.sort();
-    for pdf in pdfs {
+    let mut pdfs = pdfs.into_iter();
+    loop {
         if stop_requested() {
             tracing::info!(
                 "Stop requested; leaving the rest of {}",
@@ -1155,7 +1173,22 @@ async fn send_processed_with(
             );
             break;
         }
-        send_one(&pdf, exceptions, archive, templates, upload, now).await;
+        let Some(first) = pdfs.next() else {
+            break;
+        };
+        let second = if FILEHOLD_CONCURRENCY >= 2 {
+            pdfs.next()
+        } else {
+            None
+        };
+        if let Some(second) = second {
+            tokio::join!(
+                send_one(&first, exceptions, archive, templates, upload, now),
+                send_one(&second, exceptions, archive, templates, upload, now),
+            );
+        } else {
+            send_one(&first, exceptions, archive, templates, upload, now).await;
+        }
     }
 }
 
@@ -1296,6 +1329,7 @@ async fn note_processed_document(pdf: &Path, sidecar: &template::ReviewSidecar) 
 }
 
 async fn move_sent_pair(pdf: &Path, archive_dir: &Path) -> Result<String, String> {
+    let _destination = DESTINATION_MOVE.lock().await;
     let Some(name) = pdf.file_name() else {
         return Err("FileHold accepted the PDF, but it could not be moved to archive".to_string());
     };
@@ -1529,6 +1563,9 @@ async fn main() -> Result<()> {
         tracing::info!("  template: {} ({}) split={:?}", t.id, t.name, t.split);
     }
     tracing::info!("Ready");
+    tracing::info!(
+        "FileHold uploads run separately from intake, up to {FILEHOLD_CONCURRENCY} at a time"
+    );
     watch_stop_signals();
 
     let routes = template::intake_routes(
@@ -1558,6 +1595,16 @@ async fn main() -> Result<()> {
         );
     }
 
+    let uploads = {
+        let routes = routes.clone();
+        let templates = templates.clone();
+        let archive = cfg.archive.clone();
+        let poll_interval_secs = cfg.poll_interval_secs;
+        tokio::spawn(async move {
+            filehold_upload_loop(routes, archive, templates, poll_interval_secs).await;
+        })
+    };
+
     tracing::info!("Checking for existing PDFs in intake...");
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut current: HashSet<PathBuf> = HashSet::new();
@@ -1576,9 +1623,6 @@ async fn main() -> Result<()> {
             )
             .await;
         }
-    }
-    if !stop_requested() {
-        send_outbounds(&routes, &cfg.archive, &templates).await;
     }
     if !stop_requested() {
         purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
@@ -1609,14 +1653,33 @@ async fn main() -> Result<()> {
             break;
         }
         seen = current.clone();
-        send_outbounds(&routes, &cfg.archive, &templates).await;
-        if stop_requested() {
-            break;
-        }
         purge_archive(&cfg.archive, std::time::SystemTime::now()).await;
+    }
+    if let Err(err) = uploads.await {
+        tracing::error!("FileHold upload task stopped: {err}");
     }
     tracing::info!("Stopped");
     Ok(())
+}
+
+/// Posts outbound PDFs until stop. The intake poll does not await this function.
+/// Each pass posts the files already in outbound, two at a time, then waits
+/// out the intake poll before looking again.
+async fn filehold_upload_loop(
+    routes: Vec<template::IntakeRoute>,
+    archive: PathBuf,
+    templates: Vec<template::Template>,
+    poll_interval_secs: u64,
+) {
+    while !stop_requested() {
+        send_outbounds(&routes, &archive, &templates).await;
+        if stop_requested() {
+            break;
+        }
+        if pause_for_poll(poll_interval_secs).await {
+            break;
+        }
+    }
 }
 
 /// Post each distinct outbound folder. Accepted PDFs all move to the shared archive.
@@ -1641,7 +1704,11 @@ async fn send_outbounds(
 /// A missing, unreadable, or invalid sidecar cannot be filed. Move the PDF and
 /// any partial sidecar out of outbound so FileHold is not retried.
 async fn move_invalid_sidecar(pdf: &Path, exceptions: &Path, reason: &str) {
-    match relocate_outbound_pair(pdf, exceptions).await {
+    let moved = {
+        let _destination = DESTINATION_MOVE.lock().await;
+        relocate_outbound_pair(pdf, exceptions).await
+    };
+    match moved {
         Ok(dest_name) => {
             tracing::error!("Moved {:?} to exceptions because {reason}", pdf);
             if let Some(name) = pdf.file_name().and_then(|name| name.to_str()) {
@@ -2320,6 +2387,91 @@ mod tests {
         std::fs::write(dir.join(name), b"%PDF-1.4\n").unwrap();
         let json = serde_json::to_vec_pretty(sidecar).unwrap();
         std::fs::write(dir.join(name).with_extension("json"), json).unwrap();
+    }
+
+    struct HoldUpload {
+        in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        go: std::sync::Arc<AtomicBool>,
+    }
+
+    impl super::FileHoldUpload for HoldUpload {
+        fn upload<'a>(
+            &'a self,
+            _pdf: &'a std::path::Path,
+            _template: &'a super::template::Template,
+            _sidecar: &'a super::template::ReviewSidecar,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            let in_flight = self.in_flight.clone();
+            let peak = self.peak.clone();
+            let go = self.go.clone();
+            Box::pin(async move {
+                let now = in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                peak.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                while !go.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn filehold_uploads_two_at_a_time() {
+        let root = scratch("filehold-limit");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        for name in ["a.PDF", "b.PDF", "c.PDF"] {
+            write_pair(&processed, name, &invoice_sidecar(false));
+        }
+        let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let go = std::sync::Arc::new(AtomicBool::new(false));
+        let upload = HoldUpload {
+            in_flight: in_flight.clone(),
+            peak: peak.clone(),
+            go: go.clone(),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        let exceptions = root.join("exceptions");
+        let send = super::send_processed_with(
+            &processed,
+            &exceptions,
+            &archive,
+            &templates,
+            &upload,
+            clock(1_700_000_000),
+        );
+        tokio::pin!(send);
+        let mut released = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            tokio::select! {
+                _ = &mut send => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "uploads did not overlap"
+                    );
+                    if !released && in_flight.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 2);
+                        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+                        go.store(true, std::sync::atomic::Ordering::SeqCst);
+                        released = true;
+                    }
+                }
+            }
+        }
+        assert!(released);
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+        for name in ["a.PDF", "b.PDF", "c.PDF"] {
+            assert!(archive.join(name).exists(), "{name} was not archived");
+            assert!(!processed.join(name).exists(), "{name} stayed in processed");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

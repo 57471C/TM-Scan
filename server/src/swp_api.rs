@@ -615,11 +615,18 @@ pub(crate) async fn upload_filehold_document(
     write_private(&header_path, &upload_header_bytes(&config.token, &boundary))
         .map_err(|_| "FileHold upload failed".to_string())?;
     write_private(&body_path, &body).map_err(|_| "FileHold upload failed".to_string())?;
-    let output = Command::new("curl")
-        .args(upload_curl_args(&url, &header_path, &body_path, &out_path))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| "FileHold upload failed".to_string())?;
+    let args = upload_curl_args(&url, &header_path, &body_path, &out_path);
+    // curl blocks until FileHold answers or the 60s limit. Keep that off the
+    // runtime so an intake poll can proceed while this call waits.
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new("curl")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    })
+    .await
+    .map_err(|_| "FileHold upload failed".to_string())?
+    .map_err(|_| "FileHold upload failed".to_string())?;
     if output.status.code() == Some(28) {
         return Err("FileHold upload timed out".to_string());
     }
