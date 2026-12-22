@@ -2,7 +2,9 @@
   import { enhance } from '$app/forms';
   import { afterNavigate, beforeNavigate, goto, invalidateAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
+  import { get } from 'svelte/store';
   import { HR_API_FIELDS, INTAKE_MOVE_FOLDERS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, nextViewAfterDelete, reviewFormFields, showForceFileHold, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { applyForceResult, beginForceSend, forceProgressLabel } from '$lib/forceSelection.js';
   import { applyLookupNames, isPartLookupReview, isStaffLookupReview, isSwpReview, lookupPlan, partLookupPlan } from '$lib/swpApi.js';
   import { reviewFileHoldError } from '$lib/filehold.js';
   import { validateReviewFields } from '$lib/validation.js';
@@ -127,6 +129,12 @@
   let detecting = false;
   let sendingIntake = false;
   let forcingFileHold = false;
+  /** Filenames whose FileHold send is in flight. The checkbox is already clear. */
+  /** @type {string[]} */
+  let forceSending = [];
+  /** Filename to the error from a force send that did not leave Processed. */
+  /** @type {Record<string, string>} */
+  let forceIssue = {};
   let moveError = '';
   let theme = 'dark';
   let layoutReady = false;
@@ -562,6 +570,10 @@
     queueSelections.update((current) => rememberSelection(current, folder, names));
   }
 
+  function liveChecked() {
+    return filenamesIn(get(queueSelections), data.folder);
+  }
+
   /** @param {string} filename @param {boolean} on */
   function toggleFilename(filename, on) {
     if (!filename) return;
@@ -782,39 +794,115 @@
     }
   }
 
+  /**
+   * @param {unknown} failed
+   * @returns {{ file: string, error: string }[]}
+   */
+  function forceFailures(failed) {
+    if (!Array.isArray(failed)) return [];
+    return failed
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const file = typeof item.file === 'string' ? item.file : '';
+        if (!file) return null;
+        const error = typeof item.error === 'string' && item.error ? item.error : 'Could not send this document to FileHold';
+        return { file, error };
+      })
+      .filter((item) => item !== null);
+  }
+
+  /** @param {{ file: string, error: string }[]} failed */
+  function rememberForceIssues(failed) {
+    const next = { ...forceIssue };
+    for (const item of failed) next[item.file] = item.error;
+    forceIssue = next;
+  }
+
+  /** @param {string[]} names */
+  function forgetForceIssues(names) {
+    if (names.length === 0) return;
+    const drop = new Set(names);
+    const next = {};
+    for (const [name, error] of Object.entries(forceIssue)) {
+      if (!drop.has(name)) next[name] = error;
+    }
+    forceIssue = next;
+  }
+
+  /** @param {{ file: string, error: string }[]} failed */
+  function forceIssueText(failed) {
+    if (failed.length === 0) return 'Could not send these documents to FileHold';
+    if (failed.length === 1) return `${failed[0].file}: ${failed[0].error}`;
+    return `${failed.length} documents could not be sent. ${failed[0].error}`;
+  }
+
   async function forceSelectedToFileHold() {
     const files = visibleNames.filter((name) => checked.includes(name));
     if (!showForceFileHold(data.user, data.folder, data.fileholdApiOff) || forcingFileHold) return;
-    if (files.length === 0) return;
+    const started = beginForceSend(checked, files);
+    if (started.sending.length === 0) return;
     forcingFileHold = true;
     moveError = '';
+    setChecked(started.checked);
+    forgetForceIssues(started.sending);
+    forceSending = [...new Set([...forceSending, ...started.sending])];
+    await tick();
+    let finished = false;
     try {
       const response = await fetch('/api/force-filehold', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ folder: 'processed', files })
+        body: JSON.stringify({ folder: 'processed', files: started.sending })
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not send these documents to FileHold';
+        const undone = applyForceResult(liveChecked(), forceSending, [], started.sending);
+        setChecked(undone.checked);
+        forceSending = undone.sending;
+        moveError =
+          typeof body?.message === 'string' && body.message
+            ? body.message
+            : 'Could not send these documents to FileHold';
         return;
       }
       const sent = Array.isArray(body.sent) ? body.sent.filter((name) => typeof name === 'string') : [];
-      const failed = Array.isArray(body.failed) ? body.failed : [];
+      const failed = forceFailures(body.failed);
       if (sent.length === 0) {
-        moveError = 'Could not send these documents to FileHold';
+        const undone = applyForceResult(liveChecked(), forceSending, [], started.sending);
+        setChecked(undone.checked);
+        forceSending = undone.sending;
+        rememberForceIssues(failed);
+        moveError = forceIssueText(failed);
+        await invalidateAll();
+        forgetForceIssues(started.sending);
         return;
       }
+      const failedNames = failed.map((item) => item.file);
+      const settled = applyForceResult(liveChecked(), forceSending, [], failedNames);
+      setChecked(settled.checked);
+      forceSending = forceSending.filter((name) => !failedNames.includes(name));
+      rememberForceIssues(failed);
+      if (failed.length > 0) moveError = forceIssueText(failed);
       const params = new URLSearchParams({ folder: 'processed' });
       if (sent.length === 1) params.set('forcedFileHold', sent[0]);
       else params.set('forcedFileHoldCount', String(sent.length));
       if (failed.length > 0) params.set('forcedFileHoldFailed', String(failed.length));
       const open = data.selected?.filename || '';
       if (open && !sent.includes(open)) params.set('doc', open);
-      setChecked([]);
-      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+      finished = true;
+      try {
+        await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+      } finally {
+        forceSending = forceSending.filter((name) => !sent.includes(name));
+        forgetForceIssues([...sent, ...failedNames]);
+      }
     } catch {
-      moveError = 'Could not send these documents to FileHold';
+      if (!finished) {
+        const undone = applyForceResult(liveChecked(), forceSending, [], started.sending);
+        setChecked(undone.checked);
+        forceSending = undone.sending;
+        moveError = 'Could not send these documents to FileHold';
+      }
     } finally {
       forcingFileHold = false;
     }
@@ -1521,6 +1609,15 @@
       <p class="type-prose">Share folder was not found at {data.root}.</p>
     </div>
   {/if}
+  {#if forceSending.length > 0}
+    <div
+      class="motion-banner shrink-0 border-b border-violet-200 bg-violet-50 px-4 py-2 text-sm leading-relaxed text-violet-950 dark:border-violet-900 dark:bg-violet-950 dark:text-violet-100"
+      role="status"
+      data-force-progress
+    >
+      <p class="type-prose">{forceProgressLabel(forceSending.length)}</p>
+    </div>
+  {/if}
   {#if moveError}
     <div
       class="motion-banner shrink-0 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"
@@ -1734,7 +1831,7 @@
                   disabled={selectedCount === 0 || forcingFileHold}
                   on:click={forceSelectedToFileHold}
                 >
-                  {forcingFileHold ? 'Sending…' : 'Force to FileHold'}
+                  Force to FileHold
                 </button>
               {/if}
               {#if selectedCount > 0}
@@ -1939,7 +2036,9 @@
                 {@const href = workspaceHref(data.folder, doc.filename)}
                 {@const selected = data.selected?.filename === doc.filename}
                 {@const docStatus = rowStatus(doc)}
-                {@const retry = data.folder === 'processed' ? fileholdRetryStatus(doc) : { state: '', label: '' }}
+                {@const sendingToFileHold = forceSending.includes(doc.filename)}
+                {@const forceRowIssue = forceIssue[doc.filename] || ''}
+                {@const retry = data.folder === 'processed' && !sendingToFileHold && !forceRowIssue ? fileholdRetryStatus(doc) : { state: '', label: '' }}
                 <tr
                   data-doc={doc.filename}
                   data-checked={checked.includes(doc.filename) ? 'true' : 'false'}
@@ -1991,7 +2090,18 @@
                           data-possibly-blank
                         >Possibly blank</span>
                       {/if}
-                      {#if retry.state}
+                      {#if sendingToFileHold}
+                        <span
+                          class="type-chip inline-flex max-w-full shrink-0 truncate rounded-full bg-violet-100 px-2 py-0.5 text-violet-900 ring-1 ring-violet-300 dark:bg-violet-950 dark:text-violet-200 dark:ring-violet-800"
+                          data-filehold-sending
+                        >Sending to FileHold</span>
+                      {:else if forceRowIssue}
+                        <span
+                          class="type-chip inline-flex max-w-full shrink-0 truncate rounded-full bg-rose-100 px-2 py-0.5 text-rose-800 ring-1 ring-rose-300 dark:bg-rose-950 dark:text-rose-300 dark:ring-rose-800"
+                          data-filehold-force-issue
+                          title={forceRowIssue}
+                        >Could not send</span>
+                      {:else if retry.state}
                         <span
                           class="type-chip inline-flex max-w-full shrink-0 truncate rounded-full px-2 py-0.5 {retry.state === 'paused'
                             ? 'bg-rose-100 text-rose-800 ring-1 ring-rose-300 dark:bg-rose-950 dark:text-rose-300 dark:ring-rose-800'
@@ -2323,7 +2433,15 @@
                     {/each}
                   {/if}
 
-                  {#if fileholdError || selectedRetry.label}
+                  {#if data.selected && forceSending.includes(data.selected.filename)}
+                    <p class="motion-banner rounded-md border border-violet-200 bg-violet-50 px-2.5 py-1.5 text-sm leading-relaxed text-violet-950 dark:border-violet-900 dark:bg-violet-950 dark:text-violet-100" role="status" data-filehold-sending>
+                      Sending to FileHold…
+                    </p>
+                  {:else if data.selected && forceIssue[data.selected.filename]}
+                    <p class="motion-banner rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert" data-filehold-force-issue>
+                      {forceIssue[data.selected.filename]}
+                    </p>
+                  {:else if fileholdError || selectedRetry.label}
                     <p class="motion-banner rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-sm leading-relaxed text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" role="alert" data-filehold-error>
                       {#if selectedRetry.label}
                         <span class="block font-medium" data-filehold-retry={selectedRetry.state}>{selectedRetry.label}</span>
