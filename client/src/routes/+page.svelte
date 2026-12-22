@@ -153,6 +153,8 @@
   let preferredFields = FIELDS_DEFAULT;
   let panelWidth = PANEL_DEFAULT;
   let queueHeight = QUEUE_DEFAULT;
+  /** Preview hidden at the bottom. The queue height from before the hide is kept. */
+  let previewCollapsed = false;
   let fieldsWidth = FIELDS_DEFAULT;
   let previewRender = 0;
   let previewWidth = 0;
@@ -1224,6 +1226,7 @@
       writeStored(STORAGE.panel, panelWidth);
       redrawPreview();
     } else if (kind === 'queue') {
+      if (previewCollapsed) return;
       const step = delta > 0 ? queueMetrics().row : -queueMetrics().row;
       queueHeight = fitQueueHeight(queueHeight + step);
       preferredQueue = queueHeight;
@@ -1253,6 +1256,11 @@
       event.preventDefault();
       nudgePane(kind, goDown ? 16 : -16);
     }
+  }
+
+  function togglePreviewCollapsed() {
+    previewCollapsed = !previewCollapsed;
+    if (!previewCollapsed) redrawPreview();
   }
 
   function resetPane(kind) {
@@ -1840,10 +1848,15 @@
         </div>
       {:else}
       <div
-        class="{data.selected ? 'queue-panel shrink-0' : 'min-h-0 flex-1'} flex flex-col overflow-hidden bg-white dark:bg-zinc-900/50"
-        style={data.selected ? `--queue-h: ${queueHeight}px` : undefined}
+        class="{data.selected
+          ? previewCollapsed
+            ? 'queue-panel queue-fill'
+            : 'queue-panel shrink-0'
+          : 'min-h-0 flex-1'} flex flex-col overflow-hidden bg-white dark:bg-zinc-900/50"
+        style={data.selected && !previewCollapsed ? `--queue-h: ${queueHeight}px` : undefined}
         data-queue-pane
-        data-queue-height={data.selected ? queueHeight : undefined}
+        data-queue-height={data.selected && !previewCollapsed ? queueHeight : undefined}
+        data-preview-collapsed={previewCollapsed ? 'true' : 'false'}
       >
       <div
         bind:this={queueHeaderEl}
@@ -2238,7 +2251,7 @@
 
       {#if data.selected}
         <div
-          class="splitter-h motion-surface hidden h-2 w-full shrink-0 cursor-row-resize touch-none bg-transparent hover:bg-sky-500/15 focus-visible:bg-sky-500/15 lg:flex"
+          class="splitter-h motion-surface z-20 hidden h-5 w-full shrink-0 cursor-row-resize touch-none bg-transparent hover:bg-sky-500/15 focus-visible:bg-sky-500/15 lg:flex"
           tabindex="0"
           role="slider"
           aria-orientation="horizontal"
@@ -2248,15 +2261,42 @@
           aria-valuemin={QUEUE_MIN}
           aria-valuemax={queueLimit(workspaceEl?.clientHeight || 0)}
           aria-valuenow={queueHeight}
-          on:pointerdown={(event) => armDrag(event, { kind: 'queue', origin: event.clientY, start: queueHeight })}
-          on:dblclick={() => resetPane('queue')}
+          aria-disabled={previewCollapsed}
+          on:pointerdown={(event) => {
+            if (previewCollapsed) return;
+            armDrag(event, { kind: 'queue', origin: event.clientY, start: queueHeight });
+          }}
+          on:dblclick={() => (previewCollapsed ? togglePreviewCollapsed() : resetPane('queue'))}
           on:keydown={(event) => onPaneKey('queue', event)}
-        ></div>
+        >
+          <button
+            class="absolute left-1/2 top-1/2 z-10 inline-flex h-4 w-7 -translate-x-1/2 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-zinc-300 bg-white text-zinc-600 shadow-sm hover:border-sky-500 hover:text-sky-700 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:border-sky-500 dark:hover:text-sky-300"
+            type="button"
+            data-preview-collapse
+            aria-expanded={!previewCollapsed}
+            aria-controls="verification-workbench"
+            aria-label={previewCollapsed ? 'Restore the preview panel' : 'Hide the preview panel'}
+            title={previewCollapsed ? 'Restore preview' : 'Hide preview'}
+            on:pointerdown|stopPropagation
+            on:dblclick|stopPropagation
+            on:click|stopPropagation={togglePreviewCollapsed}
+          >
+            <svg viewBox="0 0 16 16" class="h-3 w-3" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+              {#if previewCollapsed}
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3.5 10.5L8 6L12.5 10.5" />
+              {:else}
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3.5 5.5L8 10L12.5 5.5" />
+              {/if}
+            </svg>
+          </button>
+        </div>
 
         <section
-          class="flex min-h-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-900"
+          id="verification-workbench"
+          class="flex min-h-0 flex-1 flex-col overflow-hidden bg-white dark:bg-zinc-900 {previewCollapsed ? 'is-collapsed' : ''}"
           aria-label="Document verification"
           data-verification-workbench
+          data-preview-collapsed={previewCollapsed ? 'true' : 'false'}
         >
           <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
             <div class="flex min-w-0 flex-wrap items-center gap-2.5">
@@ -2890,6 +2930,10 @@
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Delete selected exceptions</dt>
         <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Del</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Hide or restore preview</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Divider chevron</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Previous / Next document</dt>

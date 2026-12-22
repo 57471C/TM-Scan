@@ -368,6 +368,16 @@ html.dark dialog.admin-dialog::backdrop {
     height: var(--queue-h);
   }
 
+  .queue-panel.queue-fill {
+    height: auto;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  [data-verification-workbench].is-collapsed {
+    display: none;
+  }
+
   .fields-panel {
     width: var(--fields-w);
     max-width: var(--fields-w);
