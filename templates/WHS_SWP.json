@@ -9,6 +9,7 @@
   "split": "page",
   "require_review": true,
   "delete_blank_pages": true,
+  "merge": null,
   "paths": {
     "intake": "/mnt/fh/InPut/WHS",
     "review": "/mnt/fh/InPut/WHS/Review",

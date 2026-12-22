@@ -10,6 +10,7 @@
     "priority": 1
   },
   "split": null,
+  "merge": null,
   "require_review": false,
   "confidence_threshold": 0.5,
   "paths": {

@@ -9,6 +9,7 @@
   },
   "require_review": true,
   "delete_blank_pages": true,
+  "merge": null,
   "paths": {
     "intake": "/mnt/fh/InPut/HR",
     "review": "/mnt/fh/InPut/HR/Review",

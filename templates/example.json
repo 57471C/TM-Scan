@@ -3,6 +3,7 @@
   "name": "Staff Form Example",
   "enabled": true,
   "enabled_fallback": true,
+  "merge": null,
   "classification": {
     "keywords": ["Staff Number", "Employee Details"]
   },

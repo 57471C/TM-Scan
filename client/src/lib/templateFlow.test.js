@@ -62,6 +62,8 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(line(accounts, 'output', 'Folder'), 'a Triple M/Scanned Files/Accounts');
   assert.equal(line(accounts, 'output', 'Schema'), 'ScanAccounts');
   assert.equal(line(accounts, 'output', 'Rename'), '{vendor}-{order}.PDF');
+  assert.equal(line(accounts, 'output', 'Merge'), 'sticker');
+  assert.equal(line(swp, 'output', 'Merge'), '—');
   assert.equal(accounts.nodes.at(-1).columns.length, 2);
   assert.equal(accounts.nodes.at(-1).columns[0].header, 'Key Word Search');
   assert.equal(accounts.nodes.at(-1).columns[0].value, '{vendor}');

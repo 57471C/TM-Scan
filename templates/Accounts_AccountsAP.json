@@ -13,6 +13,7 @@
     "outbound": "/mnt/fh/OutPut/Accounts"
   },
   "delete_blank_pages": true,
+  "merge": "sticker",
   "fields": [
     {
       "name": "vendor",

@@ -14,6 +14,8 @@
 //! A template is classified on its own intake when `enabled` is true, and on
 //! the share intake when `enabled_fallback` is true. Both default to true.
 //! An absolute outbound path is where that route's accepted PDFs wait for FileHold.
+//! `merge` of `jobcard` or `sticker` combines pages that would otherwise be
+//! saved as `name-1` and `name-2`. Absent, null, or any other value keeps that suffix.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -57,6 +59,104 @@ pub struct Template {
     /// When true, this template is classified for the main fallback intake.
     #[serde(default = "default_enabled")]
     pub enabled_fallback: bool,
+    /// `jobcard` or `sticker`. Absent and null keep the `-N` clash suffix.
+    #[serde(default)]
+    pub merge: Option<String>,
+}
+
+/// How a template combines pages that would otherwise clash on the file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeKind {
+    /// Two pages that share a job number become one PDF.
+    Jobcard,
+    /// A sticker starts a document. Later pages without a sticker are appended.
+    Sticker,
+}
+
+/// `jobcard` and `sticker` are the only modes. Anything else leaves clash suffixes alone.
+pub fn merge_kind(template: &Template) -> Option<MergeKind> {
+    match template.merge.as_deref().map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("jobcard") => Some(MergeKind::Jobcard),
+        Some(value) if value.eq_ignore_ascii_case("sticker") => Some(MergeKind::Sticker),
+        _ => None,
+    }
+}
+
+/// What to do with one page in a sticker run.
+/// A sticker always starts a document. An unmatched page appends only while a
+/// batch is already open. Anything else is filed on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StickerAction {
+    Start,
+    Append,
+    Leave,
+}
+
+pub fn sticker_action(has_sticker: bool, matched: bool, batch_open: bool) -> StickerAction {
+    if has_sticker {
+        StickerAction::Start
+    } else if !matched && batch_open {
+        StickerAction::Append
+    } else {
+        StickerAction::Leave
+    }
+}
+
+/// How two job-card pages become one PDF.
+/// `first` is the page that arrived earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobcardPlan {
+    /// The earlier page is the document. Drop the later page.
+    KeepFirst,
+    /// The later page is the document. Drop the earlier page.
+    KeepSecond,
+    /// Both pages are the no-drawing notice. Keep neither.
+    KeepNone,
+    /// Keep both. `first_then_second` is the page order in the PDF.
+    Both { first_then_second: bool },
+}
+
+/// Pair two job-card pages. A blank phrase drops that page.
+/// A form page is placed ahead of the other page. When both look alike, the
+/// earlier page stays first.
+pub fn plan_jobcard_merge(phrases: &[String], first: &str, second: &str) -> JobcardPlan {
+    let drop_first = text_has_blank_phrase(phrases, first);
+    let drop_second = text_has_blank_phrase(phrases, second);
+    if drop_first && drop_second {
+        return JobcardPlan::KeepNone;
+    }
+    if drop_first {
+        return JobcardPlan::KeepSecond;
+    }
+    if drop_second {
+        return JobcardPlan::KeepFirst;
+    }
+    let first_form = jobcard_text_is_form(first);
+    let second_form = jobcard_text_is_form(second);
+    let first_then_second = match (first_form, second_form) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => true,
+    };
+    JobcardPlan::Both { first_then_second }
+}
+
+/// True when the page reads as the job-card form rather than the drawing.
+pub fn jobcard_text_is_form(text: &str) -> bool {
+    let normalized = normalize(text);
+    normalized.contains("receipted")
+        || normalized.contains("job qty")
+        || normalized.contains("process(machine)")
+        || normalized.contains("pieces/length")
+}
+
+/// True when `text` contains one of the phrases. Case and extra whitespace are ignored.
+pub fn text_has_blank_phrase(phrases: &[String], text: &str) -> bool {
+    let haystack = normalize(text);
+    phrases.iter().any(|phrase| {
+        let phrase = normalize(phrase);
+        !phrase.is_empty() && haystack.contains(&phrase)
+    })
 }
 
 fn default_enabled() -> bool {
@@ -903,7 +1003,7 @@ fn replace_swp_output_tokens(out: &mut String, sidecar: &ReviewSidecar) {
     }
 }
 
-fn field_text<'a>(sidecar: &'a ReviewSidecar, name: &str) -> Option<&'a str> {
+pub(crate) fn field_text<'a>(sidecar: &'a ReviewSidecar, name: &str) -> Option<&'a str> {
     sidecar
         .fields
         .get(name)
@@ -2487,13 +2587,9 @@ pub fn blank_page_should_delete(
 }
 
 fn blank_phrase_present(templates: &[Template], text: &str) -> bool {
-    let haystack = normalize(text);
-    templates.iter().any(|template| {
-        template.blank_phrases.iter().any(|phrase| {
-            let phrase = normalize(phrase);
-            !phrase.is_empty() && haystack.contains(&phrase)
-        })
-    })
+    templates
+        .iter()
+        .any(|template| text_has_blank_phrase(&template.blank_phrases, text))
 }
 
 fn page_has_valid_staff_or_vendor(
@@ -2840,6 +2936,7 @@ mod tests {
             paths: None,
             enabled: true,
             enabled_fallback: true,
+            merge: None,
         }
     }
 
@@ -3142,6 +3239,7 @@ mod tests {
             paths: None,
             enabled: true,
             enabled_fallback: true,
+            merge: None,
         };
         let sidecar = ReviewSidecar {
             template_id: Some("swp".into()),
@@ -3659,7 +3757,8 @@ mod tests {
 
         training.enabled = false;
         let fallback_set = vec![accounts.clone(), training.clone()];
-        let fallback_only = intake_routes(&fallback_set, share_intake, review, exceptions, processed);
+        let fallback_only =
+            intake_routes(&fallback_set, share_intake, review, exceptions, processed);
         assert_eq!(fallback_only.len(), 1);
         assert_eq!(
             names(&fallback_set, &fallback_only, 0),
@@ -3671,8 +3770,14 @@ mod tests {
         let own_set = vec![accounts.clone(), training.clone()];
         let own_only = intake_routes(&own_set, share_intake, review, exceptions, processed);
         assert_eq!(own_only.len(), 2);
-        assert_eq!(names(&own_set, &own_only, 0), vec!["AccountsAP".to_string()]);
-        assert_eq!(names(&own_set, &own_only, 1), vec!["hr-trainingplan".to_string()]);
+        assert_eq!(
+            names(&own_set, &own_only, 0),
+            vec!["AccountsAP".to_string()]
+        );
+        assert_eq!(
+            names(&own_set, &own_only, 1),
+            vec!["hr-trainingplan".to_string()]
+        );
 
         training.enabled = false;
         accounts.enabled_fallback = false;
@@ -3687,6 +3792,7 @@ mod tests {
         .unwrap();
         assert!(omitted.enabled);
         assert!(omitted.enabled_fallback);
+        assert!(omitted.merge.is_none());
     }
 
     fn with_blank_delete(mut template: Template) -> Template {
@@ -3833,12 +3939,7 @@ mod tests {
             &[],
             false
         ));
-        assert!(!blank_page_should_delete(
-            &[stock],
-            notice,
-            &[],
-            false
-        ));
+        assert!(!blank_page_should_delete(&[stock], notice, &[], false));
         assert!(!blank_page_should_delete(
             &[job.clone()],
             "Job Number: 17975654\nJob Qty 350",
@@ -3851,6 +3952,62 @@ mod tests {
             &[],
             false
         ));
+    }
+
+    #[test]
+    fn merge_flag_is_jobcard_sticker_or_absent() {
+        let phrases = vec!["No Current Drawing linked to this Code".to_string()];
+        let notice =
+            "No Current Drawing linked to this Code.\nPlease ensure you have a current drawing\n";
+        let form = "Job Number 17925237\nReceipted\nProcess(Machine)\nPieces/Length\n";
+        let drawing = "Job Number 17925237\nDRAWING SYMBOLS LEGEND\n";
+
+        let mut job = load_repo_template("Production_jobcard.json");
+        let accounts = load_repo_template("Accounts_AccountsAP.json");
+        let swp = load_repo_template("WHS_SWP.json");
+        assert_eq!(merge_kind(&job), Some(MergeKind::Jobcard));
+        assert_eq!(merge_kind(&accounts), Some(MergeKind::Sticker));
+        assert_eq!(merge_kind(&swp), None);
+        job.merge = Some("nope".into());
+        assert_eq!(merge_kind(&job), None);
+        job.merge = Some(" STICKER ".into());
+        assert_eq!(merge_kind(&job), Some(MergeKind::Sticker));
+
+        assert_eq!(sticker_action(true, true, true), StickerAction::Start);
+        assert_eq!(sticker_action(false, false, true), StickerAction::Append);
+        assert_eq!(sticker_action(false, false, false), StickerAction::Leave);
+        assert_eq!(sticker_action(false, true, true), StickerAction::Leave);
+
+        assert_eq!(
+            plan_jobcard_merge(&phrases, form, drawing),
+            JobcardPlan::Both {
+                first_then_second: true
+            }
+        );
+        assert_eq!(
+            plan_jobcard_merge(&phrases, drawing, form),
+            JobcardPlan::Both {
+                first_then_second: false
+            }
+        );
+        assert_eq!(
+            plan_jobcard_merge(&phrases, form, notice),
+            JobcardPlan::KeepFirst
+        );
+        assert_eq!(
+            plan_jobcard_merge(&phrases, notice, form),
+            JobcardPlan::KeepSecond
+        );
+        assert_eq!(
+            plan_jobcard_merge(&phrases, notice, notice),
+            JobcardPlan::KeepNone
+        );
+        assert_eq!(
+            plan_jobcard_merge(&phrases, drawing, "Job Number 17925237\nborder only"),
+            JobcardPlan::Both {
+                first_then_second: true
+            }
+        );
     }
 
     #[test]

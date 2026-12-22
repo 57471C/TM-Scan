@@ -2,6 +2,12 @@ function text(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function mergeLabel(value) {
+  const mode = text(value).toLowerCase();
+  if (mode === 'jobcard' || mode === 'sticker') return mode;
+  return '—';
+}
+
 function digits(value) {
   return Number.isInteger(value) && value >= 0 ? String(value) : '—';
 }
@@ -106,7 +112,8 @@ export function templateFlow(data) {
     lines: [
       { label: 'Folder', value: folderPath },
       { label: 'Schema', value: schemaName },
-      { label: 'Rename', value: rename }
+      { label: 'Rename', value: rename },
+      { label: 'Merge', value: mergeLabel(record.merge) }
     ],
     columns
   });

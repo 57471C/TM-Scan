@@ -879,6 +879,484 @@ async fn correct_orientation<'a>(
     }
 }
 
+struct HeldJobcard {
+    intake: PathBuf,
+    job_number: String,
+    path: PathBuf,
+    text: String,
+    sidecar: template::ReviewSidecar,
+    review: PathBuf,
+    processed: PathBuf,
+    exceptions: PathBuf,
+    private_outbound: bool,
+    template_id: String,
+    /// End-of-pass checks already survived. The next pass files this page alone.
+    waits: u8,
+}
+
+struct OpenSticker {
+    intake: PathBuf,
+    path: PathBuf,
+    sidecar: template::ReviewSidecar,
+    review: PathBuf,
+    processed: PathBuf,
+    exceptions: PathBuf,
+    private_outbound: bool,
+    template_id: String,
+}
+
+/// Job-card pages waiting for the other page with the same job number.
+static HELD_JOBCARDS: tokio::sync::Mutex<Vec<HeldJobcard>> =
+    tokio::sync::Mutex::const_new(Vec::new());
+
+/// The sticker page that later unmatched pages append to. One batch per intake.
+static OPEN_STICKERS: tokio::sync::Mutex<Vec<OpenSticker>> =
+    tokio::sync::Mutex::const_new(Vec::new());
+
+enum JobcardGate {
+    /// This page is parked until its partner arrives or the next pass files it.
+    Wait,
+    Ready {
+        earlier: HeldJobcard,
+        later: HeldJobcard,
+    },
+}
+
+fn intake_name_key(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn merging_temp(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "page.pdf".to_string());
+    path.with_file_name(format!(".{name}.merging"))
+}
+
+/// Write `first` then `second` onto `dest`. `dest` may be `first`.
+async fn combine_pdfs(first: &Path, second: &Path, dest: &Path) -> Result<()> {
+    let temp = merging_temp(dest);
+    let first = first.to_path_buf();
+    let second = second.to_path_buf();
+    let temp_for_task = temp.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        Command::new("pdfunite")
+            .arg(&first)
+            .arg(&second)
+            .arg(&temp_for_task)
+            .status()
+    })
+    .await
+    .context("pdfunite task panicked")?;
+    let status = match joined {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(err).context("pdfunite failed to start");
+        }
+    };
+    if !status.success() {
+        let _ = tokio::fs::remove_file(&temp).await;
+        anyhow::bail!("pdfunite failed");
+    }
+    if let Err(err) = tokio::fs::rename(&temp, dest).await {
+        let _ = tokio::fs::remove_file(&temp).await;
+        return Err(err).context("Could not replace the merged PDF");
+    }
+    Ok(())
+}
+
+fn path_file_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn delete_pdf_files(path: &Path) {
+    for companion in [path.with_extension("json"), path.with_extension("csv")] {
+        match tokio::fs::remove_file(&companion).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::error!("Could not remove {:?}: {}", companion, err),
+        }
+    }
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => tracing::info!("Removed merged file {:?}", path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::error!("Could not remove {:?}: {}", path, err),
+    }
+}
+
+async fn forget_unless(path: &Path, kept_source: &str) {
+    let source = path_file_name(path);
+    if source.is_empty() || source == kept_source {
+        return;
+    }
+    metrics::forget(&source).await;
+    documents::forget("intake", &source).await;
+}
+
+async fn discard_intake_file(path: &Path) {
+    let source = path_file_name(path);
+    delete_pdf_files(path).await;
+    if !source.is_empty() {
+        metrics::forget(&source).await;
+        documents::forget("intake", &source).await;
+    }
+}
+
+async fn sidecar_preview(pdf: &Path) -> String {
+    let json = pdf.with_extension("json");
+    let Ok(text) = tokio::fs::read_to_string(&json).await else {
+        return String::new();
+    };
+    serde_json::from_str::<template::ReviewSidecar>(&text)
+        .map(|sidecar| sidecar.ocr_preview)
+        .unwrap_or_default()
+}
+
+struct FoldedJobcard {
+    path: PathBuf,
+    /// Record the current source as moved to `path`.
+    note_move: bool,
+    /// Replace the sidecar on `path` with the current page.
+    write_sidecar: bool,
+}
+
+enum FoldResult {
+    /// No one-page file is waiting under the unsuffixed name.
+    Unchanged,
+    /// `dest` was merged or dropped. The caller must not move it again.
+    Done(FoldedJobcard),
+    /// Both pages were the no-drawing notice and were removed.
+    /// `removed` is the file that was already in the destination folder.
+    Deleted { removed: PathBuf },
+}
+
+/// Fold `dest` into an existing one-page `name.pdf` instead of saving `name-1`.
+/// `dest` is the page just moved into the destination folder. Its sidecar is not written yet.
+async fn fold_jobcard(
+    dest: &Path,
+    template: &template::Template,
+    sidecar: &template::ReviewSidecar,
+) -> FoldResult {
+    let Some(name) = template::planned_archive_name(template, sidecar) else {
+        return FoldResult::Unchanged;
+    };
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let existing = parent.join(&name);
+    if existing == dest || !entry_exists(&existing) || page_count(&existing) != 1 {
+        return FoldResult::Unchanged;
+    }
+    let existing_text = sidecar_preview(&existing).await;
+    let plan = template::plan_jobcard_merge(
+        &template.blank_phrases,
+        &existing_text,
+        &sidecar.ocr_preview,
+    );
+    let current_is_form = template::jobcard_text_is_form(&sidecar.ocr_preview);
+    let existing_is_form = template::jobcard_text_is_form(&existing_text);
+    match plan {
+        template::JobcardPlan::KeepNone => {
+            discard_intake_file(dest).await;
+            discard_intake_file(&existing).await;
+            tracing::info!("Deleted no-drawing pages for {}", name);
+            FoldResult::Deleted { removed: existing }
+        }
+        template::JobcardPlan::KeepFirst => {
+            discard_intake_file(dest).await;
+            tracing::info!("Dropped no-drawing page; kept {:?}", existing);
+            FoldResult::Done(FoldedJobcard {
+                path: existing,
+                note_move: false,
+                write_sidecar: false,
+            })
+        }
+        template::JobcardPlan::KeepSecond => {
+            if let Err(err) = tokio::fs::rename(dest, &existing).await {
+                tracing::error!("Could not replace {:?} with {:?}: {}", existing, dest, err);
+                return FoldResult::Unchanged;
+            }
+            tracing::info!("Replaced no-drawing page with {:?}", existing);
+            FoldResult::Done(FoldedJobcard {
+                path: existing,
+                note_move: true,
+                write_sidecar: true,
+            })
+        }
+        template::JobcardPlan::Both { first_then_second } => {
+            let (lead, follow) = if first_then_second {
+                (existing.clone(), dest.to_path_buf())
+            } else {
+                (dest.to_path_buf(), existing.clone())
+            };
+            if let Err(err) = combine_pdfs(&lead, &follow, &existing).await {
+                tracing::error!("Jobcard merge into {:?} failed: {:#}", existing, err);
+                return FoldResult::Unchanged;
+            }
+            if follow != existing {
+                delete_pdf_files(&follow).await;
+            }
+            if lead != existing && lead != follow {
+                let _ = tokio::fs::remove_file(&lead).await;
+            }
+            tracing::info!("Merged jobcard pages into {:?}", existing);
+            FoldResult::Done(FoldedJobcard {
+                path: existing,
+                note_move: true,
+                write_sidecar: current_is_form && !existing_is_form,
+            })
+        }
+    }
+}
+
+async fn gate_jobcard(incoming: HeldJobcard) -> JobcardGate {
+    let mut guard = HELD_JOBCARDS.lock().await;
+    let mut earlier = None;
+    let mut keep = Vec::new();
+    for item in guard.drain(..) {
+        if earlier.is_none()
+            && item.intake == incoming.intake
+            && item.job_number == incoming.job_number
+        {
+            earlier = Some(item);
+        } else {
+            keep.push(item);
+        }
+    }
+    *guard = keep;
+    if let Some(earlier) = earlier {
+        JobcardGate::Ready {
+            earlier,
+            later: incoming,
+        }
+    } else {
+        guard.push(incoming);
+        JobcardGate::Wait
+    }
+}
+
+/// Remove a held page for this job. Does not park another page.
+async fn take_held_job(intake: &Path, job_number: &str) -> Option<HeldJobcard> {
+    let mut guard = HELD_JOBCARDS.lock().await;
+    let mut found = None;
+    let mut keep = Vec::new();
+    for item in guard.drain(..) {
+        if found.is_none() && item.intake == intake && item.job_number == job_number {
+            found = Some(item);
+        } else {
+            keep.push(item);
+        }
+    }
+    *guard = keep;
+    found
+}
+
+async fn intake_path_is_held(path: &Path) -> bool {
+    if HELD_JOBCARDS
+        .lock()
+        .await
+        .iter()
+        .any(|item| item.path == path)
+    {
+        return true;
+    }
+    OPEN_STICKERS
+        .lock()
+        .await
+        .iter()
+        .any(|item| item.path == path)
+}
+
+fn jobcard_destination<'a>(
+    template: &template::Template,
+    sidecar: &template::ReviewSidecar,
+    review: &'a Path,
+    processed: &'a Path,
+    exceptions: &'a Path,
+) -> &'a Path {
+    let accepted = template::routes_to_processed(template, sidecar);
+    match output_place(true, accepted) {
+        "processed" => processed,
+        "exceptions" => exceptions,
+        _ => review,
+    }
+}
+
+fn published_jobcard_is_waiting(
+    template: &template::Template,
+    sidecar: &template::ReviewSidecar,
+    review: &Path,
+    processed: &Path,
+    exceptions: &Path,
+) -> bool {
+    let Some(name) = template::planned_archive_name(template, sidecar) else {
+        return false;
+    };
+    let dest = jobcard_destination(template, sidecar, review, processed, exceptions).join(name);
+    entry_exists(&dest) && page_count(&dest) == 1
+}
+
+async fn publish_held_jobcard(held: HeldJobcard, templates: &[template::Template]) {
+    let template = templates.iter().find(|item| item.id == held.template_id);
+    tracing::info!(
+        "Filing held jobcard {} from {:?}",
+        held.job_number,
+        held.path
+    );
+    publish_document(
+        &held.path,
+        &held.review,
+        &held.processed,
+        &held.exceptions,
+        template,
+        &held.sidecar,
+        held.private_outbound,
+    )
+    .await;
+}
+
+async fn settle_held_jobcards(
+    intake: &Path,
+    templates: &[template::Template],
+    waiting_empty: bool,
+) {
+    let due = {
+        let mut guard = HELD_JOBCARDS.lock().await;
+        let mut due = Vec::new();
+        let mut keep = Vec::new();
+        for mut held in guard.drain(..) {
+            if held.intake != intake {
+                keep.push(held);
+                continue;
+            }
+            if waiting_empty || held.waits >= 1 {
+                due.push(held);
+            } else {
+                held.waits += 1;
+                keep.push(held);
+            }
+        }
+        *guard = keep;
+        due
+    };
+    for held in due {
+        publish_held_jobcard(held, templates).await;
+    }
+}
+
+async fn sticker_is_open(intake: &Path) -> bool {
+    OPEN_STICKERS
+        .lock()
+        .await
+        .iter()
+        .any(|item| item.intake == intake)
+}
+
+async fn close_sticker_batch(intake: &Path, templates: &[template::Template]) {
+    let open = {
+        let mut guard = OPEN_STICKERS.lock().await;
+        let mut open = None;
+        let mut keep = Vec::new();
+        for item in guard.drain(..) {
+            if open.is_none() && item.intake == intake {
+                open = Some(item);
+            } else {
+                keep.push(item);
+            }
+        }
+        *guard = keep;
+        open
+    };
+    let Some(open) = open else {
+        return;
+    };
+    let template = templates.iter().find(|item| item.id == open.template_id);
+    tracing::info!("Closed sticker batch {:?}", open.path);
+    publish_document(
+        &open.path,
+        &open.review,
+        &open.processed,
+        &open.exceptions,
+        template,
+        &open.sidecar,
+        open.private_outbound,
+    )
+    .await;
+}
+
+async fn finish_jobcard_pair(
+    earlier: HeldJobcard,
+    later: HeldJobcard,
+    templates: &[template::Template],
+) {
+    let template = templates.iter().find(|item| item.id == earlier.template_id);
+    let phrases = template
+        .map(|item| item.blank_phrases.as_slice())
+        .unwrap_or(&[]);
+    let plan = template::plan_jobcard_merge(phrases, &earlier.text, &later.text);
+    match plan {
+        template::JobcardPlan::KeepNone => {
+            tracing::info!(
+                "Deleted both no-drawing pages for job {}",
+                earlier.job_number
+            );
+            discard_intake_file(&earlier.path).await;
+            discard_intake_file(&later.path).await;
+        }
+        template::JobcardPlan::KeepFirst => {
+            tracing::info!(
+                "Job {} dropped the no-drawing page {:?}",
+                earlier.job_number,
+                later.path
+            );
+            discard_intake_file(&later.path).await;
+            publish_held_jobcard(earlier, templates).await;
+        }
+        template::JobcardPlan::KeepSecond => {
+            tracing::info!(
+                "Job {} dropped the no-drawing page {:?}",
+                earlier.job_number,
+                earlier.path
+            );
+            discard_intake_file(&earlier.path).await;
+            publish_held_jobcard(later, templates).await;
+        }
+        template::JobcardPlan::Both { first_then_second } => {
+            let prefer_later = template::jobcard_text_is_form(&later.text)
+                && !template::jobcard_text_is_form(&earlier.text);
+            let lead = if first_then_second {
+                earlier.path.clone()
+            } else {
+                later.path.clone()
+            };
+            let follow = if first_then_second {
+                later.path.clone()
+            } else {
+                earlier.path.clone()
+            };
+            if let Err(err) = combine_pdfs(&lead, &follow, &lead).await {
+                tracing::error!("Jobcard merge for {} failed: {:#}", earlier.job_number, err);
+                publish_held_jobcard(earlier, templates).await;
+                publish_held_jobcard(later, templates).await;
+                return;
+            }
+            let mut kept = if prefer_later { later } else { earlier };
+            let kept_source = kept.sidecar.source_file.clone();
+            delete_pdf_files(&follow).await;
+            forget_unless(&follow, &kept_source).await;
+            forget_unless(&lead, &kept_source).await;
+            kept.path = lead;
+            tracing::info!("Merged job {} into {:?}", kept.job_number, kept.path);
+            publish_held_jobcard(kept, templates).await;
+        }
+    }
+}
+
 async fn process_pdf(
     path: &PathBuf,
     review: &PathBuf,
@@ -888,6 +1366,10 @@ async fn process_pdf(
     private_outbound: bool,
 ) {
     tracing::info!("Processing PDF: {:?}", path);
+    if intake_path_is_held(path).await {
+        tracing::info!("Already held for merge: {:?}", path);
+        return;
+    }
 
     let source_file = path
         .file_name()
@@ -1121,6 +1603,13 @@ async fn process_pdf(
     }
 
     let matched = hit.as_ref().map(|hit| hit.template);
+    let page_text = if matched
+        .is_some_and(|item| template::merge_kind(item) == Some(template::MergeKind::Jobcard))
+    {
+        extracted.text.clone()
+    } else {
+        String::new()
+    };
     let mut sidecar = sidecar_for(matched, extracted, &source_file);
     if applied_rotation.unwrap_or(0) != 0 {
         // Field extraction already used these boxes. They sit in the upright
@@ -1209,11 +1698,269 @@ async fn process_pdf(
         sidecar.fields.len()
     );
 
+    offer_merge(
+        path,
+        review,
+        processed,
+        exceptions,
+        templates,
+        matched,
+        sidecar,
+        &page_text,
+        private_outbound,
+    )
+    .await;
+}
+
+/// Hold, append, or publish this page once its template fields are known.
+async fn offer_merge(
+    path: &Path,
+    review: &Path,
+    processed: &Path,
+    exceptions: &Path,
+    templates: &[template::Template],
+    matched: Option<&template::Template>,
+    sidecar: template::ReviewSidecar,
+    page_text: &str,
+    private_outbound: bool,
+) {
+    if let Some(template) = matched {
+        if template::merge_kind(template) == Some(template::MergeKind::Jobcard) {
+            jobcard_after_extract(
+                path,
+                review,
+                processed,
+                exceptions,
+                templates,
+                template,
+                sidecar,
+                page_text,
+                private_outbound,
+            )
+            .await;
+            return;
+        }
+    }
+    if templates
+        .iter()
+        .any(|item| template::merge_kind(item) == Some(template::MergeKind::Sticker))
+    {
+        sticker_after_extract(
+            path,
+            review,
+            processed,
+            exceptions,
+            templates,
+            matched,
+            sidecar,
+            private_outbound,
+        )
+        .await;
+        return;
+    }
+    publish_document(
+        path,
+        review,
+        processed,
+        exceptions,
+        matched,
+        &sidecar,
+        private_outbound,
+    )
+    .await;
+}
+
+/// Hold this job-card page, merge it with its partner, or drop a no-drawing page.
+async fn jobcard_after_extract(
+    path: &Path,
+    review: &Path,
+    processed: &Path,
+    exceptions: &Path,
+    templates: &[template::Template],
+    template: &template::Template,
+    sidecar: template::ReviewSidecar,
+    page_text: &str,
+    private_outbound: bool,
+) {
+    if template::text_has_blank_phrase(&template.blank_phrases, page_text) {
+        let intake = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let job = template::field_text(&sidecar, "job_number").map(str::to_string);
+        if let Some(job) = job {
+            if let Some(partner) = take_held_job(&intake, &job).await {
+                tracing::info!("Dropped no-drawing page {:?}; filing held job {job}", path);
+                discard_intake_file(path).await;
+                publish_held_jobcard(partner, templates).await;
+                return;
+            }
+        }
+        tracing::info!("Dropped no-drawing page {:?}", path);
+        discard_intake_file(path).await;
+        return;
+    }
+
+    let Some(job) = template::field_text(&sidecar, "job_number").map(str::to_string) else {
+        publish_document(
+            path,
+            review,
+            processed,
+            exceptions,
+            Some(template),
+            &sidecar,
+            private_outbound,
+        )
+        .await;
+        return;
+    };
+
+    if published_jobcard_is_waiting(template, &sidecar, review, processed, exceptions) {
+        publish_document(
+            path,
+            review,
+            processed,
+            exceptions,
+            Some(template),
+            &sidecar,
+            private_outbound,
+        )
+        .await;
+        return;
+    }
+
+    let intake = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let incoming = HeldJobcard {
+        intake,
+        job_number: job.clone(),
+        path: path.to_path_buf(),
+        text: page_text.to_string(),
+        sidecar,
+        review: review.to_path_buf(),
+        processed: processed.to_path_buf(),
+        exceptions: exceptions.to_path_buf(),
+        private_outbound,
+        template_id: template.id.clone(),
+        waits: 0,
+    };
+    match gate_jobcard(incoming).await {
+        JobcardGate::Wait => {
+            tracing::info!("Holding jobcard {job} at {:?} for its other page", path);
+        }
+        JobcardGate::Ready { earlier, later } => {
+            finish_jobcard_pair(earlier, later, templates).await;
+        }
+    }
+}
+
+/// Start a sticker document, append a continuation page, or file the page alone.
+async fn sticker_after_extract(
+    path: &Path,
+    review: &Path,
+    processed: &Path,
+    exceptions: &Path,
+    templates: &[template::Template],
+    matched: Option<&template::Template>,
+    sidecar: template::ReviewSidecar,
+    private_outbound: bool,
+) {
+    let intake = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let has_sticker = matched
+        .is_some_and(|item| template::merge_kind(item) == Some(template::MergeKind::Sticker));
+    let open = sticker_is_open(&intake).await;
+    match template::sticker_action(has_sticker, matched.is_some(), open) {
+        template::StickerAction::Leave => {
+            publish_document(
+                path,
+                review,
+                processed,
+                exceptions,
+                matched,
+                &sidecar,
+                private_outbound,
+            )
+            .await;
+        }
+        template::StickerAction::Start => {
+            close_sticker_batch(&intake, templates).await;
+            tracing::info!("Sticker batch started at {:?}", path);
+            let mut guard = OPEN_STICKERS.lock().await;
+            guard.push(OpenSticker {
+                intake,
+                path: path.to_path_buf(),
+                sidecar,
+                review: review.to_path_buf(),
+                processed: processed.to_path_buf(),
+                exceptions: exceptions.to_path_buf(),
+                private_outbound,
+                template_id: matched.map(|item| item.id.clone()).unwrap_or_default(),
+            });
+        }
+        template::StickerAction::Append => {
+            let main = {
+                let guard = OPEN_STICKERS.lock().await;
+                guard
+                    .iter()
+                    .find(|item| item.intake == intake)
+                    .map(|item| item.path.clone())
+            };
+            let Some(main) = main else {
+                publish_document(
+                    path,
+                    review,
+                    processed,
+                    exceptions,
+                    matched,
+                    &sidecar,
+                    private_outbound,
+                )
+                .await;
+                return;
+            };
+            match combine_pdfs(&main, path, &main).await {
+                Ok(()) => {
+                    tracing::info!("Appended {:?} to sticker batch {:?}", path, main);
+                    discard_intake_file(path).await;
+                }
+                Err(err) => {
+                    tracing::error!("Could not append {:?} to {:?}: {:#}", path, main, err);
+                    publish_document(
+                        path,
+                        review,
+                        processed,
+                        exceptions,
+                        matched,
+                        &sidecar,
+                        private_outbound,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+async fn publish_document(
+    path: &Path,
+    review: &Path,
+    processed: &Path,
+    exceptions: &Path,
+    template: Option<&template::Template>,
+    sidecar: &template::ReviewSidecar,
+    private_outbound: bool,
+) {
     let Some(name) = path.file_name() else {
         return;
     };
-    let accepted_for_processed = match matched {
-        Some(template) if template::routes_to_processed(template, &sidecar) => true,
+    let source_file = sidecar.source_file.clone();
+    let accepted_for_processed = match template {
+        Some(template) if template::routes_to_processed(template, sidecar) => true,
         Some(template) if sidecar.status == "matched" => {
             tracing::info!(
                 "template={} confidence={} is not above threshold {}; sending to review",
@@ -1225,36 +1972,91 @@ async fn process_pdf(
         }
         _ => false,
     };
-    let place = output_place(matched.is_some(), accepted_for_processed);
+    let place = output_place(template.is_some(), accepted_for_processed);
     let dest_dir = match place {
         "processed" => processed,
         "exceptions" => exceptions,
         _ => review,
     };
-    let final_path = {
+    enum Filed {
+        Deleted { removed: PathBuf },
+        Moved { path: PathBuf, note_move: bool },
+    }
+    let filed = {
         let _destination = DESTINATION_MOVE.lock().await;
         let Some(dest_name) = clash_free_file_name(dest_dir, name) else {
             tracing::error!("No free filename for {:?} in {}", name, dest_dir.display());
             return;
         };
         let dest = dest_dir.join(dest_name);
-        if let Err(e) = tokio::fs::rename(path, &dest).await {
-            tracing::error!("Move failed for {:?}: {}", path, e);
+        if let Err(err) = tokio::fs::rename(path, &dest).await {
+            tracing::error!("Move failed for {:?}: {}", path, err);
             return;
         }
         tracing::info!("Moved to {}: {:?}", place, dest);
 
-        match template::write_review_sidecar(&dest, &sidecar).await {
-            Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
-            Err(e) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, e),
+        let folded = if let Some(template) = template {
+            if template::merge_kind(template) == Some(template::MergeKind::Jobcard) {
+                fold_jobcard(&dest, template, sidecar).await
+            } else {
+                FoldResult::Unchanged
+            }
+        } else {
+            FoldResult::Unchanged
+        };
+        match folded {
+            FoldResult::Deleted { removed } => Filed::Deleted { removed },
+            FoldResult::Done(folded) => {
+                if folded.write_sidecar {
+                    match template::write_review_sidecar(&folded.path, sidecar).await {
+                        Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
+                        Err(err) => {
+                            tracing::error!("Sidecar write failed for {:?}: {:#}", folded.path, err)
+                        }
+                    }
+                    write_template_csv(&folded.path, template, sidecar).await;
+                }
+                Filed::Moved {
+                    path: folded.path,
+                    note_move: folded.note_move,
+                }
+            }
+            FoldResult::Unchanged => {
+                match template::write_review_sidecar(&dest, sidecar).await {
+                    Ok(sidecar_path) => tracing::info!("Wrote sidecar {:?}", sidecar_path),
+                    Err(err) => tracing::error!("Sidecar write failed for {:?}: {:#}", dest, err),
+                }
+                let final_path = maybe_rename(&dest, template, sidecar).await;
+                write_template_csv(&final_path, template, sidecar).await;
+                Filed::Moved {
+                    path: final_path,
+                    note_move: true,
+                }
+            }
         }
-
-        let final_path = maybe_rename(&dest, matched, &sidecar).await;
-        // CSV is part of the same publish. The FileHold task lists this folder
-        // under the same lock, so it must not see the PDF without its companions.
-        write_template_csv(&final_path, matched, &sidecar).await;
-        final_path
     };
+    let (final_path, note_move) = match filed {
+        Filed::Deleted { removed } => {
+            if !source_file.is_empty() {
+                metrics::forget(&source_file).await;
+                documents::forget("intake", &source_file).await;
+            }
+            let removed_name = path_file_name(&removed);
+            if !removed_name.is_empty() {
+                metrics::forget(&removed_name).await;
+                documents::forget(place, &removed_name).await;
+            }
+            return;
+        }
+        Filed::Moved { path, note_move } => (path, note_move),
+    };
+    if !note_move {
+        if !source_file.is_empty() {
+            metrics::forget(&source_file).await;
+            documents::forget("intake", &source_file).await;
+        }
+        return;
+    }
     let final_name = final_path
         .file_name()
         .and_then(|name| name.to_str())
@@ -1272,7 +2074,7 @@ async fn process_pdf(
             &source_file,
             place,
             final_name,
-            &sidecar,
+            sidecar,
             place == "processed" && private_outbound,
         )
         .await;
@@ -2093,7 +2895,13 @@ async fn main() -> Result<()> {
         cfg.max_concurrent
     );
     for t in &templates {
-        tracing::info!("  template: {} ({}) split={:?}", t.id, t.name, t.split);
+        tracing::info!(
+            "  template: {} ({}) split={:?} merge={:?}",
+            t.id,
+            t.name,
+            t.split,
+            t.merge
+        );
     }
     tracing::info!("Ready");
     tracing::info!(
@@ -2447,12 +3255,18 @@ async fn scan_intake(
         templates,
         &route.template_indexes,
     ));
+    let sticker_run = active
+        .iter()
+        .any(|item| template::merge_kind(item) == Some(template::MergeKind::Sticker));
     let Some(mut entries) = read_intake_dir(&route.intake).await else {
         return;
     };
     let mut paths = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         paths.push(entry.path());
+    }
+    if sticker_run {
+        paths.sort_by(|left, right| intake_name_key(left).cmp(&intake_name_key(right)));
     }
     for path in &paths {
         if is_pdf(path) {
@@ -2478,7 +3292,9 @@ async fn scan_intake(
     let review = route.review.clone();
     let outbound = route.outbound.clone();
     let exceptions = route.exceptions.clone();
-    run_limited(batch, max_concurrent, &route.intake, move |path| {
+    let settle_templates = Arc::clone(&active);
+    let limit = if sticker_run { 1 } else { max_concurrent };
+    run_limited(batch, limit, &route.intake, move |path| {
         let review = review.clone();
         let outbound = outbound.clone();
         let exceptions = exceptions.clone();
@@ -2488,6 +3304,10 @@ async fn scan_intake(
         }
     })
     .await;
+    settle_held_jobcards(&route.intake, settle_templates.as_slice(), waiting == 0).await;
+    if waiting == 0 {
+        close_sticker_batch(&route.intake, settle_templates.as_slice()).await;
+    }
     current.extend(next_seen);
 }
 
@@ -2544,6 +3364,46 @@ mod tests {
         assert!(current.contains(&seen_pdf));
         assert!(current.contains(&note));
         assert!(current.contains(&fresh));
+    }
+
+    #[test]
+    fn sticker_intake_names_sort_in_scan_order() {
+        let mut names = ["1_002.pdf", "1.pdf", "1_001.PDF", "1_010.pdf"];
+        names.sort_by(|left, right| {
+            super::intake_name_key(std::path::Path::new(left))
+                .cmp(&super::intake_name_key(std::path::Path::new(right)))
+        });
+        assert_eq!(names, ["1.pdf", "1_001.PDF", "1_002.pdf", "1_010.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn combine_pdfs_appends_onto_the_first_file() {
+        let root = scratch("merge-pdf");
+        let first = root.join("first.pdf");
+        let second = root.join("second.pdf");
+        write_blank_pdf(&first);
+        write_blank_pdf(&second);
+        super::combine_pdfs(&first, &second, &first)
+            .await
+            .expect("pdfunite merges onto the first file");
+        assert_eq!(super::page_count(&first), 2);
+        assert!(second.exists());
+        assert!(!root.join(".first.pdf.merging").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_blank_pdf(path: &std::path::Path) {
+        let status = std::process::Command::new("gs")
+            .arg("-q")
+            .arg("-dNOPAUSE")
+            .arg("-dBATCH")
+            .arg("-sDEVICE=pdfwrite")
+            .arg(format!("-sOutputFile={}", path.display()))
+            .arg("-c")
+            .arg("showpage")
+            .status()
+            .expect("gs starts");
+        assert!(status.success(), "gs writes a one-page pdf");
     }
 
     #[tokio::test]
@@ -3047,10 +3907,7 @@ mod tests {
                     while !release.load(std::sync::atomic::Ordering::SeqCst) {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
-                    Err(
-                        "Metadata field 'Work Area' does not have the choice 'Sales (SAL)'"
-                            .into(),
-                    )
+                    Err("Metadata field 'Work Area' does not have the choice 'Sales (SAL)'".into())
                 } else {
                     Ok(())
                 }
@@ -3075,14 +3932,8 @@ mod tests {
         let templates = [load_template("Accounts_AccountsAP.json")];
         let exceptions = root.join("exceptions");
         let now = clock(1_700_000_000);
-        let send = super::send_processed_with(
-            &processed,
-            &exceptions,
-            &archive,
-            &templates,
-            &upload,
-            now,
-        );
+        let send =
+            super::send_processed_with(&processed, &exceptions, &archive, &templates, &upload, now);
         tokio::pin!(send);
         let mut saw_later = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -3109,7 +3960,10 @@ mod tests {
                 }
             }
         }
-        assert!(saw_later, "later documents did not start while the refusal was in flight");
+        assert!(
+            saw_later,
+            "later documents did not start while the refusal was in flight"
+        );
         assert!(archive.join("b-ready.PDF").exists());
         assert!(archive.join("c-ready.PDF").exists());
         assert!(processed.join("a-fail.PDF").exists());
