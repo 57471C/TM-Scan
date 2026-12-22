@@ -80,10 +80,10 @@ const OCR_PREVIEW_CHARS: usize = 2000;
 /// New PDFs taken from one intake folder on each pass.
 const PDFS_PER_PASS: usize = 10;
 /// Outbound FileHold posts at once. They run off the intake poll, so a timeout
-/// does not hold the next batch. Two is the cap. A finished call, including a
+/// does not hold the next batch. Four is the cap. A finished call, including a
 /// refusal, frees its slot for the next PDF. That document's own retry wait
 /// does not hold the slot.
-const FILEHOLD_CONCURRENCY: usize = 2;
+const FILEHOLD_CONCURRENCY: usize = 4;
 /// One immediate attempt plus four backed-off retries. The next failure pauses automatic retries.
 const MAX_FILEHOLD_ATTEMPTS: u32 = 5;
 
@@ -2196,7 +2196,7 @@ async fn main() -> Result<()> {
 }
 
 /// Posts outbound PDFs until stop. The intake poll does not await this function.
-/// Each pass keeps two uploads in flight. A refusal frees its slot for the next
+/// Each pass keeps four uploads in flight. A refusal frees its slot for the next
 /// PDF and leaves that document on its own retry timer. The pass then waits out
 /// the intake poll before looking again.
 async fn filehold_upload_loop(
@@ -2965,11 +2965,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filehold_uploads_two_at_a_time() {
+    async fn filehold_uploads_four_at_a_time() {
         let root = scratch("filehold-limit");
         let processed = root.join("processed");
         let archive = root.join("archive");
-        for name in ["a.PDF", "b.PDF", "c.PDF"] {
+        for name in ["a.PDF", "b.PDF", "c.PDF", "d.PDF", "e.PDF"] {
             write_pair(&processed, name, &invoice_sidecar(false));
         }
         let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3001,10 +3001,10 @@ mod tests {
                         tokio::time::Instant::now() < deadline,
                         "uploads did not overlap"
                     );
-                    if !released && in_flight.load(std::sync::atomic::Ordering::SeqCst) >= 2 {
+                    if !released && in_flight.load(std::sync::atomic::Ordering::SeqCst) >= 4 {
                         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 2);
-                        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+                        assert_eq!(in_flight.load(std::sync::atomic::Ordering::SeqCst), 4);
+                        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 4);
                         go.store(true, std::sync::atomic::Ordering::SeqCst);
                         released = true;
                     }
@@ -3012,8 +3012,8 @@ mod tests {
             }
         }
         assert!(released);
-        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
-        for name in ["a.PDF", "b.PDF", "c.PDF"] {
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 4);
+        for name in ["a.PDF", "b.PDF", "c.PDF", "d.PDF", "e.PDF"] {
             assert!(archive.join(name).exists(), "{name} was not archived");
             assert!(!processed.join(name).exists(), "{name} stayed in processed");
         }
