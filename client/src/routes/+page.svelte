@@ -12,6 +12,7 @@
   import { clearFlagOverride, setFlagOverride, shownFlag } from '$lib/templateFlags.js';
   import { cleanCapturedText } from '$lib/fieldCapture.js';
   import { fieldStyle } from '$lib/highlight.js';
+  import { documentArrow } from '$lib/documentArrow.js';
   import { filterDocuments, queueRowText } from '$lib/queueFilter.js';
   import {
     captureScrollTop,
@@ -1307,13 +1308,15 @@
       askDeleteSelected();
       return;
     }
-    if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-      if (data.folder === 'templates' || !data.selected || shortcutsDialog?.open) return;
-      const target = event.key === 'ArrowUp' ? prevDoc : nextDoc;
-      if (target) {
-        event.preventDefault();
-        goto(workspaceHref(data.folder, target.filename), { noScroll: true });
-      }
+    const rowStep = documentArrow(event, {
+      selected: Boolean(data.selected),
+      folder: data.folder,
+      shortcutsOpen: Boolean(shortcutsDialog?.open)
+    });
+    if (rowStep) {
+      const target = rowStep === 'prev' ? prevDoc : nextDoc;
+      event.preventDefault();
+      if (target) goto(workspaceHref(data.folder, target.filename), { noScroll: true });
       return;
     }
     if (event.key === '?' && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -2261,7 +2264,7 @@
                 <button
                   class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
                   type="button"
-                  title="Previous document (Alt+Up)"
+                  title="Previous document (Up)"
                   data-prev-doc
                   disabled={!prevDoc}
                   on:click={() => prevDoc && goto(workspaceHref(data.folder, prevDoc.filename), { noScroll: true })}
@@ -2274,7 +2277,7 @@
                 <button
                   class="motion-btn inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 hover:border-zinc-500 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:bg-zinc-800/40 dark:text-zinc-300 dark:hover:border-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-white"
                   type="button"
-                  title="Next document (Alt+Down)"
+                  title="Next document (Down)"
                   data-next-doc
                   disabled={!nextDoc}
                   on:click={() => nextDoc && goto(workspaceHref(data.folder, nextDoc.filename), { noScroll: true })}
@@ -2890,7 +2893,7 @@
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Previous / Next document</dt>
-        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Alt + ↑ / ↓</kbd></dd>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">↑ / ↓</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Zoom PDF preview</dt>
