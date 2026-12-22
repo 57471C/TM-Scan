@@ -845,23 +845,65 @@
     return `${failed.length} documents could not be sent. ${failed[0].error}`;
   }
 
-  /** @param {{ id: string, enabled?: boolean, enabledFallback?: boolean }} flow @param {'enabled' | 'enabledFallback'} key */
-  function shownTemplateFlag(flow, key) {
-    return shownFlag(flow, templateFlagOverrides, key);
+  /** Latest paint for one checkbox. An older frame must not overwrite a newer click. */
+  const templateFlagPaint = {};
+
+  /**
+   * @param {string} id
+   * @param {'enabled' | 'enabledFallback'} key
+   * @param {boolean} value
+   * @param {HTMLInputElement | null} input
+   */
+  function holdTemplateFlag(id, key, value, input) {
+    const slot = `${id}\0${key}`;
+    const token = {};
+    templateFlagPaint[slot] = token;
+    const paint = () => {
+      if (templateFlagPaint[slot] !== token) return;
+      const box =
+        input && input.isConnected
+          ? input
+          : typeof document === 'undefined'
+            ? null
+            : document.querySelector(
+                `input[${key === 'enabled' ? 'data-enabled-intake' : 'data-enabled-fallback'}="${CSS.escape(id)}"]`
+              );
+      if (box instanceof HTMLInputElement && box.isConnected) box.checked = value;
+    };
+    paint();
+    queueMicrotask(paint);
+    requestAnimationFrame(() => {
+      paint();
+      requestAnimationFrame(paint);
+    });
   }
 
-  /** @param {{ id: string }} flow @param {'enabled' | 'enabledFallback'} key */
-  function toggleTemplateFlag(flow, key) {
+  /**
+   * The click is cancelled, so the box does not toggle on its own.
+   * `checked` has to mention `templateFlagOverrides` or Svelte leaves the old tick in place.
+   * Chromium then restores the pre-click value, so the tick is written again on the next frame.
+   * @param {{ id: string }} flow
+   * @param {'enabled' | 'enabledFallback'} key
+   * @param {boolean} value
+   * @param {HTMLInputElement} input
+   */
+  function commitTemplateFlag(flow, key, value, input) {
     const id = flow.id;
-    const value = !shownTemplateFlag(flow, key);
     templateFlagOverrides = setFlagOverride(templateFlagOverrides, id, key, value);
     templateFlagError = '';
+    holdTemplateFlag(id, key, value, input);
     const previous = templateFlagChain[id] || Promise.resolve();
     const run = previous.then(
       () => persistTemplateFlag(id, key, value),
       () => persistTemplateFlag(id, key, value)
     );
     templateFlagChain[id] = run;
+  }
+
+  /** @param {string} id @param {'enabled' | 'enabledFallback'} key */
+  function flagNow(id, key) {
+    const flow = (data.flows || []).find((item) => item.id === id);
+    return shownFlag(flow, templateFlagOverrides, key);
   }
 
   /** @param {string} id @param {'enabled' | 'enabledFallback'} key @param {boolean} value */
@@ -877,13 +919,17 @@
         const body = await response.json().catch(() => ({}));
         templateFlagError = body.message || 'Could not update the template';
         templateFlagOverrides = clearFlagOverride(templateFlagOverrides, id, key, value);
+        holdTemplateFlag(id, key, flagNow(id, key), null);
         return;
       }
       await invalidateAll();
+      if (templateFlagOverrides[id]?.[key] !== value) return;
       templateFlagOverrides = clearFlagOverride(templateFlagOverrides, id, key, value);
+      holdTemplateFlag(id, key, flagNow(id, key), null);
     } catch {
       templateFlagError = 'Could not update the template';
       templateFlagOverrides = clearFlagOverride(templateFlagOverrides, id, key, value);
+      holdTemplateFlag(id, key, flagNow(id, key), null);
     }
   }
 
@@ -1813,7 +1859,6 @@
                     <div
                       class="relative z-10 mt-auto flex flex-col gap-2 border-t px-4 py-3 {selectedTemplate ? 'border-sky-200 dark:border-sky-900' : 'border-zinc-200 dark:border-zinc-800'}"
                       data-template-flags={flow.id}
-                      on:click|stopPropagation
                     >
                       <label class="flex items-center gap-2 text-sm {selectedTemplate ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}">
                         <input
@@ -1822,8 +1867,9 @@
                           name="template-enabled-{flow.id}"
                           autocomplete="off"
                           data-enabled-intake={flow.id}
-                          checked={shownTemplateFlag(flow, 'enabled')}
-                          on:click|preventDefault={() => toggleTemplateFlag(flow, 'enabled')}
+                          checked={shownFlag(flow, templateFlagOverrides, 'enabled')}
+                          on:click|preventDefault={(event) =>
+                            commitTemplateFlag(flow, 'enabled', !shownFlag(flow, templateFlagOverrides, 'enabled'), event.currentTarget)}
                         />
                         Enabled for intake
                       </label>
@@ -1834,8 +1880,14 @@
                           name="template-fallback-{flow.id}"
                           autocomplete="off"
                           data-enabled-fallback={flow.id}
-                          checked={shownTemplateFlag(flow, 'enabledFallback')}
-                          on:click|preventDefault={() => toggleTemplateFlag(flow, 'enabledFallback')}
+                          checked={shownFlag(flow, templateFlagOverrides, 'enabledFallback')}
+                          on:click|preventDefault={(event) =>
+                            commitTemplateFlag(
+                              flow,
+                              'enabledFallback',
+                              !shownFlag(flow, templateFlagOverrides, 'enabledFallback'),
+                              event.currentTarget
+                            )}
                         />
                         Enabled for fallback
                       </label>

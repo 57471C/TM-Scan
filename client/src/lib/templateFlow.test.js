@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { readTemplateFlows, writeTemplateFlags } from './server/templateCatalog.js';
+import { readTemplateFlows, retryShareBusy, writeTemplateFlags } from './server/templateCatalog.js';
 import { templateFlow } from './templateFlow.js';
 
 const repoTemplates = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../templates');
@@ -98,6 +98,23 @@ test('the catalog reads template files and skips junk', async () => {
   }
 });
 
+test('a locked template file is read again', async () => {
+  let calls = 0;
+  const value = await retryShareBusy(async () => {
+    calls += 1;
+    if (calls < 3) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return 'ok';
+  });
+  assert.equal(value, 'ok');
+  assert.equal(calls, 3);
+  await assert.rejects(
+    () => retryShareBusy(async () => {
+      throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+    }),
+    (error) => error.code === 'ENOENT'
+  );
+});
+
 test('writing a flag keeps the other template fields and the file mode', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-flags-'));
   try {
@@ -129,6 +146,7 @@ test('writing a flag keeps the other template fields and the file mode', async (
     const together = JSON.parse(await readFile(file, 'utf8'));
     assert.equal(together.enabled, true);
     assert.equal(together.enabled_fallback, true);
+    assert.deepEqual(await readdir(dir), ['WHS_SWP.json']);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

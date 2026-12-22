@@ -1,9 +1,38 @@
-import { chmod, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { chmod, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { templateFileId } from '../access.js';
 import { templateFlow } from '../templateFlow.js';
 import { activeShare } from './shareConfig.js';
 import { shareRoot } from './share.js';
+
+function shareBusy(error) {
+  const code = error && typeof error === 'object' ? error.code : '';
+  return code === 'EBUSY' || code === 'EAGAIN' || code === 'EWOULDBLOCK';
+}
+
+/**
+ * Run `action` again when the share says the file is locked.
+ * Any other error is thrown on the first attempt.
+ * @template T
+ * @param {() => Promise<T>} action
+ * @returns {Promise<T>}
+ */
+export async function retryShareBusy(action) {
+  let wait = 40;
+  /** @type {unknown} */
+  let last;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      return await action();
+    } catch (error) {
+      last = error;
+      if (!shareBusy(error) || attempt === 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      wait *= 2;
+    }
+  }
+  throw last;
+}
 
 export function templatesDirectory(root = shareRoot()) {
   if (root && typeof root === 'object' && typeof root.templates === 'string') return path.resolve(root.templates);
@@ -15,7 +44,7 @@ export async function readTemplateFlows(dir) {
   const folder = dir || templatesDirectory(await activeShare());
   let names;
   try {
-    names = await readdir(folder);
+    names = await retryShareBusy(() => readdir(folder));
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'EACCES' || error?.code === 'EPERM') return [];
     throw error;
@@ -25,7 +54,7 @@ export async function readTemplateFlows(dir) {
   for (const name of names.sort()) {
     if (!name.endsWith('.json') || name.includes('/') || name.includes('\\') || name.includes('..')) continue;
     try {
-      const parsed = JSON.parse(await readFile(path.join(folder, name), 'utf8'));
+      const parsed = JSON.parse(await retryShareBusy(() => readFile(path.join(folder, name), 'utf8')));
       const flow = templateFlow(parsed);
       if (!flow) continue;
       const stem = templateFileId(name);
@@ -95,8 +124,8 @@ async function writeTemplateFlagsNow(dir, id, flags) {
   let text;
   let mode;
   try {
-    text = await readFile(file, 'utf8');
-    mode = (await stat(file)).mode;
+    text = await retryShareBusy(() => readFile(file, 'utf8'));
+    mode = (await retryShareBusy(() => stat(file))).mode;
   } catch (error) {
     if (error?.code === 'ENOENT') throw Object.assign(new Error('Template not found'), { status: 404 });
     throw error;
@@ -112,8 +141,16 @@ async function writeTemplateFlagsNow(dir, id, flags) {
   }
   if (typeof enabled === 'boolean') data.enabled = enabled;
   if (typeof enabledFallback === 'boolean') data.enabled_fallback = enabledFallback;
-  await writeFile(file, `${JSON.stringify(data, null, 2)}\n`);
-  await chmod(file, mode);
+  const body = `${JSON.stringify(data, null, 2)}\n`;
+  const temp = path.join(folder, `.${stem}.${process.pid}.writing`);
+  try {
+    await retryShareBusy(() => writeFile(temp, body, { mode }));
+    await retryShareBusy(() => chmod(temp, mode));
+    await retryShareBusy(() => rename(temp, file));
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
+  }
   return {
     id: stem,
     enabled: data.enabled !== false,
