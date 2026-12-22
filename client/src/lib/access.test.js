@@ -45,7 +45,8 @@ test('an SWP sticker date is labeled File Date', () => {
   assert.equal(fieldLabel('swp', 'staff_id'), 'staff_id');
   assert.equal(fieldLabel('AccountsAP', 'swpd'), 'swpd');
   assert.equal(fieldLabel('Production_jobcard', 'part_description'), 'Description');
-  assert.equal(fieldLabel('Production_stock', 'part_description'), 'part_description');
+  assert.equal(fieldLabel('Production_stockcycle', 'part_description'), 'part_description');
+  assert.equal(fieldLabel('Production_stockupdate', 'part_description'), 'part_description');
   assert.equal(fieldLabel('AccountsAP', 'part_description'), 'part_description');
 });
 
@@ -143,8 +144,12 @@ test('a matched template shows every defined field when the sidecar omits one', 
     'HB TR ang 980 L'
   );
   assert.deepEqual(
-    reviewFormFields('Production_stock', [{ name: 'part_code', value: '4AHTRA0980L' }]).map((field) => field.name),
+    reviewFormFields('Production_stockcycle', [{ name: 'part_code', value: '4AHTRA0980L' }]).map((field) => field.name),
     ['part_code']
+  );
+  assert.deepEqual(
+    reviewFormFields('Production_stockupdate', [{ name: 'batch_no', value: '12345678' }]).map((field) => field.name),
+    ['batch_no']
   );
   assert.deepEqual(
     reviewFormFields('AccountsAP', [
@@ -161,24 +166,28 @@ test('a matched template shows every defined field when the sidecar omits one', 
     ['doc_id', 'DocName', 'part_code', 'EmployeeName', 'WorkArea']
   );
 
-  const stock = parseTemplate({
-    id: 'Production_stock',
+  const update = parseTemplate({
+    id: 'Production_stockupdate',
     fields: [{ name: 'batch_no', anchor: 'Batch No:', required: true }],
-    output: { rename: '{document_name}.pdf' },
+    output: { rename: '{yyyymmdd}-{batch_no}.pdf' },
+    filehold: {
+      metadataFields: [{ name: 'FileDate', value: '{file_date}' }]
+    }
+  });
+  assert.deepEqual(reviewTemplateFields(update).map((field) => field.name), ['batch_no']);
+
+  const cycle = parseTemplate({
+    id: 'Production_stockcycle',
+    fields: [{ name: 'part_code', anchor: 'Code:', required: true }],
+    output: { rename: '{yyyymmdd}-{part_code}.pdf' },
     filehold: {
       metadataFields: [
-        { name: 'Jobcard Number', value: '{job_number}' },
         { name: 'Part Code', value: '{part_code}' },
         { name: 'FileDate', value: '{file_date}' }
       ]
     }
   });
-  assert.deepEqual(reviewTemplateFields(stock).map((field) => field.name), [
-    'batch_no',
-    'document_name',
-    'job_number',
-    'part_code'
-  ]);
+  assert.deepEqual(reviewTemplateFields(cycle).map((field) => field.name), ['part_code']);
 
   const swpTemplate = parseTemplate({
     id: 'swp',

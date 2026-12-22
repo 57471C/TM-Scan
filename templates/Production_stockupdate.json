@@ -1,14 +1,10 @@
 {
-  "id": "Production_stock",
-  "name": "Stock Counts / Adjustments",
+  "id": "Production_stockupdate",
+  "name": "Stock Update List",
   "classification": {
-    "keywords": [
-      "Stock Update List",
-      "Stock Adjustment List",
-      "Stock Count Cycle Check",
-      "Batch No:"
-    ],
+    "keywords": ["Stock Update List"],
     "match": "any",
+    "position": "top",
     "priority": 1
   },
   "split": null,
@@ -32,14 +28,12 @@
     }
   ],
   "output": {
-    "rename": "{document_name}.pdf"
+    "rename": "{yyyymmdd}-{batch_no}.pdf"
   },
   "filehold": {
     "folderPath": "a Triple M/Scanned Files/StockCounts",
     "schemaName": "ScanProduction",
     "metadataFields": [
-      {"name": "Jobcard Number", "value": "{job_number}"},
-      {"name": "Part Code", "value": "{part_code}"},
       {"name": "FileDate", "value": "{file_date}"}
     ]
   }

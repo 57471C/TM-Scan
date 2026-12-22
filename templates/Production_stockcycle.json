@@ -1,0 +1,39 @@
+{
+  "id": "Production_stockcycle",
+  "name": "Stock Cycle Count",
+  "classification": {
+    "keywords": ["Stock Cycle Count"],
+    "match": "any",
+    "position": "top",
+    "priority": 1
+  },
+  "split": null,
+  "require_review": false,
+  "confidence_threshold": 0.5,
+  "paths": {
+    "intake": "/mnt/fh/InPut/Production",
+    "review": "/mnt/fh/InPut/Production/Review",
+    "exceptions": "/mnt/fh/InPut/Production/Exceptions",
+    "outbound": "/mnt/fh/OutPut/Production"
+  },
+  "fields": [
+    {
+      "name": "part_code",
+      "anchor": "Code:",
+      "extract": "alphanumeric",
+      "direction": "right",
+      "required": true
+    }
+  ],
+  "output": {
+    "rename": "{yyyymmdd}-{part_code}.pdf"
+  },
+  "filehold": {
+    "folderPath": "a Triple M/Scanned Files/StockCounts",
+    "schemaName": "ScanProduction",
+    "metadataFields": [
+      {"name": "Part Code", "value": "{part_code}"},
+      {"name": "FileDate", "value": "{file_date}"}
+    ]
+  }
+}

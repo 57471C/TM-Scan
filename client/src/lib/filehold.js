@@ -46,6 +46,7 @@ export function fileholdRequest(template, sidecar, now = new Date()) {
  * `{today}` is the UTC date as `dd/mm/yyyy`. `{dd-Mm-yyyy}` is the UTC date as `dd-MM-yyyy`.
  * `{ddmmyy}` is today's UTC date as six digits.
  * `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker.
+ * Stock Update List and Stock Cycle Count use today's UTC date for `{yyyymmdd}`.
  * FileHold reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
  * `{PDFfilename}` is left unchanged.
  * @param {string} value
@@ -58,6 +59,9 @@ export function expandOutputValue(value, sidecar, now = new Date()) {
   if (out.includes('{today}')) out = out.replaceAll('{today}', todayDdmmyyyy(now));
   if (out.includes('{dd-Mm-yyyy}')) out = out.replaceAll('{dd-Mm-yyyy}', todayDdMmYyyy(now));
   if (out.includes('{ddmmyy}')) out = out.replaceAll('{ddmmyy}', todayDdmmyy(now));
+  if (stockRenameUsesToday(sidecar) && out.includes('{yyyymmdd}')) {
+    out = out.replaceAll('{yyyymmdd}', todayYyyymmdd(now));
+  }
   out = replaceSwpTokens(out, sidecar);
   const fields = sidecar?.fields && typeof sidecar.fields === 'object' ? sidecar.fields : {};
   for (const [name, field] of Object.entries(fields)) {
@@ -124,6 +128,20 @@ function todayDdMmYyyy(now) {
   const month = String(now.getUTCMonth() + 1).padStart(2, '0');
   const year = String(now.getUTCFullYear());
   return `${day}-${month}-${year}`;
+}
+
+/** Today's UTC date as `yyyymmdd`. Stock renames use this. Other templates keep the sticker token. */
+function todayYyyymmdd(now) {
+  const day = String(now.getUTCDate()).padStart(2, '0');
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
+  const year = String(now.getUTCFullYear());
+  return `${year}${month}${day}`;
+}
+
+/** @param {any} sidecar */
+function stockRenameUsesToday(sidecar) {
+  const id = text(sidecar?.template_id) || text(sidecar?.id);
+  return id === 'Production_stockupdate' || id === 'Production_stockcycle';
 }
 
 /** @param {Date} now */
@@ -237,9 +255,22 @@ function plannedArchiveName(template, sidecar, now) {
   if (pattern.includes('{StaffID}') && !(fieldText(sidecar, 'StaffID') || fieldText(sidecar, 'staff_id'))) {
     return '';
   }
-  const name = expandOutputValue(pattern, sidecar, now);
+  const name = expandOutputValue(pattern, sidecarForRename(template, sidecar), now);
   if (!name || name === pattern || !usablePdfName(name)) return '';
   return name;
+}
+
+/**
+ * Stock renames read `{yyyymmdd}` from the template id when the sidecar has not stored one yet.
+ * @param {any} template
+ * @param {any} sidecar
+ */
+function sidecarForRename(template, sidecar) {
+  const id = text(template?.id);
+  if (id !== 'Production_stockupdate' && id !== 'Production_stockcycle') return sidecar;
+  const source = sidecar && typeof sidecar === 'object' ? sidecar : {};
+  if (text(source.template_id)) return source;
+  return { ...source, template_id: id };
 }
 
 /** @param {string} name */
@@ -290,16 +321,17 @@ function usableSchema(value) {
  * Template metadata fields only, in template order. A trailing space in a key is kept.
  * `{filename}` is the document name, which is the archive filename without its extension.
  * Employee Number is a JSON integer. Every other value stays a string.
- * Production templates send Jobcard Number and FileDate. A job card also sends
- * Part Code from the bolt-bag API; the upload is refused when that code is missing.
- * Stock omits Part Code when the page has none. Document Name and BatchNo are never sent.
+ * A job card sends Jobcard Number and FileDate, plus Part Code from the bolt-bag API.
+ * The upload is refused when that code is missing. Stock Update List sends FileDate only.
+ * Stock Cycle Count sends Part Code when it has a value, plus FileDate.
+ * Document Name, Jobcard Number, and BatchNo are not sent for either stock template.
  * @param {any} template
  * @param {any} sidecar
  * @param {Date} now
  * @param {string} documentName
  */
 function metadataJson(template, sidecar, now, documentName) {
-  if (isProductionTemplate(template)) return productionMetadata(sidecar, now);
+  if (isProductionTemplate(template)) return productionMetadata(template, sidecar, now);
   /** @type {Record<string, string | number>} */
   const pairs = {};
   const raw = template?.filehold?.metadataFields;
@@ -323,7 +355,7 @@ function metadataJson(template, sidecar, now, documentName) {
 
 function isProductionTemplate(template) {
   const id = text(template?.id);
-  return id === 'Production_jobcard' || id === 'Production_stock';
+  return id === 'Production_jobcard' || id === 'Production_stockupdate' || id === 'Production_stockcycle';
 }
 
 /** @param {any} sidecar @param {string} name */
@@ -335,12 +367,26 @@ function sidecarField(sidecar, name) {
 }
 
 /**
- * ScanProduction metadata. Stock omits an empty part code. A job card has already
- * been refused when its API part code is missing. Document Name and BatchNo are not sent.
+ * ScanProduction metadata. A job card has already been refused when its API part
+ * code is missing. Stock Update List sends FileDate only. Stock Cycle Count omits
+ * an empty part code. Document Name and BatchNo are not sent.
+ * @param {any} template
  * @param {any} sidecar
  * @param {Date} now
  */
-function productionMetadata(sidecar, now) {
+function productionMetadata(template, sidecar, now) {
+  const id = text(template?.id);
+  if (id === 'Production_stockupdate') {
+    return JSON.stringify({ FileDate: todayDdMmYyyy(now) });
+  }
+  if (id === 'Production_stockcycle') {
+    /** @type {Record<string, string>} */
+    const pairs = {};
+    const partCode = sidecarField(sidecar, 'part_code');
+    if (partCode) pairs['Part Code'] = partCode;
+    pairs.FileDate = todayDdMmYyyy(now);
+    return JSON.stringify(pairs);
+  }
   /** @type {Record<string, string>} */
   const pairs = { 'Jobcard Number': sidecarField(sidecar, 'job_number') };
   const partCode = sidecarField(sidecar, 'part_code');

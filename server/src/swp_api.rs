@@ -198,6 +198,72 @@ pub(crate) async fn enrich_production_sidecar(sidecar: &mut ReviewSidecar) {
     }
 }
 
+/// Description for a stock cycle count, from the same GetBoltBagParts lookup.
+///
+/// The request is the part code already read from the page. A failed lookup
+/// leaves `part_description` empty and does not clear `part_code` or change
+/// match status, so the document still processes.
+pub(crate) async fn enrich_stock_cycle_sidecar(sidecar: &mut ReviewSidecar) {
+    if sidecar.template_id.as_deref() != Some("Production_stockcycle") {
+        return;
+    }
+    let Some(part_code) =
+        sidecar_value(sidecar, "part_code").filter(|value| usable_part_code(value))
+    else {
+        template::apply_part_description(sidecar, None);
+        return;
+    };
+    template::apply_part_description(sidecar, None);
+    let Some(config) = load_config() else {
+        tracing::warn!("Stock cycle part lookup is not configured");
+        return;
+    };
+    if config.token.is_empty() {
+        tracing::warn!("Stock cycle part lookup is not configured");
+        return;
+    }
+    match post_lookup_text(
+        &config,
+        BOLT_BAG_ENDPOINT,
+        &serde_json::json!({ "PartCode": part_code }),
+    ) {
+        Ok(raw) => {
+            let snippet = response_snippet(&raw, &config.token);
+            tracing::info!("GetBoltBagParts response: {snippet}");
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(payload) => {
+                    if let Some(description) = stock_cycle_description(&payload, &part_code) {
+                        template::apply_part_description(sidecar, Some(&description));
+                    }
+                }
+                Err(_) => tracing::warn!("Stock cycle part lookup returned an unreadable response"),
+            }
+        }
+        Err(reason) => tracing::warn!("Stock cycle part lookup failed: {reason}"),
+    }
+}
+
+/// Description for a cycle-count part code. The job-card object key wins.
+/// A direct `des` or `Description` on the data object is used when the key is absent.
+pub(crate) fn stock_cycle_description(payload: &Value, part_code: &str) -> Option<String> {
+    if let Some(description) = description_for_part_code(payload, part_code) {
+        return Some(description);
+    }
+    let obj = payload.as_object()?;
+    if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        if !status.eq_ignore_ascii_case("ok") {
+            return None;
+        }
+    }
+    let data = obj.get("data").unwrap_or(payload);
+    value_description(data).or_else(|| {
+        data.as_object()?
+            .get("Description")
+            .and_then(Value::as_str)
+            .and_then(clean_api_text)
+    })
+}
+
 fn is_job_number(value: &str) -> bool {
     let text = value.trim();
     (6..=8).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
@@ -936,6 +1002,97 @@ mod tests {
         assert_eq!(parse_bolt_bag_part_code(&failed), None);
         let named = serde_json::json!({"status": "ok", "data": {"PartCode": "3LP1"}});
         assert_eq!(parse_bolt_bag_part_code(&named).as_deref(), Some("3LP1"));
+    }
+
+    #[test]
+    fn stock_cycle_description_uses_the_bolt_bag_des() {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "data": {
+                "4AHTRA0980L": { "des": "HB TR ang 980 L" }
+            }
+        });
+        assert_eq!(
+            stock_cycle_description(&payload, "4AHTRA0980L").as_deref(),
+            Some("HB TR ang 980 L")
+        );
+        let direct = serde_json::json!({
+            "status": "ok",
+            "data": { "des": "Cycle widget" }
+        });
+        assert_eq!(
+            stock_cycle_description(&direct, "4AHTRA0980L").as_deref(),
+            Some("Cycle widget")
+        );
+        let named = serde_json::json!({
+            "status": "ok",
+            "data": { "Description": "Named widget" }
+        });
+        assert_eq!(
+            stock_cycle_description(&named, "4AHTRA0980L").as_deref(),
+            Some("Named widget")
+        );
+        let failed = serde_json::json!({"status": "error", "data": {"des": "nope"}});
+        assert_eq!(stock_cycle_description(&failed, "4AHTRA0980L"), None);
+        assert_eq!(stock_cycle_description(&payload, "OTHER"), None);
+    }
+
+    fn cycle_sidecar(part_code: &str) -> ReviewSidecar {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert(
+            "part_code".to_string(),
+            crate::template::ExtractedField {
+                value: Some(part_code.to_string()),
+                confidence: 1.0,
+            },
+        );
+        fields.insert(
+            "part_description".to_string(),
+            crate::template::ExtractedField {
+                value: Some("stale".to_string()),
+                confidence: 1.0,
+            },
+        );
+        ReviewSidecar {
+            template_id: Some("Production_stockcycle".into()),
+            status: "matched".into(),
+            ocr_preview: String::new(),
+            fields,
+            overall_confidence: 1.0,
+            source_file: "cycle.pdf".into(),
+            processed_at: String::new(),
+            extraction_method: "text-layer".into(),
+            ocr_boxes: vec![],
+            filehold_error: None,
+            filehold_sent: false,
+            filehold_attempts: 0,
+            filehold_next_retry_at: None,
+            filehold_failed: false,
+            archived_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stock_cycle_lookup_skips_other_templates_and_an_unusable_code() {
+        let mut job = cycle_sidecar("4AHTRA0980L");
+        job.template_id = Some("Production_jobcard".into());
+        enrich_stock_cycle_sidecar(&mut job).await;
+        assert_eq!(
+            job.fields["part_description"].value.as_deref(),
+            Some("stale")
+        );
+        assert_eq!(
+            job.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980L")
+        );
+        assert_eq!(job.status, "matched");
+
+        let mut short = cycle_sidecar("AB");
+        enrich_stock_cycle_sidecar(&mut short).await;
+        assert!(short.fields.get("part_description").is_none());
+        assert_eq!(short.fields["part_code"].value.as_deref(), Some("AB"));
+        assert_eq!(short.status, "matched");
+        assert!((short.overall_confidence - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]

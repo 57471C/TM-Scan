@@ -287,7 +287,7 @@ impl ReviewSidecar {
                     .unwrap_or(true)
         });
         let overall_confidence = average_confidence(&fields);
-        let mut sidecar = Self {
+        let sidecar = Self {
             template_id: Some(template.id.clone()),
             status: if incomplete {
                 "matched_incomplete"
@@ -309,9 +309,6 @@ impl ReviewSidecar {
             filehold_failed: false,
             archived_at: None,
         };
-        if template.id == "Production_stock" {
-            apply_stock_document(&mut sidecar, text);
-        }
         sidecar
     }
 }
@@ -437,8 +434,8 @@ fn today_ddmmyyyy() -> String {
     format!("{day:02}/{month:02}/{year:04}")
 }
 
-/// Today's UTC date as `yyyymmdd`. Stock document names use this.
-/// `{yyyymmdd}` in a template string is still the SWP sticker date.
+/// Today's UTC date as `yyyymmdd`. Stock Update List and Stock Cycle Count renames use this.
+/// `{yyyymmdd}` on every other template is still the SWP sticker date.
 fn today_yyyymmdd() -> String {
     let (year, month, day) = today_parts();
     format!("{year:04}{month:02}{day:02}")
@@ -513,8 +510,36 @@ fn extract_from_anchor(
         "label_vendor" => extract_label_vendor(text, after, boxes),
         "label_order" => extract_label_order(text, after, boxes),
         "next_line" => extract_next_line(text, after),
+        "alphanumeric" => extract_alphanumeric_token(text, anchor),
         _ => extract_rest_of_line(text, after),
     }
+}
+
+/// The next letter, digit, hyphen, or underscore token after a whole-word anchor.
+/// `Code:` does not match the end of `Barcode:`.
+fn extract_alphanumeric_token(text: &str, anchor: &str) -> String {
+    let Some(after) = find_anchor_end_at_boundary(text, anchor) else {
+        return String::new();
+    };
+    let rest = text[after..].trim_start_matches(|ch: char| {
+        ch.is_whitespace() || (ch.is_ascii_punctuation() && ch != '-' && ch != '_')
+    });
+    let token: String = rest.chars().take_while(|ch| is_part_char(*ch)).collect();
+    if token.is_empty() || token.chars().count() > 40 {
+        return String::new();
+    }
+    if token.chars().any(|ch| ch.is_ascii_alphanumeric()) {
+        token
+    } else {
+        String::new()
+    }
+}
+
+fn stock_rename_uses_today(sidecar: &ReviewSidecar) -> bool {
+    matches!(
+        sidecar.template_id.as_deref(),
+        Some("Production_stockupdate") | Some("Production_stockcycle")
+    )
 }
 
 fn noted_value(value: String) -> ExtractedField {
@@ -788,6 +813,7 @@ pub fn routes_to_processed(template: &Template, sidecar: &ReviewSidecar) -> bool
 /// `{dd-Mm-yyyy}` is today's UTC date as `dd-MM-yyyy`. AccountsAP FileDate uses it.
 /// `{ddmmyy}` is today's UTC date as six digits. The training plan rename uses it.
 /// `{yyyymmdd}`, `{yyyy-mm-dd}`, `{ddmmyyyy}`, `{dd/mm/yyyy}`, and `{dd-mm-yyyy}` come from the SWP sticker (`swpd`).
+/// Stock Update List and Stock Cycle Count use today's UTC date for `{yyyymmdd}`.
 /// FileHold's date import reads a dashed day-month string as month-day, so SWP FileDate uses `{yyyy-mm-dd}`.
 pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> String {
     let saved_pdf = "\u{1}PDFfilename\u{1}";
@@ -803,6 +829,9 @@ pub(crate) fn expand_output_value(value: &str, sidecar: &ReviewSidecar) -> Strin
     }
     if out.contains("{ddmmyy}") {
         out = out.replace("{ddmmyy}", &today_ddmmyy());
+    }
+    if stock_rename_uses_today(sidecar) && out.contains("{yyyymmdd}") {
+        out = out.replace("{yyyymmdd}", &today_yyyymmdd());
     }
     replace_swp_output_tokens(&mut out, sidecar);
     for (name, field) in &sidecar.fields {
@@ -998,8 +1027,9 @@ pub(crate) struct FileHoldParts {
 
 /// Expanded FileHold form values. `metadata` is only the template's
 /// metadata fields, in that order, and is omitted when the list is empty.
-/// Production templates do not use that list. They send Jobcard Number and
-/// FileDate, plus Part Code only when a part code was extracted.
+/// A job card sends Jobcard Number and FileDate, plus Part Code when it has a
+/// value. Stock Update List sends FileDate only. Stock Cycle Count sends Part
+/// Code when it has a value, plus FileDate.
 pub(crate) fn prepare_filehold(
     template: &Template,
     sidecar: &ReviewSidecar,
@@ -1171,13 +1201,41 @@ fn employee_number(value: &str) -> Option<u64> {
 }
 
 fn is_production_template(template: &Template) -> bool {
-    template.id == "Production_jobcard" || template.id == "Production_stock"
+    matches!(
+        template.id.as_str(),
+        "Production_jobcard" | "Production_stockupdate" | "Production_stockcycle"
+    )
 }
 
 /// ScanProduction accepts Jobcard Number and FileDate, and Part Code when it
 /// has a value. Document Name is not on the schema. BatchNo must be a number,
 /// and an empty or unreplaced Part Code is rejected, so those are left out.
-fn production_metadata_pairs(sidecar: &ReviewSidecar) -> Vec<(String, MetaJsonValue)> {
+/// Stock Update List sends FileDate only. Stock Cycle Count sends Part Code
+/// when it has a value, plus FileDate, and never a job card number.
+fn production_metadata_pairs(
+    template: &Template,
+    sidecar: &ReviewSidecar,
+) -> Vec<(String, MetaJsonValue)> {
+    if template.id == "Production_stockupdate" {
+        return vec![(
+            "FileDate".to_string(),
+            MetaJsonValue::Text(today_dd_mm_yyyy()),
+        )];
+    }
+    if template.id == "Production_stockcycle" {
+        let mut pairs = Vec::new();
+        if let Some(part_code) = field_text(sidecar, "part_code") {
+            pairs.push((
+                "Part Code".to_string(),
+                MetaJsonValue::Text(part_code.to_string()),
+            ));
+        }
+        pairs.push((
+            "FileDate".to_string(),
+            MetaJsonValue::Text(today_dd_mm_yyyy()),
+        ));
+        return pairs;
+    }
     let mut pairs = vec![(
         "Jobcard Number".to_string(),
         MetaJsonValue::Text(field_text(sidecar, "job_number").unwrap_or("").to_string()),
@@ -1201,7 +1259,7 @@ fn metadata_json(
     document_name: &str,
 ) -> Option<String> {
     if is_production_template(template) {
-        return encode_metadata(&production_metadata_pairs(sidecar));
+        return encode_metadata(&production_metadata_pairs(template, sidecar));
     }
     let mut pairs: Vec<(String, MetaJsonValue)> = Vec::new();
     let mut seen: BTreeMap<String, ()> = BTreeMap::new();
@@ -1273,102 +1331,8 @@ pub(crate) fn apply_swp_lookup(
     sidecar.overall_confidence = confidence;
 }
 
-/// Stock part code and document name are read from the page. They are notes:
-/// an empty part code must not drop confidence below the auto-process threshold.
-/// `{yyyymmdd}` here is today's UTC date, not the SWP sticker token.
-fn apply_stock_document(sidecar: &mut ReviewSidecar, text: &str) {
-    let status = sidecar.status.clone();
-    let confidence = sidecar.overall_confidence;
-    let part_code = extract_stock_part_code(text);
-    let batch_no = field_text(sidecar, "batch_no").map(str::to_string);
-    let part_present = part_code.is_some();
-    sidecar.fields.insert(
-        "part_code".to_string(),
-        ExtractedField {
-            value: part_code.clone(),
-            confidence: if part_present { 1.0 } else { 0.0 },
-        },
-    );
-    let suffix = part_code.or(batch_no);
-    if let Some(suffix) = suffix.filter(|value| !value.is_empty()) {
-        sidecar.fields.insert(
-            "document_name".to_string(),
-            ExtractedField {
-                value: Some(format!("{}{suffix}", today_yyyymmdd())),
-                confidence: 1.0,
-            },
-        );
-    }
-    sidecar.status = status;
-    sidecar.overall_confidence = confidence;
-}
-
-/// A part code on a stock page. A labelled code wins. Otherwise the first
-/// digit-led token that also contains a letter. The batch number is digits only.
-fn extract_stock_part_code(text: &str) -> Option<String> {
-    for anchor in ["Part Code", "Part Number", "Part No", "Part:"] {
-        if let Some(end) = find_anchor_end(text, anchor) {
-            if let Some(code) = next_stock_part_token(&text[end..]) {
-                return Some(code);
-            }
-        }
-    }
-    text.split_whitespace().find_map(stock_part_token)
-}
-
-fn next_stock_part_token(text: &str) -> Option<String> {
-    let rest = text.trim_start_matches(|ch: char| {
-        ch.is_whitespace() || (ch.is_ascii_punctuation() && ch != '-' && ch != '_')
-    });
-    rest.split_whitespace().next().and_then(stock_part_token)
-}
-
-fn stock_part_token(raw: &str) -> Option<String> {
-    let token = raw.trim_matches(|ch: char| !is_part_char(ch));
-    if is_stock_part_code(token) {
-        Some(token.to_string())
-    } else {
-        None
-    }
-}
-
 fn is_part_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
-}
-
-fn is_stock_part_code(token: &str) -> bool {
-    let chars: Vec<char> = token.chars().collect();
-    if !(2..=40).contains(&chars.len()) {
-        return false;
-    }
-    if !chars[0].is_ascii_digit() {
-        return false;
-    }
-    if !chars.iter().copied().any(|ch| ch.is_ascii_alphabetic()) {
-        return false;
-    }
-    if !chars.iter().copied().all(is_part_char) {
-        return false;
-    }
-    !is_quantity_or_ordinal(token)
-}
-
-fn is_quantity_or_ordinal(token: &str) -> bool {
-    let split = token
-        .bytes()
-        .position(|byte| !byte.is_ascii_digit())
-        .unwrap_or(token.len());
-    if split == 0 || split == token.len() {
-        return false;
-    }
-    let suffix = &token[split..];
-    if !suffix.chars().all(|ch| ch.is_ascii_alphabetic()) {
-        return false;
-    }
-    matches!(
-        suffix.to_ascii_lowercase().as_str(),
-        "pc" | "pcs" | "kg" | "ea" | "mm" | "m" | "g" | "box" | "qty" | "st" | "nd" | "rd" | "th"
-    )
 }
 
 /// Part description from GetBoltBagParts. It is a note: status and confidence stay put.
@@ -1448,6 +1412,15 @@ fn field_is_missing(field: &ExtractedField) -> bool {
 }
 
 fn find_anchor_end(text: &str, anchor: &str) -> Option<usize> {
+    find_anchor_end_inner(text, anchor, false)
+}
+
+/// Like `find_anchor_end`, but the anchor must start at a non-letter boundary.
+fn find_anchor_end_at_boundary(text: &str, anchor: &str) -> Option<usize> {
+    find_anchor_end_inner(text, anchor, true)
+}
+
+fn find_anchor_end_inner(text: &str, anchor: &str, word_start: bool) -> Option<usize> {
     let swpd = is_swpd_anchor(anchor);
     let pattern = if swpd {
         // The template anchor is "SWPD:". The colon is optional on the page.
@@ -1461,6 +1434,9 @@ fn find_anchor_end(text: &str, anchor: &str) -> Option<usize> {
     let doc_id = is_doc_id_anchor(anchor);
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     (0..chars.len()).find_map(|start| {
+        if word_start && start > 0 && chars[start - 1].1.is_ascii_alphanumeric() {
+            return None;
+        }
         let end = match_anchor_at(&chars, start, &pattern, doc_id)?;
         if swpd && !swpd_ends_at_boundary(text, end) {
             return None;
@@ -3924,7 +3900,7 @@ mod tests {
     #[test]
     fn job_card_labels_match_forms_and_glued_drawings() {
         let template = load_repo_template("Production_jobcard.json");
-        let stock = load_repo_template("Production_stock.json");
+        let stock = load_repo_template("Production_stockupdate.json");
         for text in [
             "Job Number 17975654",
             "JobNo 1234567",
@@ -4059,7 +4035,7 @@ mod tests {
     #[test]
     fn eight_digit_barcode_classifies_a_job_card_before_keywords() {
         let job = load_repo_template("Production_jobcard.json");
-        let stock = load_repo_template("Production_stock.json");
+        let stock = load_repo_template("Production_stockupdate.json");
         let templates = [stock.clone(), job.clone()];
         let hit =
             classify_jobcard_barcode(&templates, &["JobCard".into(), " 17975654 ".into()]).unwrap();
@@ -4090,7 +4066,7 @@ mod tests {
     #[test]
     fn job_card_barcode_is_the_primary_job_number() {
         let template = load_repo_template("Production_jobcard.json");
-        let stock = load_repo_template("Production_stock.json");
+        let stock = load_repo_template("Production_stockupdate.json");
         assert!(wants_bottom_right_barcode(&template));
         assert!(!wants_bottom_right_barcode(&stock));
         let job = template
@@ -4192,7 +4168,7 @@ mod tests {
     #[test]
     fn rotated_title_block_classifies_a_job_card() {
         let job = load_repo_template("Production_jobcard.json");
-        let stock = load_repo_template("Production_stock.json");
+        let stock = load_repo_template("Production_stockupdate.json");
         let templates = [stock.clone(), job.clone()];
 
         let labeled = classify_jobcard_rotated(&templates, "Job Number 17997682").unwrap();
@@ -4333,7 +4309,7 @@ mod tests {
             Some("17975654")
         );
 
-        let stock = load_repo_template("Production_stock.json");
+        let stock = load_repo_template("Production_stockupdate.json");
         let mut stock_side = ReviewSidecar::from_template(
             &stock,
             "Batch No: 12345678",
@@ -4358,24 +4334,64 @@ mod tests {
     }
 
     #[test]
-    fn production_stock_matches_before_a_job_card_without_a_csv() {
-        let stock = load_repo_template("Production_stock.json");
+    fn stock_update_and_cycle_count_replace_the_combined_stock_template() {
+        let update = load_repo_template("Production_stockupdate.json");
+        let cycle = load_repo_template("Production_stockcycle.json");
         let job = load_repo_template("Production_jobcard.json");
-        assert_eq!(stock.id, "Production_stock");
-        assert_eq!(stock.name, "Stock Counts / Adjustments");
-        assert!(!stock.require_review);
-        assert!(stock.split.is_none());
-        assert_eq!(stock.classification.priority, 1);
-        assert!(stock.classification.match_mode.as_deref() == Some("any"));
-        assert!(stock.output.csv.is_none());
+        assert_eq!(update.id, "Production_stockupdate");
+        assert_eq!(update.name, "Stock Update List");
+        assert_eq!(cycle.id, "Production_stockcycle");
+        assert_eq!(cycle.name, "Stock Cycle Count");
+        assert!(!update.require_review);
+        assert!(!cycle.require_review);
+        assert!(update.split.is_none());
+        assert!(cycle.split.is_none());
+        assert_eq!(update.classification.priority, 1);
+        assert_eq!(cycle.classification.priority, 1);
+        assert_eq!(update.classification.position.as_deref(), Some("top"));
+        assert_eq!(cycle.classification.position.as_deref(), Some("top"));
+        assert!(update.classification.match_mode.as_deref() == Some("any"));
+        assert!(cycle.classification.match_mode.as_deref() == Some("any"));
+        assert!(update.output.csv.is_none());
+        assert!(cycle.output.csv.is_none());
         assert_eq!(
-            stock.filehold.folder_path,
+            update.output.rename.as_deref(),
+            Some("{yyyymmdd}-{batch_no}.pdf")
+        );
+        assert_eq!(
+            cycle.output.rename.as_deref(),
+            Some("{yyyymmdd}-{part_code}.pdf")
+        );
+        assert_eq!(
+            update.filehold.folder_path,
             "a Triple M/Scanned Files/StockCounts"
         );
-        assert_eq!(stock.filehold.schema_name, "ScanProduction");
+        assert_eq!(update.filehold.folder_path, cycle.filehold.folder_path);
+        assert_eq!(update.filehold.schema_name, "ScanProduction");
+        assert_eq!(update.filehold.schema_name, cycle.filehold.schema_name);
         assert_eq!(
-            stock.paths.as_ref().unwrap().intake,
+            update.paths.as_ref().unwrap().intake,
             job.paths.as_ref().unwrap().intake
+        );
+        assert_eq!(
+            cycle.paths.as_ref().unwrap().outbound,
+            job.paths.as_ref().unwrap().outbound
+        );
+        assert_eq!(
+            update
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["batch_no"]
+        );
+        assert_eq!(
+            cycle
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["part_code"]
         );
 
         let loaded = load_templates(
@@ -4384,16 +4400,25 @@ mod tests {
                 .as_path(),
         )
         .unwrap();
-        let stock_index = loaded
+        assert!(loaded
             .iter()
-            .position(|template| template.id == "Production_stock")
-            .unwrap();
+            .all(|template| template.id != "Production_stock"));
         let job_index = loaded
             .iter()
             .position(|template| template.id == "Production_jobcard")
             .unwrap();
-        assert!(job_index < stock_index);
+        let cycle_index = loaded
+            .iter()
+            .position(|template| template.id == "Production_stockcycle")
+            .unwrap();
+        let update_index = loaded
+            .iter()
+            .position(|template| template.id == "Production_stockupdate")
+            .unwrap();
+        assert!(job_index < cycle_index);
+        assert!(cycle_index < update_index);
 
+        let templates = [job.clone(), cycle.clone(), update.clone()];
         let mixed = "\
 Stock Update List
 Job Number 17975654
@@ -4402,113 +4427,216 @@ Batch No: 12345678
 Part Code: 4AHTRA0980L
 ";
         assert_eq!(
-            classify(&[job.clone(), stock.clone()], mixed, &[])
-                .unwrap()
-                .template
-                .id,
-            "Production_stock"
+            classify(&templates, mixed, &[]).unwrap().template.id,
+            "Production_stockupdate"
         );
         assert_eq!(
-            classify(&[stock.clone(), job.clone()], "Job Number 17975654", &[])
+            classify(&templates, "Job Number 17975654", &[])
                 .unwrap()
                 .template
                 .id,
             "Production_jobcard"
         );
+        assert_eq!(
+            classify(&templates, "Stock Cycle Count\nCode: 4AHTRA0980L", &[])
+                .unwrap()
+                .template
+                .id,
+            "Production_stockcycle"
+        );
         for label in [
-            "Stock Update List",
             "Stock Adjustment List",
             "Stock Count Cycle Check",
             "Batch No:",
+            "Code:",
+            "Safe Work Procedure",
         ] {
-            assert_eq!(
-                classify(&[job.clone(), stock.clone()], label, &[])
-                    .unwrap()
-                    .template
-                    .id,
-                "Production_stock",
+            assert!(
+                classify(&[update.clone(), cycle.clone()], label, &[]).is_none(),
                 "{label}"
             );
         }
-        assert!(classify(&[stock.clone()], "Safe Work Procedure", &[]).is_none());
+        let buried = format!(
+            "{}Stock Update List\nBatch No: 12345678\n",
+            "line\n".repeat(20)
+        );
+        assert!(classify(&[update.clone()], &buried, &[]).is_none());
 
         let sidecar =
-            ReviewSidecar::from_template(&stock, mixed, String::new(), "1.pdf", "ocr", vec![]);
+            ReviewSidecar::from_template(&update, mixed, String::new(), "1.pdf", "ocr", vec![]);
         assert_eq!(
             sidecar.fields["batch_no"].value.as_deref(),
             Some("12345678")
         );
-        assert_eq!(
-            sidecar.fields["part_code"].value.as_deref(),
-            Some("4AHTRA0980L")
-        );
+        assert!(sidecar.fields.get("part_code").is_none());
+        assert!(sidecar.fields.get("job_number").is_none());
+        assert!(sidecar.fields.get("document_name").is_none());
         assert_eq!(sidecar.status, "matched");
         assert!((sidecar.overall_confidence - 1.0).abs() < f64::EPSILON);
-        assert!(routes_to_processed(&stock, &sidecar));
-        let document_name = format!("{}4AHTRA0980L", today_yyyymmdd());
+        assert!(routes_to_processed(&update, &sidecar));
+        let update_name = format!("{}-12345678", today_yyyymmdd());
         assert_eq!(
-            sidecar.fields["document_name"].value.as_deref(),
-            Some(document_name.as_str())
+            planned_archive_name(&update, &sidecar).as_deref(),
+            Some(format!("{update_name}.pdf").as_str())
         );
-        assert_eq!(
-            planned_archive_name(&stock, &sidecar).as_deref(),
-            Some(format!("{document_name}.pdf").as_str())
-        );
-        let parts = prepare_filehold(&stock, &sidecar).unwrap();
-        assert_eq!(parts.document_name, document_name);
-        assert_eq!(parts.archive_name, format!("{document_name}.pdf"));
-        let metadata = parts.metadata.unwrap();
+        let parts = prepare_filehold(&update, &sidecar).unwrap();
+        assert_eq!(parts.document_name, update_name);
+        assert_eq!(parts.archive_name, format!("{update_name}.pdf"));
+        assert_eq!(parts.folder_path, "a Triple M/Scanned Files/StockCounts");
+        assert_eq!(parts.schema_name, "ScanProduction");
         let file_date = today_dd_mm_yyyy();
         assert_eq!(
-            metadata,
-            format!(
-                r#"{{"Jobcard Number":"","Part Code":"4AHTRA0980L","FileDate":"{file_date}"}}"#
-            )
+            parts.metadata.as_deref(),
+            Some(format!(r#"{{"FileDate":"{file_date}"}}"#).as_str())
         );
+        assert!(render_output_csv(&update, &sidecar, "ignored.pdf").is_none());
 
-        assert!(render_output_csv(&stock, &sidecar, "ignored.pdf").is_none());
-
-        let batch_only = "Batch No: 654321";
-        let batch_sidecar =
-            ReviewSidecar::from_template(&stock, batch_only, String::new(), "2.pdf", "ocr", vec![]);
-        assert_eq!(batch_sidecar.fields["part_code"].value, None);
-        let batch_meta = prepare_filehold(&stock, &batch_sidecar)
-            .unwrap()
-            .metadata
-            .unwrap();
+        let mut stickered =
+            ReviewSidecar::from_template(&update, mixed, String::new(), "1.pdf", "ocr", vec![]);
+        stickered.fields.insert(
+            "swpd".into(),
+            ExtractedField {
+                value: Some("19990131".into()),
+                confidence: 1.0,
+            },
+        );
         assert_eq!(
-            batch_meta,
-            format!(
-                r#"{{"Jobcard Number":"","FileDate":"{}"}}"#,
-                today_dd_mm_yyyy()
-            )
+            planned_archive_name(&update, &stickered).as_deref(),
+            Some(format!("{update_name}.pdf").as_str())
         );
-        assert!(!batch_meta.contains("Part Code"));
-        assert!(!batch_meta.contains("BatchNo"));
-        assert!(!batch_meta.contains("Document Name"));
+
+        let batch_only = "Stock Update List\nBatch No: 654321";
+        let batch_sidecar = ReviewSidecar::from_template(
+            &update,
+            batch_only,
+            String::new(),
+            "2.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(batch_sidecar.fields.get("part_code").is_none());
+        assert!(batch_sidecar.fields.get("job_number").is_none());
+        let batch_parts = prepare_filehold(&update, &batch_sidecar).unwrap();
+        assert_eq!(
+            batch_parts.metadata.as_deref(),
+            Some(format!(r#"{{"FileDate":"{file_date}"}}"#).as_str())
+        );
+        assert_eq!(
+            batch_parts.archive_name,
+            format!("{}-654321.pdf", today_yyyymmdd())
+        );
+        assert!(!batch_parts.metadata.unwrap().contains("Jobcard Number"));
+        assert!(!batch_parts.document_name.contains("BatchNo"));
         assert_eq!(batch_sidecar.status, "matched");
-        assert!(routes_to_processed(&stock, &batch_sidecar));
-        assert_eq!(
-            batch_sidecar.fields["document_name"].value.as_deref(),
-            Some(format!("{}654321", today_yyyymmdd()).as_str())
-        );
-        assert!(render_output_csv(&stock, &batch_sidecar, "ignored.pdf").is_none());
+        assert!(routes_to_processed(&update, &batch_sidecar));
 
-        let noisy = "Batch No: 12345678\n350pcs 1st 10th\nBAYFORD-500560\n4AHTRA0980L";
-        let noisy_sidecar =
-            ReviewSidecar::from_template(&stock, noisy, String::new(), "3.pdf", "ocr", vec![]);
+        for text in [
+            "Stock Update List\nBatch No: 12345",
+            "Stock Update List\nBatch No: 123456789",
+        ] {
+            let sidecar =
+                ReviewSidecar::from_template(&update, text, String::new(), "4.pdf", "ocr", vec![]);
+            assert!(sidecar.fields["batch_no"].value.is_none(), "{text}");
+            assert!(sidecar.fields.get("part_code").is_none(), "{text}");
+            assert!(sidecar.fields.get("job_number").is_none(), "{text}");
+            assert_eq!(sidecar.status, "matched_incomplete");
+            assert!(!routes_to_processed(&update, &sidecar));
+        }
+
+        let cycle_text = "\
+Stock Cycle Count
+Code: 4AHTRA0980L
+Job Number 17975654
+Batch No: 12345678
+";
+        let cycle_sidecar = ReviewSidecar::from_template(
+            &cycle,
+            cycle_text,
+            String::new(),
+            "cycle.pdf",
+            "ocr",
+            vec![],
+        );
         assert_eq!(
-            noisy_sidecar.fields["part_code"].value.as_deref(),
+            cycle_sidecar.fields["part_code"].value.as_deref(),
             Some("4AHTRA0980L")
         );
+        assert!(cycle_sidecar.fields.get("batch_no").is_none());
+        assert!(cycle_sidecar.fields.get("job_number").is_none());
+        assert_eq!(cycle_sidecar.status, "matched");
+        assert!(routes_to_processed(&cycle, &cycle_sidecar));
+        let cycle_name = format!("{}-4AHTRA0980L", today_yyyymmdd());
+        let cycle_parts = prepare_filehold(&cycle, &cycle_sidecar).unwrap();
+        assert_eq!(cycle_parts.archive_name, format!("{cycle_name}.pdf"));
+        assert_eq!(
+            cycle_parts.metadata.as_deref(),
+            Some(format!(r#"{{"Part Code":"4AHTRA0980L","FileDate":"{file_date}"}}"#).as_str())
+        );
+        let cycle_meta = cycle_parts.metadata.unwrap();
+        assert!(!cycle_meta.contains("Jobcard Number"));
+        assert!(!cycle_meta.contains("BatchNo"));
 
-        for text in ["Batch No: 12345", "Batch No: 123456789"] {
-            let sidecar =
-                ReviewSidecar::from_template(&stock, text, String::new(), "4.pdf", "ocr", vec![]);
-            assert!(sidecar.fields["batch_no"].value.is_none(), "{text}");
-            assert_eq!(sidecar.status, "matched_incomplete");
-            assert!(!routes_to_processed(&stock, &sidecar));
-            assert!(planned_archive_name(&stock, &sidecar).is_none());
-        }
+        let hyphen = ReviewSidecar::from_template(
+            &cycle,
+            "Stock Cycle Count\nCode: ABC-12 leftover",
+            String::new(),
+            "hyphen.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(hyphen.fields["part_code"].value.as_deref(), Some("ABC-12"));
+
+        let labelled = ReviewSidecar::from_template(
+            &cycle,
+            "Stock Cycle Count\nPart Code: 4AHTRA0980R",
+            String::new(),
+            "labelled.pdf",
+            "ocr",
+            vec![],
+        );
+        assert_eq!(
+            labelled.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980R")
+        );
+
+        let barcode = ReviewSidecar::from_template(
+            &cycle,
+            "Stock Cycle Count\nBarcode: 4AHTRA0980L",
+            String::new(),
+            "barcode.pdf",
+            "ocr",
+            vec![],
+        );
+        assert!(barcode.fields["part_code"].value.is_none());
+        assert_eq!(barcode.status, "matched_incomplete");
+        assert!(!routes_to_processed(&cycle, &barcode));
+
+        let mut described = ReviewSidecar::from_template(
+            &cycle,
+            cycle_text,
+            String::new(),
+            "cycle.pdf",
+            "ocr",
+            vec![],
+        );
+        apply_part_description(&mut described, Some("HB TR ang 980 L"));
+        assert_eq!(described.status, "matched");
+        assert_eq!(
+            described.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980L")
+        );
+        assert_eq!(
+            described.fields["part_description"].value.as_deref(),
+            Some("HB TR ang 980 L")
+        );
+        assert!(routes_to_processed(&cycle, &described));
+        apply_part_description(&mut described, None);
+        assert!(described.fields.get("part_description").is_none());
+        assert_eq!(
+            described.fields["part_code"].value.as_deref(),
+            Some("4AHTRA0980L")
+        );
+        assert_eq!(described.status, "matched");
+        assert!(routes_to_processed(&cycle, &described));
     }
 }

@@ -254,25 +254,70 @@ test('production metadata omits Document Name, BatchNo, and an empty part code',
     coded.metadata,
     '{"Jobcard Number":"17975654","Part Code":"4AHTRA0980L","FileDate":"16-12-2026"}'
   );
-  const stock = fileholdRequest(
+  const update = fileholdRequest(
     {
-      id: 'Production_stock',
-      output: { rename: '{document_name}.pdf' },
+      id: 'Production_stockupdate',
+      output: { rename: '{yyyymmdd}-{batch_no}.pdf' },
       filehold: {
         folderPath: 'a Triple M/Scanned Files/StockCounts',
         schemaName: 'ScanProduction',
         metadataFields: [
-          { name: 'Document Name', value: '{document_name}' },
+          { name: 'Jobcard Number', value: '{job_number}' },
+          { name: 'Part Code', value: '{part_code}' },
           { name: 'BatchNo', value: '{batch_no}' },
-          { name: 'Part Code', value: '{part_code}' }
+          { name: 'FileDate', value: '{file_date}' }
         ]
       }
     },
-    sidecar({ document_name: '202612164AHTRA0980L', batch_no: '12345678', part_code: '   ' }),
+    sidecar({ batch_no: '12345678', job_number: '17975654', part_code: '4AHTRA0980L', swpd: '19990131' }),
     now
   );
-  assert.equal(stock.documentName, '202612164AHTRA0980L');
-  assert.equal(stock.metadata, '{"Jobcard Number":"","FileDate":"16-12-2026"}');
+  assert.equal(update.ok, true);
+  assert.equal(update.documentName, '20261216-12345678');
+  assert.equal(update.archiveName, '20261216-12345678.pdf');
+  assert.equal(update.metadata, '{"FileDate":"16-12-2026"}');
+  assert.equal(update.metadata.includes('Jobcard Number'), false);
+  assert.equal(update.metadata.includes('Part Code'), false);
+  assert.equal(update.metadata.includes('BatchNo'), false);
+
+  const cycle = fileholdRequest(
+    {
+      id: 'Production_stockcycle',
+      output: { rename: '{yyyymmdd}-{part_code}.pdf' },
+      filehold: {
+        folderPath: 'a Triple M/Scanned Files/StockCounts',
+        schemaName: 'ScanProduction',
+        metadataFields: [
+          { name: 'Jobcard Number', value: '{job_number}' },
+          { name: 'BatchNo', value: '{batch_no}' },
+          { name: 'Part Code', value: '{part_code}' },
+          { name: 'FileDate', value: '{file_date}' }
+        ]
+      }
+    },
+    sidecar({ part_code: '4AHTRA0980L', batch_no: '12345678', swpd: '19990131' }),
+    now
+  );
+  assert.equal(cycle.documentName, '20261216-4AHTRA0980L');
+  assert.equal(cycle.metadata, '{"Part Code":"4AHTRA0980L","FileDate":"16-12-2026"}');
+  assert.equal(cycle.metadata.includes('Jobcard Number'), false);
+  assert.equal(cycle.metadata.includes('BatchNo'), false);
+
+  const blankCycle = fileholdRequest(
+    {
+      id: 'Production_stockcycle',
+      output: { rename: '{part_code}.pdf' },
+      filehold: {
+        folderPath: 'a Triple M/Scanned Files/StockCounts',
+        schemaName: 'ScanProduction',
+        metadataFields: [{ name: 'Part Code', value: '{part_code}' }]
+      }
+    },
+    sidecar({ part_code: '   ' }),
+    now
+  );
+  assert.equal(blankCycle.ok, false);
+  assert.equal(blankCycle.metadata, undefined);
 });
 
 test('a typed part code clears the stale part-code banner', () => {
