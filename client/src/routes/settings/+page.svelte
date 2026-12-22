@@ -1,5 +1,7 @@
 <script>
   import { enhance } from '$app/forms';
+  import { invalidateAll } from '$app/navigation';
+  import { adminButtonEnabled, adminButtonTitle, rustServerState, viteClientState } from '$lib/serverStatus.js';
 
   /** @type {import('./$types').PageData} */
   export let data;
@@ -56,6 +58,14 @@
   $: fileholdApi =
     form?.action === 'saveFileHoldApi' && form.ok === true ? form.enabled === true : data.fileholdApi !== false;
   $: fileholdMessage = form?.action === 'saveFileHoldApi' && form.ok !== true ? form.error || 'Could not save' : '';
+  $: serverRunning = rustServerState(data.status || '').running;
+  $: clientState = viteClientState(data.status || '');
+  $: buttonState = {
+    pending,
+    serverRunning,
+    clientRunning: clientState.running,
+    clientKnown: clientState.known
+  };
 
   function describeShare(share) {
     if (!share) return '';
@@ -75,6 +85,9 @@
     return async ({ update }) => {
       await update();
       pending = '';
+      if (op === 'stop-client' || op === 'stop-server') {
+        setTimeout(() => invalidateAll(), 1200);
+      }
     };
   }
 </script>
@@ -118,10 +131,11 @@
                   <form method="POST" action="?/adminControl" use:enhance={() => track(op.id)}>
                     <input type="hidden" name="op" value={op.id} />
                     <button
-                      class="motion-btn rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:border-sky-500 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                      class="motion-btn rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 hover:border-sky-500 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-800/50 dark:text-zinc-100 dark:hover:bg-zinc-800"
                       type="submit"
                       data-admin-op={op.id}
-                      disabled={pending === op.id}
+                      disabled={!adminButtonEnabled({ ...buttonState, id: op.id })}
+                      title={adminButtonTitle({ ...buttonState, id: op.id })}
                     >
                       {pending === op.id ? 'Working…' : op.label}
                     </button>
