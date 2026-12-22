@@ -1,6 +1,8 @@
 {
   "id": "Production_stockcycle",
   "name": "Stock Cycle Count",
+  "enabled": true,
+  "enabled_fallback": true,
   "classification": {
     "keywords": ["Stock Cycle Count"],
     "match": "any",

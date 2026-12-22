@@ -11,9 +11,9 @@
 //! the one with the most keyword hits wins, and a tie keeps the earlier
 //! template. If nothing matches, the SWP template still matches a bare
 //! `SWPD` token, without the colon in its listed keyword.
-//! Templates with their own intake, review, and exceptions paths are left
-//! out of the share intake. An absolute outbound path is where that route's
-//! accepted PDFs wait for FileHold.
+//! A template is classified on its own intake when `enabled` is true, and on
+//! the share intake when `enabled_fallback` is true. Both default to true.
+//! An absolute outbound path is where that route's accepted PDFs wait for FileHold.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,16 @@ pub struct Template {
     /// Private intake, review, exceptions, and outbound. Absent templates use the share folders.
     #[serde(default)]
     pub paths: Option<TemplatePaths>,
+    /// When true, this template is classified for its own intake folder.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// When true, this template is classified for the main fallback intake.
+    #[serde(default = "default_enabled")]
+    pub enabled_fallback: bool,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -2106,8 +2116,8 @@ pub struct IntakeRoute {
     pub template_indexes: Vec<usize>,
 }
 
-/// Share intake templates are those without a private intake.
-/// A private intake is classified only against the templates that name it.
+/// The share intake classifies templates with `enabled_fallback`.
+/// A private intake classifies templates that name it and have `enabled`.
 /// `processed` is the outbound folder for the share route and for a private
 /// route whose template does not name an absolute outbound path.
 pub fn intake_routes(
@@ -2120,7 +2130,7 @@ pub fn intake_routes(
     let shared = templates
         .iter()
         .enumerate()
-        .filter(|(_, template)| template.routed_dirs().is_none())
+        .filter(|(_, template)| template.enabled_fallback)
         .map(|(index, _)| index)
         .collect();
     let mut routes = vec![IntakeRoute {
@@ -2132,6 +2142,9 @@ pub fn intake_routes(
     }];
     let mut seen = std::collections::BTreeSet::new();
     for template in templates {
+        if !template.enabled {
+            continue;
+        }
         let Some(dirs) = template.routed_dirs() else {
             continue;
         };
@@ -2142,9 +2155,10 @@ pub fn intake_routes(
             .iter()
             .enumerate()
             .filter(|(_, candidate)| {
-                candidate
-                    .routed_dirs()
-                    .is_some_and(|candidate_dirs| candidate_dirs.intake == dirs.intake)
+                candidate.enabled
+                    && candidate
+                        .routed_dirs()
+                        .is_some_and(|candidate_dirs| candidate_dirs.intake == dirs.intake)
             })
             .map(|(index, _)| index)
             .collect();
@@ -2824,6 +2838,8 @@ mod tests {
             delete_blank_pages: false,
             blank_phrases: Vec::new(),
             paths: None,
+            enabled: true,
+            enabled_fallback: true,
         }
     }
 
@@ -3124,6 +3140,8 @@ mod tests {
             delete_blank_pages: false,
             blank_phrases: Vec::new(),
             paths: None,
+            enabled: true,
+            enabled_fallback: true,
         };
         let sidecar = ReviewSidecar {
             template_id: Some("swp".into()),
@@ -3553,9 +3571,12 @@ mod tests {
                 .iter()
                 .map(|template| template.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["AccountsAP", "swp"]
+            vec!["AccountsAP", "hr-trainingplan", "swp"]
         );
-        assert!(classify(&shared, text, &[]).is_none());
+        assert_eq!(
+            classify(&shared, text, &[]).unwrap().template.id,
+            "hr-trainingplan"
+        );
         assert_eq!(routes[0].review, share_review);
 
         let private_templates = select_templates(&templates, &routes[1].template_indexes);
@@ -3605,6 +3626,67 @@ mod tests {
         assert_eq!(parts.metadata.as_deref(), Some(metadata.as_str()));
         assert!(!metadata.contains("\"Work Area \""));
         assert!(planned_archive_name(&training, &note_sidecar(&[])).is_none());
+    }
+
+    #[test]
+    fn template_flags_choose_intake_and_fallback() {
+        let share_intake = Path::new("/mnt/fh/InPut");
+        let review = Path::new("/mnt/fh/InPut/Review");
+        let exceptions = Path::new("/mnt/fh/InPut/Exceptions");
+        let processed = Path::new("/mnt/fh/OutPut");
+        let mut training = training_template();
+        let mut accounts = accounts_template();
+        assert!(training.enabled);
+        assert!(training.enabled_fallback);
+        assert!(accounts.enabled);
+        assert!(accounts.enabled_fallback);
+
+        let names = |templates: &[Template], routes: &[IntakeRoute], index: usize| {
+            select_templates(templates, &routes[index].template_indexes)
+                .into_iter()
+                .map(|template| template.id)
+                .collect::<Vec<_>>()
+        };
+
+        let open = vec![accounts.clone(), training.clone()];
+        let both = intake_routes(&open, share_intake, review, exceptions, processed);
+        assert_eq!(both.len(), 2);
+        assert_eq!(
+            names(&open, &both, 0),
+            vec!["AccountsAP".to_string(), "hr-trainingplan".to_string()]
+        );
+        assert_eq!(names(&open, &both, 1), vec!["hr-trainingplan".to_string()]);
+
+        training.enabled = false;
+        let fallback_set = vec![accounts.clone(), training.clone()];
+        let fallback_only = intake_routes(&fallback_set, share_intake, review, exceptions, processed);
+        assert_eq!(fallback_only.len(), 1);
+        assert_eq!(
+            names(&fallback_set, &fallback_only, 0),
+            vec!["AccountsAP".to_string(), "hr-trainingplan".to_string()]
+        );
+
+        training.enabled = true;
+        training.enabled_fallback = false;
+        let own_set = vec![accounts.clone(), training.clone()];
+        let own_only = intake_routes(&own_set, share_intake, review, exceptions, processed);
+        assert_eq!(own_only.len(), 2);
+        assert_eq!(names(&own_set, &own_only, 0), vec!["AccountsAP".to_string()]);
+        assert_eq!(names(&own_set, &own_only, 1), vec!["hr-trainingplan".to_string()]);
+
+        training.enabled = false;
+        accounts.enabled_fallback = false;
+        let quiet_set = vec![accounts.clone(), training.clone()];
+        let quiet = intake_routes(&quiet_set, share_intake, review, exceptions, processed);
+        assert_eq!(quiet.len(), 1);
+        assert!(quiet[0].template_indexes.is_empty());
+
+        let omitted: Template = serde_json::from_str(
+            r#"{"id":"x","name":"x","classification":{"keywords":[]},"fields":[],"output":{},"confidence_threshold":0.5}"#,
+        )
+        .unwrap();
+        assert!(omitted.enabled);
+        assert!(omitted.enabled_fallback);
     }
 
     fn with_blank_delete(mut template: Template) -> Template {

@@ -67,6 +67,8 @@ export function templateFlow(data) {
   const schemaName = text(filehold.schemaName) || '—';
   const rename = text(output.rename) || '—';
   const columns = metadataOf(record);
+  const enabled = record.enabled !== false;
+  const enabledFallback = record.enabled_fallback !== false;
 
   /** @type {{ kind: string, title: string, field?: string, lines: { label: string, value: string }[], columns?: { header: string, value: string }[] }[]} */
   const nodes = [
@@ -109,5 +111,15 @@ export function templateFlow(data) {
     columns
   });
 
-  return { id, name, keywords, fieldCount: fields.length, requireReview, destination, nodes };
+  return {
+    id,
+    name,
+    keywords,
+    fieldCount: fields.length,
+    requireReview,
+    destination,
+    enabled,
+    enabledFallback,
+    nodes
+  };
 }

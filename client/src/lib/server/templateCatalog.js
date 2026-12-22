@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { chmod, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { templateFileId } from '../access.js';
 import { templateFlow } from '../templateFlow.js';
@@ -44,4 +44,55 @@ export async function readTemplateFlows(dir) {
   }
   flows.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   return flows;
+}
+
+/**
+ * Write `enabled` and `enabled_fallback` on one template file.
+ * Other fields stay as they are. The file mode is kept.
+ * @param {string} dir
+ * @param {string} id Filename stem, such as `WHS_SWP`.
+ * @param {{ enabled?: boolean, enabledFallback?: boolean }} flags
+ */
+export async function writeTemplateFlags(dir, id, flags) {
+  const stem = templateFileId(`${id}.json`);
+  if (!stem || stem !== id) {
+    throw Object.assign(new Error('Template not found'), { status: 404 });
+  }
+  const enabled = flags?.enabled;
+  const enabledFallback = flags?.enabledFallback;
+  if (typeof enabled !== 'boolean' && typeof enabledFallback !== 'boolean') {
+    throw Object.assign(new Error('Choose a flag to update'), { status: 400 });
+  }
+  const folder = path.resolve(dir);
+  const file = path.join(folder, `${stem}.json`);
+  if (path.dirname(file) !== folder) {
+    throw Object.assign(new Error('Template not found'), { status: 404 });
+  }
+  let text;
+  let mode;
+  try {
+    text = await readFile(file, 'utf8');
+    mode = (await stat(file)).mode;
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw Object.assign(new Error('Template not found'), { status: 404 });
+    throw error;
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw Object.assign(new Error('Template file is not valid JSON'), { status: 400 });
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw Object.assign(new Error('Template file is not valid JSON'), { status: 400 });
+  }
+  if (typeof enabled === 'boolean') data.enabled = enabled;
+  if (typeof enabledFallback === 'boolean') data.enabled_fallback = enabledFallback;
+  await writeFile(file, `${JSON.stringify(data, null, 2)}\n`);
+  await chmod(file, mode);
+  return {
+    id: stem,
+    enabled: data.enabled !== false,
+    enabledFallback: data.enabled_fallback !== false
+  };
 }

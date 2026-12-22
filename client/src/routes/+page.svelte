@@ -129,6 +129,10 @@
   let detecting = false;
   let sendingIntake = false;
   let forcingFileHold = false;
+  let templateFlagSaving = '';
+  let templateFlagError = '';
+  /** @type {Record<string, { enabled?: boolean, enabledFallback?: boolean }>} */
+  let templateFlagOverrides = {};
   /** Filenames whose FileHold send is in flight. The checkbox is already clear. */
   /** @type {string[]} */
   let forceSending = [];
@@ -834,6 +838,47 @@
     if (failed.length === 0) return 'Could not send these documents to FileHold';
     if (failed.length === 1) return `${failed[0].file}: ${failed[0].error}`;
     return `${failed.length} documents could not be sent. ${failed[0].error}`;
+  }
+
+  function shownTemplateFlag(flow, key) {
+    const over = templateFlagOverrides[flow.id];
+    if (over && Object.prototype.hasOwnProperty.call(over, key)) return over[key];
+    return flow[key] !== false;
+  }
+
+  async function saveTemplateFlag(flow, patch) {
+    templateFlagOverrides = {
+      ...templateFlagOverrides,
+      [flow.id]: { ...templateFlagOverrides[flow.id], ...patch }
+    };
+    templateFlagError = '';
+    templateFlagSaving = flow.id;
+    try {
+      const response = await fetch('/api/template-flags', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: flow.id, ...patch })
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        templateFlagError = body.message || 'Could not update the template';
+        const next = { ...templateFlagOverrides };
+        delete next[flow.id];
+        templateFlagOverrides = next;
+        return;
+      }
+      await invalidateAll();
+      const next = { ...templateFlagOverrides };
+      delete next[flow.id];
+      templateFlagOverrides = next;
+    } catch {
+      templateFlagError = 'Could not update the template';
+      const next = { ...templateFlagOverrides };
+      delete next[flow.id];
+      templateFlagOverrides = next;
+    } finally {
+      if (templateFlagSaving === flow.id) templateFlagSaving = '';
+    }
   }
 
   async function forceSelectedToFileHold() {
@@ -1718,19 +1763,24 @@
           </p>
         </div>
         <div class="min-h-0 flex-1 overflow-auto">
+          {#if templateFlagError}
+            <p class="mx-4 mt-4 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-sm text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200" data-template-flag-error>{templateFlagError}</p>
+          {/if}
           {#if (data.flows || []).length === 0}
             <p class="px-4 py-8 text-sm text-zinc-600 dark:text-zinc-400" data-templates-empty>No templates found.</p>
           {:else}
             <ul class="grid gap-3 p-4 sm:grid-cols-2" data-template-list>
               {#each data.flows as flow}
                 {@const selectedTemplate = flow.id === data.selectedFlow?.id}
-                <li>
+                <li
+                  class="motion-surface flex h-full flex-col rounded-xl border {selectedTemplate
+                    ? 'border-sky-500 bg-sky-50 text-sky-950 shadow-sm dark:border-sky-500 dark:bg-sky-950/40 dark:text-sky-50'
+                    : 'border-zinc-200 bg-white shadow-sm dark:border-zinc-700 dark:bg-zinc-900'}"
+                  data-template-card={flow.id}
+                >
                   <a
-                    class="motion-surface flex h-full flex-col rounded-xl border p-4 {selectedTemplate
-                      ? 'border-sky-500 bg-sky-50 text-sky-950 shadow-sm dark:border-sky-500 dark:bg-sky-950/40 dark:text-sky-50'
-                      : 'border-zinc-200 bg-white shadow-sm hover:border-sky-500 dark:border-zinc-700 dark:bg-zinc-900'}"
+                    class="flex flex-1 flex-col p-4 {selectedTemplate ? '' : 'hover:text-sky-800 dark:hover:text-sky-200'}"
                     href={templateFlowHref(flow.id)}
-                    data-template-card={flow.id}
                     data-selected={selectedTemplate ? 'true' : 'false'}
                     aria-current={selectedTemplate ? 'true' : undefined}
                   >
@@ -1745,6 +1795,32 @@
                       · {flow.destination}
                     </p>
                   </a>
+                  {#if data.user?.admin}
+                    <div class="mt-auto flex flex-col gap-2 border-t px-4 py-3 {selectedTemplate ? 'border-sky-200 dark:border-sky-900' : 'border-zinc-200 dark:border-zinc-800'}">
+                      <label class="flex items-center gap-2 text-sm {selectedTemplate ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}">
+                        <input
+                          class="h-4 w-4 accent-sky-600"
+                          type="checkbox"
+                          data-enabled-intake={flow.id}
+                          checked={shownTemplateFlag(flow, 'enabled')}
+                          disabled={templateFlagSaving === flow.id}
+                          on:change={(event) => saveTemplateFlag(flow, { enabled: event.currentTarget.checked })}
+                        />
+                        Enabled for intake
+                      </label>
+                      <label class="flex items-center gap-2 text-sm {selectedTemplate ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}">
+                        <input
+                          class="h-4 w-4 accent-sky-600"
+                          type="checkbox"
+                          data-enabled-fallback={flow.id}
+                          checked={shownTemplateFlag(flow, 'enabledFallback')}
+                          disabled={templateFlagSaving === flow.id}
+                          on:change={(event) => saveTemplateFlag(flow, { enabledFallback: event.currentTarget.checked })}
+                        />
+                        Enabled for fallback
+                      </label>
+                    </div>
+                  {/if}
                 </li>
               {/each}
             </ul>

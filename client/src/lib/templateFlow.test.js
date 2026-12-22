@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { readTemplateFlows } from './server/templateCatalog.js';
+import { readTemplateFlows, writeTemplateFlags } from './server/templateCatalog.js';
 import { templateFlow } from './templateFlow.js';
 
 const repoTemplates = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../templates');
@@ -66,6 +66,11 @@ test('SWP and AccountsAP JSON become vertical flows', async () => {
   assert.equal(accounts.nodes.at(-1).columns[0].header, 'Key Word Search');
   assert.equal(accounts.nodes.at(-1).columns[0].value, '{vendor}');
   assert.equal(accounts.nodes.at(-1).columns[1].value, '{dd-Mm-yyyy}');
+  assert.equal(swp.enabled, true);
+  assert.equal(swp.enabledFallback, true);
+  assert.equal(templateFlow({ id: 'plain', enabled: false }).enabled, false);
+  assert.equal(templateFlow({ id: 'plain', enabled: false }).enabledFallback, true);
+  assert.equal(templateFlow({ id: 'plain', enabled_fallback: false }).enabledFallback, false);
 });
 
 test('the catalog reads template files and skips junk', async () => {
@@ -86,6 +91,35 @@ test('the catalog reads template files and skips junk', async () => {
     );
     assert.equal(flows.find((flow) => flow.id === 'WHS_SWP').sourceId, 'swp');
     assert.equal(flows.find((flow) => flow.id === 'Accounts_AccountsAP').sourceId, 'AccountsAP');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('writing a flag keeps the other template fields and the file mode', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tm-scan-flags-'));
+  try {
+    const file = path.join(dir, 'WHS_SWP.json');
+    await writeFile(file, `${JSON.stringify({ id: 'swp', name: 'Safe Work Procedure', keywords: ['SWPD:'] }, null, 2)}\n`, { mode: 0o755 });
+    const before = (await stat(file)).mode & 0o777;
+    const saved = await writeTemplateFlags(dir, 'WHS_SWP', { enabled: false });
+    assert.deepEqual(saved, { id: 'WHS_SWP', enabled: false, enabledFallback: true });
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(stored.id, 'swp');
+    assert.equal(stored.name, 'Safe Work Procedure');
+    assert.deepEqual(stored.keywords, ['SWPD:']);
+    assert.equal(stored.enabled, false);
+    assert.equal(stored.enabled_fallback, undefined);
+    const again = await writeTemplateFlags(dir, 'WHS_SWP', { enabledFallback: false });
+    assert.equal(again.enabled, false);
+    assert.equal(again.enabledFallback, false);
+    const both = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(both.enabled, false);
+    assert.equal(both.enabled_fallback, false);
+    assert.equal((await stat(file)).mode & 0o777, before);
+    await assert.rejects(() => writeTemplateFlags(dir, '../WHS_SWP', { enabled: true }), /Template not found/);
+    await assert.rejects(() => writeTemplateFlags(dir, 'missing', { enabled: true }), /Template not found/);
+    await assert.rejects(() => writeTemplateFlags(dir, 'WHS_SWP', {}), /Choose a flag/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

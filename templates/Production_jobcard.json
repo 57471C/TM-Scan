@@ -1,6 +1,8 @@
 {
   "id": "Production_jobcard",
   "name": "Production Job Card",
+  "enabled": true,
+  "enabled_fallback": true,
   "classification": {
     "keywords": ["Job Number", "JobNo", "Job No", "JobCard", "Job Card"],
     "match": "any"
