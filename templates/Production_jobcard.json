@@ -8,6 +8,7 @@
   "split": null,
   "require_review": false,
   "confidence_threshold": 0.5,
+  "blank_phrases": ["No Current Drawing linked to this Code"],
   "paths": {
     "intake": "/mnt/fh/InPut/Production",
     "review": "/mnt/fh/InPut/Production/Review",

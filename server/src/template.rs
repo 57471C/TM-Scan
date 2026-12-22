@@ -44,6 +44,10 @@ pub struct Template {
     /// After OCR, delete an unmatched page with fewer than 20 non-whitespace characters.
     #[serde(default)]
     pub delete_blank_pages: bool,
+    /// Page text that means the PDF is blank. A hit deletes it on this template's intake.
+    /// Case and extra whitespace are ignored, including when the page also matches.
+    #[serde(default)]
+    pub blank_phrases: Vec<String>,
     /// Private intake, review, exceptions, and outbound. Absent templates use the share folders.
     #[serde(default)]
     pub paths: Option<TemplatePaths>,
@@ -2441,18 +2445,22 @@ fn chars_at(chars: &[char], index: usize, word: &str) -> bool {
 const BLANK_PAGE_MIN_CHARS: usize = 20;
 
 /// True when this route should delete the PDF instead of filing an exception.
-/// Every template in the slice must opt in. A template match, or a staff id or
-/// vendor read from those templates, keeps the page.
+/// A listed blank phrase deletes the page, including when other text on it matches.
+/// Otherwise every template in the slice must opt in. A template match, or a staff
+/// id or vendor read from those templates, keeps a short page.
 pub fn blank_page_should_delete(
     templates: &[Template],
     text: &str,
     boxes: &[crate::ocr::OcrBox],
     matched: bool,
 ) -> bool {
-    if matched || templates.is_empty() {
+    if templates.is_empty() {
         return false;
     }
-    if !templates.iter().all(|template| template.delete_blank_pages) {
+    if blank_phrase_present(templates, text) {
+        return true;
+    }
+    if matched || !templates.iter().all(|template| template.delete_blank_pages) {
         return false;
     }
     if text.chars().filter(|ch| !ch.is_whitespace()).count() >= BLANK_PAGE_MIN_CHARS {
@@ -2462,6 +2470,16 @@ pub fn blank_page_should_delete(
         return false;
     }
     !page_has_valid_staff_or_vendor(templates, text, boxes)
+}
+
+fn blank_phrase_present(templates: &[Template], text: &str) -> bool {
+    let haystack = normalize(text);
+    templates.iter().any(|template| {
+        template.blank_phrases.iter().any(|phrase| {
+            let phrase = normalize(phrase);
+            !phrase.is_empty() && haystack.contains(&phrase)
+        })
+    })
 }
 
 fn page_has_valid_staff_or_vendor(
@@ -2804,6 +2822,7 @@ mod tests {
             split: None,
             require_review,
             delete_blank_pages: false,
+            blank_phrases: Vec::new(),
             paths: None,
         }
     }
@@ -3103,6 +3122,7 @@ mod tests {
             split: None,
             require_review: true,
             delete_blank_pages: false,
+            blank_phrases: Vec::new(),
             paths: None,
         };
         let sidecar = ReviewSidecar {
@@ -3704,6 +3724,48 @@ mod tests {
         assert!(!blank_page_should_delete(
             &[vendor_only],
             "BAYFORD-500560",
+            &[],
+            false
+        ));
+    }
+
+    #[test]
+    fn jobcard_blank_phrase_deletes_the_no_drawing_notice() {
+        let job = load_repo_template("Production_jobcard.json");
+        let stock = load_repo_template("Production_stockcycle.json");
+        assert_eq!(
+            job.blank_phrases,
+            vec!["No Current Drawing linked to this Code".to_string()]
+        );
+        let notice = "No Current Drawing linked to this Code.\nPlease ensure you have a current drawing\nbefore you start any work on this jobcard.\n";
+        assert!(classify(&[job.clone()], notice, &[]).is_some());
+        assert!(blank_page_should_delete(
+            &[job.clone(), stock.clone()],
+            notice,
+            &[],
+            true
+        ));
+        assert!(blank_page_should_delete(
+            &[job.clone()],
+            "no   current\ndrawing linked to this code",
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(
+            &[stock],
+            notice,
+            &[],
+            false
+        ));
+        assert!(!blank_page_should_delete(
+            &[job.clone()],
+            "Job Number: 17975654\nJob Qty 350",
+            &[],
+            true
+        ));
+        assert!(!blank_page_should_delete(
+            &[job],
+            "No Current Drawing linked to thisCode",
             &[],
             false
         ));
