@@ -479,7 +479,9 @@ export function parseTemplate(data, filename = '') {
     reviewDir: absoluteDirectory(record, 'review'),
     exceptionsDir: absoluteDirectory(record, 'exceptions'),
     outboundDir: absoluteDirectory(record, 'outbound'),
-    intakeDir: absoluteDirectory(record, 'intake')
+    intakeDir: absoluteDirectory(record, 'intake'),
+    enabled: record.enabled !== false,
+    enabledFallback: record.enabled_fallback !== false
   };
 }
 

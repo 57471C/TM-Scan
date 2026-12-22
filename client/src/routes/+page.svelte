@@ -129,6 +129,7 @@
   let moving = false;
   let retrying = false;
   let detecting = false;
+  let redetecting = '';
   let sendingIntake = false;
   let forcingFileHold = false;
   let templateFlagError = '';
@@ -759,6 +760,51 @@
       moveError = 'Could not return these documents to intake';
     } finally {
       detecting = false;
+    }
+  }
+
+  /**
+   * @param {{ filename: string, template_id?: string }} doc
+   * @param {HTMLSelectElement} select
+   */
+  async function redetectRow(doc, select) {
+    const templateId = select.value;
+    const previous = doc.template_id || '';
+    if (!data.user?.admin || !templateId || templateId === previous || redetecting) {
+      select.value = previous;
+      return;
+    }
+    if (data.folder !== 'review' && data.folder !== 'exceptions') {
+      select.value = previous;
+      return;
+    }
+    const template = assignableTemplates.find((item) => item.id === templateId);
+    redetecting = doc.filename;
+    moveError = '';
+    try {
+      const response = await fetch('/api/redetect', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ folder: data.folder, file: doc.filename, templateId })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        select.value = previous;
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not redetect this document';
+        return;
+      }
+      const params = new URLSearchParams({ folder: data.folder, redetect: doc.filename });
+      const label = typeof body?.templateName === 'string' && body.templateName ? body.templateName : template?.name || '';
+      if (label) params.set('redetectTemplate', label);
+      const open = data.selected?.filename || '';
+      if (open && open !== doc.filename) params.set('doc', open);
+      setChecked(checked.filter((name) => name !== doc.filename));
+      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true, noScroll: true });
+    } catch {
+      select.value = previous;
+      moveError = 'Could not redetect this document';
+    } finally {
+      redetecting = '';
     }
   }
 
@@ -2227,8 +2273,27 @@
                       <span class="min-w-0 truncate leading-6">{truncateMiddle(doc.filename, 56)}</span>
                     </a>
                   </td>
-                  <td class="type-data overflow-hidden px-2 py-1 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template || ''}>
-                    <span class="block truncate leading-6" dir="auto">{blank(doc.template)}</span>
+                  <td class="type-data overflow-hidden px-2 py-1 {selected ? 'text-sky-900 dark:text-sky-100' : 'text-zinc-700 dark:text-zinc-300'}" title={doc.template_name || doc.template || ''} on:click|stopPropagation>
+                    {#if data.user?.admin && (data.folder === 'review' || data.folder === 'exceptions') && assignableTemplates.length > 0}
+                      <select
+                        class="block w-full max-w-full truncate rounded border border-zinc-300 bg-white px-1 py-0.5 text-xs leading-5 text-zinc-800 disabled:cursor-wait disabled:opacity-60 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-100"
+                        data-template-select={doc.filename}
+                        aria-label="Template for {doc.filename}"
+                        title="Detect again with this template"
+                        disabled={redetecting === doc.filename}
+                        value={doc.template_id || ''}
+                        on:change={(event) => redetectRow(doc, event.currentTarget)}
+                      >
+                        {#if !doc.template_id || !assignableTemplates.some((item) => item.id === doc.template_id)}
+                          <option value={doc.template_id || ''}>{doc.template_id ? (doc.template || doc.template_id) : 'Select template'}</option>
+                        {/if}
+                        {#each assignableTemplates as tpl}
+                          <option value={tpl.id}>{tpl.name}</option>
+                        {/each}
+                      </select>
+                    {:else}
+                      <span class="block truncate leading-6" dir="auto">{blank(doc.template)}</span>
+                    {/if}
                   </td>
                   <td class="overflow-hidden px-2 py-1">
                     <span class="flex items-center gap-1 overflow-hidden">

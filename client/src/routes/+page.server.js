@@ -83,6 +83,15 @@ function noticeFor(url, folder) {
     const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be returned.` : '';
     return `Returned ${detectedName} to intake and removed its sidecar. The scanner will detect it on the next poll.${extra}`;
   }
+  const redetectName = safePdfName(url.searchParams.get('redetect') || '');
+  if (redetectName) {
+    const template = String(url.searchParams.get('redetectTemplate') || '')
+      .replace(/[\u0000-\u001f]/g, '')
+      .trim()
+      .slice(0, 80);
+    const label = template || 'the selected template';
+    return `Sent ${redetectName} back to intake as ${label}. The scanner will detect it with that template.`;
+  }
   const sentIntakeFailed = Number(url.searchParams.get('sentIntakeFailed') || '0');
   const sentIntakeFailedExtra =
     Number.isInteger(sentIntakeFailed) && sentIntakeFailed > 0 ? ` ${sentIntakeFailed} could not be sent.` : '';
@@ -178,6 +187,7 @@ export async function load({ url, cookies }) {
     },
     documents: workspace.documents.map((doc) => ({
       ...tableRow(doc),
+      template_id: typeof doc.template_id === 'string' ? doc.template_id : '',
       possibly_blank: typeof doc.possibly_blank === 'boolean' ? doc.possibly_blank : possiblyBlankDocument(doc)
     })),
     selected: opened

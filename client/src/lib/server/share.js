@@ -1243,6 +1243,126 @@ export async function retryDetectDocuments({ root, filenames, user }) {
 }
 
 /**
+ * Move one review or exceptions PDF to the selected template's intake and
+ * leave a `.force` file so the scanner extracts that template instead of classifying.
+ * @param {{ root: string | Record<string, string>, folder: string, filename: string, templateId: string, user: { username: string, templates?: string[] } }} input
+ */
+export async function redetectDocument({ root, folder, filename, templateId, user }) {
+  if (!isAdmin(user)) throw new ShareError('Admin only', 403);
+  if (folder !== 'review' && folder !== 'exceptions') throw new ShareError('Document not found', 404);
+  const name = safePdfName(filename);
+  if (!name) throw new ShareError('Document not found', 404);
+  const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
+  const template = templates.get(String(templateId || '').trim());
+  if (!template) throw new ShareError('Select a valid template', 400);
+  const forcedId = String(template.sourceId || template.id || '').trim();
+  if (!forcedId || !/^[A-Za-z0-9_-]{1,64}$/.test(forcedId)) {
+    throw new ShareError('Select a valid template', 400);
+  }
+
+  const located = await findFolderFile(root, folder, name, templates);
+  if (!located) throw new ShareError('Document not found', 404);
+  const group = documentGroup(located.path);
+  if (!group) throw new ShareError('Document not found', 404);
+  if ((await folderEntryKind(group.pdf, located.dir)) !== 'file') {
+    throw new ShareError('Document not found', 404);
+  }
+  const read = await readSidecar(group.json);
+  const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
+  if (!canSeeDocument(user, summary, folder)) throw new ShareError('Document not found', 404);
+
+  const intakeDir = intakeDirectoryForRedetect({
+    template,
+    templates,
+    shareIntake: folderDirectory(root, 'intake')
+  });
+  if (path.resolve(located.dir) === path.resolve(intakeDir)) {
+    throw new ShareError('This document is already in intake');
+  }
+  const placedName = await placedPdfName(intakeDir, name);
+  const destPdf = fileInDirectory(intakeDir, placedName);
+  if (!destPdf) throw new ShareError('This document has no template intake folder');
+  if (!isFileHoldPath(intakeDir) && (await pathExists(destPdf))) {
+    throw new ShareError(`${name} is already in intake`);
+  }
+  const destForce = path.join(path.dirname(destPdf), `${path.basename(destPdf).replace(/\.pdf$/i, '')}.force`);
+  if (path.dirname(path.resolve(destForce)) !== path.resolve(intakeDir)) {
+    throw new ShareError('This document has no template intake folder');
+  }
+
+  await mkdir(intakeDir, { recursive: true });
+  try {
+    const destGroup = documentGroup(destPdf);
+    if (destGroup) {
+      await removeCompanion(destGroup.json, intakeDir);
+      await removeCompanion(destGroup.csv, intakeDir);
+    }
+    if (await pathExists(destForce)) await removeCompanion(destForce, intakeDir);
+    await moveEntry(group.pdf, destPdf);
+    await writeFile(destForce, `${forcedId}\n`);
+    await removeCompanion(group.json, located.dir);
+    await removeCompanion(group.csv, located.dir);
+  } catch (error) {
+    try {
+      if (await pathExists(destPdf) && !(await pathExists(group.pdf))) await moveEntry(destPdf, group.pdf);
+      if (await pathExists(destForce)) await unlink(destForce);
+    } catch (rollbackError) {
+      console.error(rollbackError);
+    }
+    throw error;
+  }
+
+  const returnedAt = new Date();
+  await recordStage({
+    fromFilename: name,
+    filename: placedName,
+    templateId: forcedId,
+    status: 'intake',
+    at: returnedAt
+  });
+  await rememberDocument({
+    fromFolder: folder,
+    fromFilename: name,
+    folder: 'intake',
+    filename: placedName,
+    summary: summarizeDocument(placedName, null, 'missing'),
+    at: returnedAt
+  });
+  return { filename: placedName, templateId: forcedId, templateName: template.name || forcedId };
+}
+
+/**
+ * Intake folder for an admin redetect.
+ * The template's own intake is used when that folder is watched.
+ * A private intake is watched when this template, or another, is enabled for it.
+ * Otherwise the share intake is used, including when the chosen template is turned off.
+ * @param {{ template?: { intakeDir?: string } | null, templates?: Iterable<{ sourceId?: string, id?: string, enabled?: boolean, intakeDir?: string }> | { values(): Iterable<{ sourceId?: string, id?: string, enabled?: boolean, intakeDir?: string }> }, shareIntake?: string | null }} input
+ */
+export function intakeDirectoryForRedetect({ template, templates, shareIntake }) {
+  const share = typeof shareIntake === 'string' && shareIntake.trim() ? path.resolve(shareIntake.trim()) : '';
+  const own = typeof template?.intakeDir === 'string' && template.intakeDir.trim()
+    ? path.resolve(template.intakeDir.trim())
+    : '';
+  /** @type {Set<string>} */
+  const watched = new Set();
+  if (share) watched.add(share);
+  /** @type {Set<string>} */
+  const seen = new Set();
+  const values = templates && typeof templates.values === 'function' ? templates.values() : templates || [];
+  for (const item of values) {
+    const key = String(item?.sourceId || item?.id || '');
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (item?.enabled === false) continue;
+    const dir = typeof item?.intakeDir === 'string' ? item.intakeDir.trim() : '';
+    if (dir) watched.add(path.resolve(dir));
+  }
+  if (own && watched.has(own)) return own;
+  if (share) return share;
+  throw new ShareError('This document has no template intake folder');
+}
+
+/**
  * Intake folder for a document whose template is already known.
  * The template intake path wins. Otherwise the share intake folder is used.
  * @param {{ template?: { intakeDir?: string } | null, shareIntake?: string | null }} input

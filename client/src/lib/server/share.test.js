@@ -20,6 +20,7 @@ import {
   clearOrphanCompanions,
   intakeDirectoryForException,
   intakeDirectoryForTemplate,
+  redetectDocument,
   retryDetectDocuments,
   sendDocumentsToIntake,
   visibleDocument
@@ -1372,6 +1373,133 @@ test('intakeDirectoryForException follows the exceptions folder and breaks an in
     }),
     '/dept/B'
   );
+});
+
+test('redetect sends the pdf to the chosen template intake with a force file', async () => {
+  const root = await makeShare();
+  const prodIn = await mkdtemp(path.join(tmpdir(), 'tm-scan-job-in-'));
+  let quietIn = '';
+  try {
+    await writeFile(
+      path.join(root, 'templates', 'Production_jobcard.json'),
+      `${JSON.stringify({
+        id: 'Production_jobcard',
+        name: 'Job Card',
+        fields: [],
+        paths: {
+          intake: prodIn,
+          review: path.join(root, 'review'),
+          exceptions: path.join(root, 'exceptions'),
+          outbound: path.join(root, 'processed')
+        }
+      })}\n`
+    );
+    await putReview(root, 'job.pdf', sidecar({ template_id: 'swp', source_file: 'job.pdf' }));
+    await writeFile(path.join(root, 'exceptions', 'lost.pdf'), '%PDF-1.4 lost\n');
+    await writeFile(
+      path.join(root, 'exceptions', 'lost.json'),
+      `${JSON.stringify(sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'lost.pdf' }))}\n`
+    );
+
+    await assert.rejects(
+      () => redetectDocument({ root, folder: 'review', filename: 'job.pdf', templateId: 'Production_jobcard', user: swpUser }),
+      (error) => error instanceof ShareError && error.status === 403
+    );
+    await assert.rejects(
+      () => redetectDocument({ root, folder: 'processed', filename: 'job.pdf', templateId: 'swp', user: admin }),
+      (error) => error instanceof ShareError && error.status === 404
+    );
+
+    const review = await redetectDocument({
+      root,
+      folder: 'review',
+      filename: 'job.pdf',
+      templateId: 'Production_jobcard',
+      user: admin
+    });
+    assert.equal(review.templateId, 'Production_jobcard');
+    assert.equal(review.templateName, 'Job Card');
+    assert.equal(await readFile(path.join(prodIn, 'job.pdf'), 'utf8'), '%PDF-1.4\n');
+    assert.equal((await readFile(path.join(prodIn, 'job.force'), 'utf8')).trim(), 'Production_jobcard');
+    await assert.rejects(() => readFile(path.join(root, 'review', 'job.pdf')));
+    await assert.rejects(() => readFile(path.join(root, 'review', 'job.json')));
+
+    const loose = await redetectDocument({
+      root,
+      folder: 'exceptions',
+      filename: 'lost.pdf',
+      templateId: 'swp',
+      user: admin
+    });
+    assert.equal(loose.filename, 'lost.pdf');
+    assert.equal((await readFile(path.join(root, 'intake', 'lost.force'), 'utf8')).trim(), 'swp');
+    await assert.rejects(() => readFile(path.join(root, 'exceptions', 'lost.pdf')));
+    await assert.rejects(() => readFile(path.join(root, 'exceptions', 'lost.json')));
+
+    await writeFile(
+      path.join(root, 'templates', 'Production_stockupdate.json'),
+      `${JSON.stringify({
+        id: 'Production_stockupdate',
+        name: 'Stock Update',
+        enabled: false,
+        fields: [],
+        paths: {
+          intake: prodIn,
+          review: path.join(root, 'review'),
+          exceptions: path.join(root, 'exceptions'),
+          outbound: path.join(root, 'processed')
+        }
+      })}\n`
+    );
+    quietIn = await mkdtemp(path.join(tmpdir(), 'tm-scan-quiet-in-'));
+    await writeFile(
+      path.join(root, 'templates', 'quiet.json'),
+      `${JSON.stringify({
+        id: 'quiet',
+        name: 'Quiet',
+        enabled: false,
+        enabled_fallback: false,
+        fields: [],
+        paths: {
+          intake: quietIn,
+          review: path.join(root, 'review'),
+          exceptions: path.join(root, 'exceptions'),
+          outbound: path.join(root, 'processed')
+        }
+      })}\n`
+    );
+    await putReview(root, 'update.pdf', sidecar({ template_id: 'swp', source_file: 'update.pdf' }));
+    await writeFile(path.join(root, 'exceptions', 'quiet.pdf'), '%PDF-1.4 quiet\n');
+    await writeFile(
+      path.join(root, 'exceptions', 'quiet.json'),
+      `${JSON.stringify(sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'quiet.pdf' }))}\n`
+    );
+
+    const update = await redetectDocument({
+      root,
+      folder: 'review',
+      filename: 'update.pdf',
+      templateId: 'Production_stockupdate',
+      user: admin
+    });
+    assert.equal(update.templateId, 'Production_stockupdate');
+    assert.equal((await readFile(path.join(prodIn, 'update.force'), 'utf8')).trim(), 'Production_stockupdate');
+
+    const quiet = await redetectDocument({
+      root,
+      folder: 'exceptions',
+      filename: 'quiet.pdf',
+      templateId: 'quiet',
+      user: admin
+    });
+    assert.equal(quiet.templateId, 'quiet');
+    assert.equal((await readFile(path.join(root, 'intake', 'quiet.force'), 'utf8')).trim(), 'quiet');
+    await assert.rejects(() => readFile(path.join(quietIn, 'quiet.pdf')));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(prodIn, { recursive: true, force: true });
+    if (quietIn) await rm(quietIn, { recursive: true, force: true });
+  }
 });
 
 test('retry detect returns exception PDFs to each template intake and deletes the sidecars', async () => {

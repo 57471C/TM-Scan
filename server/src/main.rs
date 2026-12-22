@@ -375,6 +375,61 @@ fn append_rotated_title(extracted: &mut ocr::ExtractedText, strip: &str) {
     }
 }
 
+/// Route candidates, plus a template named by a sibling `.force` file.
+/// The file stays in place. An id this intake would skip is still included
+/// when that template is loaded, so an admin choice is used while the template is turned off.
+fn templates_for_pdf(
+    path: &Path,
+    route_templates: &[template::Template],
+    all_templates: &[template::Template],
+) -> Vec<template::Template> {
+    let mut active = route_templates.to_vec();
+    let Ok(text) = std::fs::read_to_string(path.with_extension("force")) else {
+        return active;
+    };
+    let id = text.trim();
+    if !forced_template_id(id) || active.iter().any(|item| item.id == id) {
+        return active;
+    }
+    if let Some(template) = all_templates.iter().find(|item| item.id == id) {
+        active.push(template.clone());
+    }
+    active
+}
+
+/// A sibling `.force` file names the template to use instead of classification.
+/// The file is removed once it has been read. An unknown or unsafe id is ignored.
+fn take_forced_template<'a>(
+    path: &Path,
+    templates: &'a [template::Template],
+) -> Option<&'a template::Template> {
+    let force_path = path.with_extension("force");
+    let text = std::fs::read_to_string(&force_path).ok()?;
+    let _ = std::fs::remove_file(&force_path);
+    let id = text.trim();
+    if !forced_template_id(id) {
+        tracing::warn!("Ignoring force file for {:?}: bad template id", path);
+        return None;
+    }
+    let template = templates.iter().find(|item| item.id == id);
+    if template.is_none() {
+        tracing::warn!(
+            "Forced template {id} is not active on this intake for {:?}",
+            path
+        );
+    }
+    template
+}
+
+/// Template ids are a short token: letters, digits, `_`, and `-`.
+fn forced_template_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
 fn sidecar_for(
     template: Option<&template::Template>,
     extracted: ocr::ExtractedText,
@@ -1583,6 +1638,15 @@ async fn process_pdf(
                 tracing::error!("Top-right sticker retry failed for {:?}: {:#}", path, e);
             }
         }
+    }
+
+    if let Some(template) = take_forced_template(path, templates) {
+        tracing::info!("Using forced template {} for {:?}", template.id, path);
+        hit = Some(template::Classified {
+            template,
+            keyword: String::new(),
+            via: template::VIA_TEXT,
+        });
     }
 
     if page_read
@@ -3185,17 +3249,19 @@ async fn run_intake_pdf(
     processed: PathBuf,
     exceptions: PathBuf,
     templates: Arc<Vec<template::Template>>,
+    all_templates: Arc<Vec<template::Template>>,
     private_outbound: bool,
 ) {
     let source = path.clone();
     let failed_exceptions = exceptions.clone();
     let joined = tokio::spawn(async move {
+        let active = templates_for_pdf(&path, templates.as_slice(), all_templates.as_slice());
         process_pdf(
             &path,
             &review,
             &processed,
             &exceptions,
-            templates.as_slice(),
+            &active,
             private_outbound,
         )
         .await;
@@ -3293,14 +3359,25 @@ async fn scan_intake(
     let outbound = route.outbound.clone();
     let exceptions = route.exceptions.clone();
     let settle_templates = Arc::clone(&active);
+    let catalog = Arc::new(templates.to_vec());
     let limit = if sticker_run { 1 } else { max_concurrent };
     run_limited(batch, limit, &route.intake, move |path| {
         let review = review.clone();
         let outbound = outbound.clone();
         let exceptions = exceptions.clone();
         let active = Arc::clone(&active);
+        let catalog = Arc::clone(&catalog);
         async move {
-            run_intake_pdf(path, review, outbound, exceptions, active, private_outbound).await;
+            run_intake_pdf(
+                path,
+                review,
+                outbound,
+                exceptions,
+                active,
+                catalog,
+                private_outbound,
+            )
+            .await;
         }
     })
     .await;
@@ -4693,6 +4770,85 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["sent"][0], "paused.PDF");
         assert_eq!(parsed["failed"][1]["error"], "Document not found");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forced_template_file_selects_that_template() {
+        let root = scratch("force-template");
+        let pdf = root.join("page.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+        std::fs::write(pdf.with_extension("force"), b" swp \n").unwrap();
+        let templates: Vec<super::template::Template> = vec![serde_json::from_str(
+            r#"{
+                "id": "swp",
+                "name": "SWP",
+                "classification": { "keywords": ["SWPD"] },
+                "fields": [],
+                "output": { "type": "file" },
+                "confidence_threshold": 0.5
+            }"#,
+        )
+        .unwrap()];
+        let forced = super::take_forced_template(&pdf, &templates).expect("swp");
+        assert_eq!(forced.id, "swp");
+        assert!(!pdf.with_extension("force").exists());
+
+        std::fs::write(pdf.with_extension("force"), b"missing").unwrap();
+        assert!(super::take_forced_template(&pdf, &templates).is_none());
+        assert!(!pdf.with_extension("force").exists());
+
+        std::fs::write(pdf.with_extension("force"), b"../swp").unwrap();
+        assert!(super::take_forced_template(&pdf, &templates).is_none());
+        assert!(super::forced_template_id("Production_jobcard"));
+        assert!(super::forced_template_id("hr-trainingplan"));
+        assert!(!super::forced_template_id(""));
+        assert!(!super::forced_template_id("has space"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forced_template_is_added_when_the_route_omits_it() {
+        let root = scratch("force-route");
+        let pdf = root.join("page.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+        std::fs::write(pdf.with_extension("force"), b"swp\n").unwrap();
+        let swp: super::template::Template = serde_json::from_str(
+            r#"{
+                "id": "swp",
+                "name": "SWP",
+                "enabled": false,
+                "enabled_fallback": false,
+                "classification": { "keywords": ["SWPD"] },
+                "fields": [],
+                "output": { "type": "file" },
+                "confidence_threshold": 0.5
+            }"#,
+        )
+        .unwrap();
+        let accounts: super::template::Template = serde_json::from_str(
+            r#"{
+                "id": "AccountsAP",
+                "name": "Accounts",
+                "classification": { "keywords": ["Invoice"] },
+                "fields": [],
+                "output": { "type": "file" },
+                "confidence_threshold": 0.5
+            }"#,
+        )
+        .unwrap();
+        let chosen = super::templates_for_pdf(&pdf, std::slice::from_ref(&accounts), &[accounts.clone(), swp.clone()]);
+        assert_eq!(chosen.len(), 2);
+        assert_eq!(chosen[1].id, "swp");
+        assert!(pdf.with_extension("force").exists());
+
+        let already = super::templates_for_pdf(&pdf, &[swp.clone()], &[swp.clone()]);
+        assert_eq!(already.len(), 1);
+
+        std::fs::write(pdf.with_extension("force"), b"../swp").unwrap();
+        let ignored = super::templates_for_pdf(&pdf, std::slice::from_ref(&accounts), &[accounts.clone(), swp]);
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored[0].id, "AccountsAP");
         let _ = std::fs::remove_dir_all(&root);
     }
 
