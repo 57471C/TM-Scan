@@ -9,6 +9,7 @@
   import { reviewFileHoldError } from '$lib/filehold.js';
   import { validateReviewFields } from '$lib/validation.js';
   import FlowChart from '$lib/FlowChart.svelte';
+  import { clearFlagOverride, setFlagOverride, shownFlag } from '$lib/templateFlags.js';
   import { cleanCapturedText } from '$lib/fieldCapture.js';
   import { fieldStyle } from '$lib/highlight.js';
   import { filterDocuments, queueRowText } from '$lib/queueFilter.js';
@@ -129,10 +130,11 @@
   let detecting = false;
   let sendingIntake = false;
   let forcingFileHold = false;
-  let templateFlagSaving = '';
   let templateFlagError = '';
   /** @type {Record<string, { enabled?: boolean, enabledFallback?: boolean }>} */
   let templateFlagOverrides = {};
+  /** @type {Record<string, Promise<void>>} */
+  let templateFlagChain = {};
   /** Filenames whose FileHold send is in flight. The checkbox is already clear. */
   /** @type {string[]} */
   let forceSending = [];
@@ -840,44 +842,45 @@
     return `${failed.length} documents could not be sent. ${failed[0].error}`;
   }
 
+  /** @param {{ id: string, enabled?: boolean, enabledFallback?: boolean }} flow @param {'enabled' | 'enabledFallback'} key */
   function shownTemplateFlag(flow, key) {
-    const over = templateFlagOverrides[flow.id];
-    if (over && Object.prototype.hasOwnProperty.call(over, key)) return over[key];
-    return flow[key] !== false;
+    return shownFlag(flow, templateFlagOverrides, key);
   }
 
-  async function saveTemplateFlag(flow, patch) {
-    templateFlagOverrides = {
-      ...templateFlagOverrides,
-      [flow.id]: { ...templateFlagOverrides[flow.id], ...patch }
-    };
+  /** @param {{ id: string }} flow @param {'enabled' | 'enabledFallback'} key */
+  function toggleTemplateFlag(flow, key) {
+    const id = flow.id;
+    const value = !shownTemplateFlag(flow, key);
+    templateFlagOverrides = setFlagOverride(templateFlagOverrides, id, key, value);
     templateFlagError = '';
-    templateFlagSaving = flow.id;
+    const previous = templateFlagChain[id] || Promise.resolve();
+    const run = previous.then(
+      () => persistTemplateFlag(id, key, value),
+      () => persistTemplateFlag(id, key, value)
+    );
+    templateFlagChain[id] = run;
+  }
+
+  /** @param {string} id @param {'enabled' | 'enabledFallback'} key @param {boolean} value */
+  async function persistTemplateFlag(id, key, value) {
+    if (templateFlagOverrides[id]?.[key] !== value) return;
     try {
       const response = await fetch('/api/template-flags', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: flow.id, ...patch })
+        body: JSON.stringify({ id, [key]: value })
       });
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         templateFlagError = body.message || 'Could not update the template';
-        const next = { ...templateFlagOverrides };
-        delete next[flow.id];
-        templateFlagOverrides = next;
+        templateFlagOverrides = clearFlagOverride(templateFlagOverrides, id, key, value);
         return;
       }
       await invalidateAll();
-      const next = { ...templateFlagOverrides };
-      delete next[flow.id];
-      templateFlagOverrides = next;
+      templateFlagOverrides = clearFlagOverride(templateFlagOverrides, id, key, value);
     } catch {
       templateFlagError = 'Could not update the template';
-      const next = { ...templateFlagOverrides };
-      delete next[flow.id];
-      templateFlagOverrides = next;
-    } finally {
-      if (templateFlagSaving === flow.id) templateFlagSaving = '';
+      templateFlagOverrides = clearFlagOverride(templateFlagOverrides, id, key, value);
     }
   }
 
@@ -1770,7 +1773,7 @@
             <p class="px-4 py-8 text-sm text-zinc-600 dark:text-zinc-400" data-templates-empty>No templates found.</p>
           {:else}
             <ul class="grid gap-3 p-4 sm:grid-cols-2" data-template-list>
-              {#each data.flows as flow}
+              {#each data.flows as flow (flow.id)}
                 {@const selectedTemplate = flow.id === data.selectedFlow?.id}
                 <li
                   class="motion-surface flex h-full flex-col rounded-xl border {selectedTemplate
@@ -1796,15 +1799,20 @@
                     </p>
                   </a>
                   {#if data.user?.admin}
-                    <div class="mt-auto flex flex-col gap-2 border-t px-4 py-3 {selectedTemplate ? 'border-sky-200 dark:border-sky-900' : 'border-zinc-200 dark:border-zinc-800'}">
+                    <div
+                      class="relative z-10 mt-auto flex flex-col gap-2 border-t px-4 py-3 {selectedTemplate ? 'border-sky-200 dark:border-sky-900' : 'border-zinc-200 dark:border-zinc-800'}"
+                      data-template-flags={flow.id}
+                      on:click|stopPropagation
+                    >
                       <label class="flex items-center gap-2 text-sm {selectedTemplate ? 'text-sky-950 dark:text-sky-50' : 'text-zinc-800 dark:text-zinc-200'}">
                         <input
                           class="h-4 w-4 accent-sky-600"
                           type="checkbox"
+                          name="template-enabled-{flow.id}"
+                          autocomplete="off"
                           data-enabled-intake={flow.id}
                           checked={shownTemplateFlag(flow, 'enabled')}
-                          disabled={templateFlagSaving === flow.id}
-                          on:change={(event) => saveTemplateFlag(flow, { enabled: event.currentTarget.checked })}
+                          on:click|preventDefault={() => toggleTemplateFlag(flow, 'enabled')}
                         />
                         Enabled for intake
                       </label>
@@ -1812,10 +1820,11 @@
                         <input
                           class="h-4 w-4 accent-sky-600"
                           type="checkbox"
+                          name="template-fallback-{flow.id}"
+                          autocomplete="off"
                           data-enabled-fallback={flow.id}
                           checked={shownTemplateFlag(flow, 'enabledFallback')}
-                          disabled={templateFlagSaving === flow.id}
-                          on:change={(event) => saveTemplateFlag(flow, { enabledFallback: event.currentTarget.checked })}
+                          on:click|preventDefault={() => toggleTemplateFlag(flow, 'enabledFallback')}
                         />
                         Enabled for fallback
                       </label>

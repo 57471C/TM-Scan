@@ -122,6 +122,13 @@ test('writing a flag keeps the other template fields and the file mode', async (
     await assert.rejects(() => writeTemplateFlags(dir, '../WHS_SWP', { enabled: true }), /Template not found/);
     await assert.rejects(() => writeTemplateFlags(dir, 'missing', { enabled: true }), /Template not found/);
     await assert.rejects(() => writeTemplateFlags(dir, 'WHS_SWP', {}), /Choose a flag/);
+    await Promise.all([
+      writeTemplateFlags(dir, 'WHS_SWP', { enabled: true }),
+      writeTemplateFlags(dir, 'WHS_SWP', { enabledFallback: true })
+    ]);
+    const together = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(together.enabled, true);
+    assert.equal(together.enabled_fallback, true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

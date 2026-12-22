@@ -46,14 +46,38 @@ export async function readTemplateFlows(dir) {
   return flows;
 }
 
+/** One write at a time per template file, so two flag toggles both stick. */
+const templateFlagWrites = new Map();
+
 /**
  * Write `enabled` and `enabled_fallback` on one template file.
  * Other fields stay as they are. The file mode is kept.
+ * Writes for the same file run one after another.
  * @param {string} dir
  * @param {string} id Filename stem, such as `WHS_SWP`.
  * @param {{ enabled?: boolean, enabledFallback?: boolean }} flags
  */
-export async function writeTemplateFlags(dir, id, flags) {
+export function writeTemplateFlags(dir, id, flags) {
+  const key = `${path.resolve(dir)}\0${id}`;
+  const previous = templateFlagWrites.get(key) || Promise.resolve();
+  const run = previous.then(
+    () => writeTemplateFlagsNow(dir, id, flags),
+    () => writeTemplateFlagsNow(dir, id, flags)
+  );
+  templateFlagWrites.set(key, run);
+  const forget = () => {
+    if (templateFlagWrites.get(key) === run) templateFlagWrites.delete(key);
+  };
+  run.then(forget, forget);
+  return run;
+}
+
+/**
+ * @param {string} dir
+ * @param {string} id
+ * @param {{ enabled?: boolean, enabledFallback?: boolean }} flags
+ */
+async function writeTemplateFlagsNow(dir, id, flags) {
   const stem = templateFileId(`${id}.json`);
   if (!stem || stem !== id) {
     throw Object.assign(new Error('Template not found'), { status: 404 });
