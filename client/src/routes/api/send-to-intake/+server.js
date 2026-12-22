@@ -34,12 +34,12 @@ export async function POST({ request, cookies, url }) {
       filenames: files,
       user
     });
-    return json({ sent: result.sent, failed: result.failed });
+    return json({ sent: result.sent, stayed: result.stayed, failed: result.failed });
   } catch (cause) {
     if (cause instanceof ShareError || cause?.name === 'ShareError') {
       throw error(cause.status || 400, cause.message);
     }
     console.error(cause);
-    throw error(500, 'Could not send this document to intake');
+    throw error(500, 'Could not send these documents to intake');
   }
 }

@@ -30,6 +30,7 @@
   let pending = '';
   let saving = false;
   let savingShare = false;
+  let savingFileHold = false;
 
   $: actionResult = form?.action === 'adminControl' ? form : null;
   $: swpMessage = form?.action === 'saveSwp' ? (form.ok ? 'Saved SWP API settings.' : form.error || 'Could not save') : '';
@@ -52,6 +53,9 @@
       ? form.baseDirectory
       : savedShare?.baseDirectory || '';
   $: shareState = describeShare(savedShare);
+  $: fileholdApi =
+    form?.action === 'saveFileHoldApi' && form.ok === true ? form.enabled === true : data.fileholdApi !== false;
+  $: fileholdMessage = form?.action === 'saveFileHoldApi' && form.ok !== true ? form.error || 'Could not save' : '';
 
   function describeShare(share) {
     if (!share) return '';
@@ -109,7 +113,7 @@
             <section class="flex flex-col rounded-lg border border-zinc-200 bg-white p-3 shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
               <h3 class="type-card-title">{service.label}</h3>
               <p class="mt-1 text-xs leading-5 text-zinc-600 dark:text-zinc-400">{service.detail}</p>
-              <div class="mt-auto flex flex-wrap gap-2 pt-3">
+              <div class="mt-auto flex flex-wrap items-center gap-2 pt-3">
                 {#each service.ops as op}
                   <form method="POST" action="?/adminControl" use:enhance={() => track(op.id)}>
                     <input type="hidden" name="op" value={op.id} />
@@ -123,7 +127,42 @@
                     </button>
                   </form>
                 {/each}
+                {#if service.label === 'Rust server'}
+                  <form
+                    method="POST"
+                    action="?/saveFileHoldApi"
+                    use:enhance={() => {
+                      savingFileHold = true;
+                      return async ({ update }) => {
+                        await update();
+                        savingFileHold = false;
+                      };
+                    }}
+                  >
+                    <input type="hidden" name="enabled" value={fileholdApi ? 'false' : 'true'} />
+                    <button
+                      class="motion-btn inline-flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs font-medium disabled:opacity-60 {fileholdApi
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200'
+                        : 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200'}"
+                      type="submit"
+                      role="switch"
+                      aria-checked={fileholdApi}
+                      aria-label="Enable FH API"
+                      data-fh-api-toggle
+                      data-fh-api-state={fileholdApi ? 'on' : 'off'}
+                      disabled={savingFileHold}
+                    >
+                      <span>Enable FH API</span>
+                      <span class="rounded-full px-1.5 py-px font-semibold {fileholdApi ? 'bg-emerald-600 text-white' : 'bg-amber-600 text-white'}" data-fh-api-label>
+                        {savingFileHold ? 'Saving…' : fileholdApi ? 'On' : 'Off'}
+                      </span>
+                    </button>
+                  </form>
+                {/if}
               </div>
+              {#if service.label === 'Rust server' && fileholdMessage}
+                <p class="mt-2 text-xs text-rose-700 dark:text-rose-300" role="status" data-fh-api-error>{fileholdMessage}</p>
+              {/if}
             </section>
           {/each}
         </div>

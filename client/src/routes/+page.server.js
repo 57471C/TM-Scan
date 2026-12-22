@@ -11,7 +11,7 @@ import {
   safePdfName,
   tableRow
 } from '$lib/access.js';
-import { activeShare } from '$lib/server/shareConfig.js';
+import { activeShare, loadShareSettings } from '$lib/server/shareConfig.js';
 import {
   ShareError,
   approveDocument,
@@ -36,7 +36,8 @@ function signedOut() {
     documents: [],
     selected: null,
     notice: null,
-    serverState: { running: false, detail: '' }
+    serverState: { running: false, detail: '' },
+    fileholdApiOff: false
   };
 }
 
@@ -82,9 +83,39 @@ function noticeFor(url, folder) {
     const extra = Number.isInteger(failed) && failed > 0 ? ` ${failed} could not be returned.` : '';
     return `Returned ${detectedName} to intake and removed its sidecar. The scanner will detect it on the next poll.${extra}`;
   }
+  const sentIntakeFailed = Number(url.searchParams.get('sentIntakeFailed') || '0');
+  const sentIntakeFailedExtra =
+    Number.isInteger(sentIntakeFailed) && sentIntakeFailed > 0 ? ` ${sentIntakeFailed} could not be sent.` : '';
+  const sentIntakeKept = Number(url.searchParams.get('sentIntakeKept') || '0');
+  const sentIntakeKeptExtra =
+    Number.isInteger(sentIntakeKept) && sentIntakeKept > 0
+      ? ` ${sentIntakeKept} already in intake ${sentIntakeKept === 1 ? 'was' : 'were'} left in place and ${sentIntakeKept === 1 ? 'its sidecar was' : 'their sidecars were'} removed.`
+      : '';
+  const sentIntakeCount = Number(url.searchParams.get('sentIntakeCount') || '');
+  if (Number.isInteger(sentIntakeCount) && sentIntakeCount > 1) {
+    return `Moved ${sentIntakeCount} documents to intake and removed their sidecars.${sentIntakeFailedExtra}${sentIntakeKeptExtra}`;
+  }
   const sentIntakeName = safePdfName(url.searchParams.get('sentIntake') || '');
   if (sentIntakeName) {
-    return `Sent ${sentIntakeName} back to intake and removed its sidecar. The scanner will detect it on the next poll.`;
+    return `Moved ${sentIntakeName} to intake and removed its sidecar.${sentIntakeFailedExtra}${sentIntakeKeptExtra}`;
+  }
+  const forcedFailed = Number(url.searchParams.get('forcedFileHoldFailed') || '0');
+  const forcedFailedExtra =
+    Number.isInteger(forcedFailed) && forcedFailed > 0 ? ` ${forcedFailed} could not be sent.` : '';
+  const forcedCount = Number(url.searchParams.get('forcedFileHoldCount') || '');
+  if (Number.isInteger(forcedCount) && forcedCount > 1) {
+    return `Sent ${forcedCount} documents to FileHold and moved them to archive.${forcedFailedExtra}`;
+  }
+  const forcedName = safePdfName(url.searchParams.get('forcedFileHold') || '');
+  if (forcedName) {
+    return `Sent ${forcedName} to FileHold and moved it to archive.${forcedFailedExtra}`;
+  }
+  const sentIntakeKeptName = safePdfName(url.searchParams.get('sentIntakeKeptName') || '');
+  if (sentIntakeKeptName) {
+    return `Left ${sentIntakeKeptName} in place. It is already in intake, and its sidecar was removed.${sentIntakeFailedExtra}`;
+  }
+  if (Number.isInteger(sentIntakeKept) && sentIntakeKept > 0) {
+    return `Left ${sentIntakeKept} documents in place. They are already in intake, and their sidecars were removed.${sentIntakeFailedExtra}`;
   }
   const relocatedName = safePdfName(url.searchParams.get('relocated') || '');
   if (relocatedName) {
@@ -122,6 +153,7 @@ export async function load({ url, cookies }) {
     (cause) => ({ text: '', error: cause?.message || 'Could not read service status' })
   );
   const share = await activeShare();
+  const fileholdApiOff = isAdmin(user) ? (await loadShareSettings()).fileholdApi === false : false;
   const [workspace, status] = await Promise.all([loadWorkspace(share, folder, user), statusPromise]);
   const serverState = status.text
     ? rustServerState(status.text)
@@ -158,7 +190,8 @@ export async function load({ url, cookies }) {
     })),
     selectedFlow,
     notice: noticeFor(url, folder),
-    serverState
+    serverState,
+    fileholdApiOff
   };
 
   return payload;

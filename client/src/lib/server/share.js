@@ -2,6 +2,7 @@ import { copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unli
 import path from 'node:path';
 import {
   FOLDERS,
+  INTAKE_MOVE_FOLDERS,
   HR_API_FIELDS,
   JOBCARD_API_FIELDS,
   SWP_API_FIELDS,
@@ -27,6 +28,8 @@ import { indexRowFromSummary, workspaceLists } from '../documents.js';
 import { metricsLogText } from '../metrics.js';
 import { forgetDocument, loadDocumentRows, recordDocument, seedDocumentsOnce } from './documents.js';
 import { forgetStage, recordStage } from './metrics.js';
+import { configFilePath, loadShareSettings } from './shareConfig.js';
+import { ForceFileHoldError, runForceFileHold } from './forceFileHold.js';
 
 export class ShareError extends Error {
   /**
@@ -1253,72 +1256,98 @@ export function intakeDirectoryForTemplate({ template, shareIntake }) {
 }
 
 /**
- * Move one review or processed PDF back to its template intake.
- * The sidecar and a same-stem CSV are deleted so the scanner treats the PDF as new.
+ * JSON or CSV path that shares a PDF stem and stays inside its folder.
+ * @param {string} pdfPath
+ * @param {string} folderDir
+ * @param {'.json' | '.csv'} extension
+ */
+function stemCompanion(pdfPath, folderDir, extension) {
+  const full = pdfPath.replace(/\.pdf$/i, extension);
+  if (path.dirname(path.resolve(full)) !== path.resolve(folderDir)) return null;
+  return full;
+}
+
+/**
+ * Move one PDF into the share intake folder and delete its JSON and CSV.
+ * A missing companion is skipped. A PDF already in intake stays put, and its local JSON and CSV are still deleted.
+ * The scanner is not called.
  * @param {{ root: string | Record<string, string>, folder: string, filename: string, user: { username: string, templates?: string[] } }} input
+ * @returns {Promise<{ filename: string, moved: boolean }>}
  */
 async function sendDocumentToIntake({ root, folder, filename, user }) {
   if (!isAdmin(user)) throw new ShareError('Admin only', 403);
-  if (folder !== 'review' && folder !== 'processed') {
-    throw new ShareError('Documents can only be sent to intake from review or processed');
+  if (!INTAKE_MOVE_FOLDERS.includes(folder)) {
+    throw new ShareError('Documents can only be sent to intake from review, exceptions, processed, or archive');
   }
   const name = safePdfName(filename);
   if (!name) throw new ShareError('Document not found', 404);
   const templates = await loadTemplateIndex(folderDirectory(root, 'templates') || '');
   const located = await findFolderFile(root, folder, name, templates, user);
   if (!located) throw new ShareError('Document not found', 404);
-  const group = documentGroup(located.path);
-  if (!group) throw new ShareError('Document not found', 404);
-  if ((await folderEntryKind(group.pdf, located.dir)) !== 'file') {
+  if ((await folderEntryKind(located.path, located.dir)) !== 'file') {
     throw new ShareError('Document not found', 404);
   }
+  const jsonPath = stemCompanion(located.path, located.dir, '.json');
+  const csvPath = stemCompanion(located.path, located.dir, '.csv');
+  if (!jsonPath || !csvPath) throw new ShareError('Document not found', 404);
 
-  const read = await readSidecar(group.json);
+  const read = await readSidecar(jsonPath);
   const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
   if (!canSeeDocument(user, summary, folder) && !located.outbound) {
     throw new ShareError('Document not found', 404);
   }
-  const templateId = summary.template_id ? String(summary.template_id).trim() : '';
-  if (!templateId) throw new ShareError('This document has no template');
-  const template = templates.get(templateId);
-  if (!template) throw new ShareError(`Template ${templateId} was not found`);
 
-  const intakeDir = intakeDirectoryForTemplate({
-    template,
-    shareIntake: folderDirectory(root, 'intake')
-  });
-  const placedName = await placedPdfName(intakeDir, name);
-  const destPdf = fileInDirectory(intakeDir, placedName);
-  if (!destPdf) throw new ShareError('This document has no template intake folder');
-  if (path.resolve(path.dirname(destPdf)) === path.resolve(located.dir)) {
-    throw new ShareError('This document has no template intake folder');
-  }
-  if (!isFileHoldPath(intakeDir) && (await pathExists(destPdf))) {
+  const intakeDir = folderDirectory(root, 'intake');
+  if (!intakeDir) throw new ShareError('Intake folder is not available');
+  if (path.resolve(located.dir) === path.resolve(intakeDir)) {
     throw new ShareError(`${name} is already in intake`);
   }
+  const destPdf = fileInDirectory(intakeDir, name);
+  if (!destPdf) throw new ShareError('Intake folder is not available');
+
+  const sentAt = new Date();
+  const intakeCsv = stemCompanion(destPdf, intakeDir, '.csv');
+  const leaveInPlace = async () => {
+    await removeCompanion(jsonPath, located.dir);
+    await removeCompanion(csvPath, located.dir);
+    if (intakeCsv) await removeCompanion(intakeCsv, intakeDir);
+    await rememberDocument({
+      fromFolder: folder,
+      fromFilename: name,
+      folder,
+      filename: name,
+      summary: summarizeDocument(name, null, 'missing'),
+      outbound: located.outbound,
+      outboundIds: located.outbound ? outboundIdsFor(templates, located.dir) : [],
+      at: sentAt
+    });
+    return { filename: name, moved: false };
+  };
+
+  if (await pathExists(destPdf)) return leaveInPlace();
 
   await mkdir(intakeDir, { recursive: true });
+  if (await pathExists(destPdf)) return leaveInPlace();
+
+  await moveEntry(located.path, destPdf);
   try {
-    const destGroup = documentGroup(destPdf);
-    if (destGroup) {
-      await removeCompanion(destGroup.json, intakeDir);
-      await removeCompanion(destGroup.csv, intakeDir);
-    }
-    await moveEntry(group.pdf, destPdf);
-    await removeCompanion(group.json, located.dir);
-    await removeCompanion(group.csv, located.dir);
+    await removeCompanion(jsonPath, located.dir);
+    await removeCompanion(csvPath, located.dir);
+    const intakeJson = stemCompanion(destPdf, intakeDir, '.json');
+    if (intakeJson) await removeCompanion(intakeJson, intakeDir);
+    if (intakeCsv) await removeCompanion(intakeCsv, intakeDir);
   } catch (error) {
     try {
-      if (await pathExists(destPdf)) await moveEntry(destPdf, group.pdf);
+      if (await pathExists(destPdf)) await moveEntry(destPdf, located.path);
     } catch (rollbackError) {
       console.error(rollbackError);
     }
     throw error;
   }
-  const sentAt = new Date();
+
   await recordStage({
     fromFilename: name,
-    filename: placedName,
+    filename: name,
     templateId: summary.template_id,
     status: 'intake',
     at: sentAt
@@ -1327,22 +1356,22 @@ async function sendDocumentToIntake({ root, folder, filename, user }) {
     fromFolder: folder,
     fromFilename: name,
     folder: 'intake',
-    filename: placedName,
-    summary: summarizeDocument(placedName, null, 'missing'),
+    filename: name,
+    summary: summarizeDocument(name, null, 'missing'),
     at: sentAt
   });
-  return { filename: placedName };
+  return { filename: name, moved: true };
 }
 
 /**
- * Return review or processed PDFs to the intake folder of each document's template.
- * Admin only. A template without its own intake uses the share intake folder.
+ * Move selected PDFs into the share intake folder and delete their JSON and CSV files.
+ * Admin only. Review, exceptions, processed, and archive are accepted. The scanner is not called.
  * @param {{ root: string | Record<string, string>, folder: string, filenames: string[], user: { username: string, templates?: string[] } }} input
  */
 export async function sendDocumentsToIntake({ root, folder, filenames, user }) {
   if (!isAdmin(user)) throw new ShareError('Admin only', 403);
-  if (folder !== 'review' && folder !== 'processed') {
-    throw new ShareError('Documents can only be sent to intake from review or processed');
+  if (!INTAKE_MOVE_FOLDERS.includes(folder)) {
+    throw new ShareError('Documents can only be sent to intake from review, exceptions, processed, or archive');
   }
   /** @type {string[]} */
   const unique = [];
@@ -1359,21 +1388,101 @@ export async function sendDocumentsToIntake({ root, folder, filenames, user }) {
   /** @type {string[]} */
   const sent = [];
   /** @type {string[]} */
+  const stayed = [];
+  /** @type {string[]} */
   const failed = [];
   /** @type {unknown} */
   let lastError = null;
   for (const name of unique) {
     try {
       const result = await sendDocumentToIntake({ root, folder, filename: name, user });
-      sent.push(result.filename);
+      if (result.moved) sent.push(result.filename);
+      else stayed.push(result.filename);
     } catch (cause) {
       failed.push(name);
       lastError = cause;
     }
   }
-  if (sent.length === 0) {
+  if (sent.length === 0 && stayed.length === 0) {
     if (lastError instanceof ShareError || lastError?.name === 'ShareError') throw lastError;
     throw new ShareError('Document not found', 404);
+  }
+  return { sent, stayed, failed };
+}
+
+/**
+ * Upload selected processed PDFs through the scanner's FileHold path and move
+ * each accepted PDF and sidecar to archive. Admin only, and only while
+ * filehold_api is false. This does not write that flag.
+ * @param {{ root: string | Record<string, string>, filenames: string[], user: { username: string, templates?: string[] }, configFile?: string, run?: typeof runForceFileHold, bin?: string, env?: NodeJS.ProcessEnv, cwd?: string }} input
+ */
+export async function forceDocumentsToFileHold({ root, filenames, user, configFile, run, bin, env, cwd }) {
+  if (!isAdmin(user)) throw new ShareError('Admin only', 403);
+  const file = configFile || configFilePath();
+  const settings = await loadShareSettings(file);
+  if (settings.fileholdApi !== false) throw new ShareError('FileHold API is enabled', 409);
+
+  /** @type {string[]} */
+  const unique = [];
+  const seen = new Set();
+  for (const raw of filenames || []) {
+    const name = safePdfName(String(raw || ''));
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  if (unique.length === 0) throw new ShareError('Choose a document to send');
+  if (unique.length > 200) throw new ShareError('Too many documents selected');
+
+  const templates = await templatesForFolder(root, 'processed');
+  /** @type {string[]} */
+  const present = [];
+  /** @type {{ file: string, error: string }[]} */
+  const failed = [];
+  for (const name of unique) {
+    const located = await findFolderFile(root, 'processed', name, templates, user);
+    if (!located) {
+      failed.push({ file: name, error: 'Document not found' });
+      continue;
+    }
+    const info = await realFileInside(located.path);
+    if (!info) {
+      failed.push({ file: name, error: 'Document not found' });
+      continue;
+    }
+    const read = await readSidecar(sidecarPath(located.path));
+    const summary = withTemplate(summarizeDocument(name, read.sidecar, read.state), templates);
+    if (!canSeeDocument(user, summary, 'processed') && !located.outbound) {
+      failed.push({ file: name, error: 'Document not found' });
+      continue;
+    }
+    present.push(name);
+  }
+  if (present.length === 0) {
+    throw new ShareError(failed[0]?.error || 'Document not found', 404);
+  }
+
+  const invoke = run || runForceFileHold;
+  let result;
+  try {
+    result = await invoke(present, { bin, env, cwd, configFile: file });
+  } catch (cause) {
+    if (cause instanceof ForceFileHoldError || cause?.name === 'ForceFileHoldError') {
+      throw new ShareError(cause.message, cause.status || 500);
+    }
+    throw new ShareError('Could not send these documents to FileHold', 500);
+  }
+  const sent = (Array.isArray(result?.sent) ? result.sent : []).filter(
+    (name) => typeof name === 'string' && present.includes(name)
+  );
+  for (const item of Array.isArray(result?.failed) ? result.failed : []) {
+    const itemFile = typeof item?.file === 'string' ? item.file : '';
+    if (!itemFile || !present.includes(itemFile) || sent.includes(itemFile)) continue;
+    const error = typeof item?.error === 'string' && item.error ? item.error : 'FileHold upload failed';
+    failed.push({ file: itemFile, error });
+  }
+  if (sent.length === 0 && failed.length === 0) {
+    throw new ShareError('Could not send these documents to FileHold', 500);
   }
   return { sent, failed };
 }

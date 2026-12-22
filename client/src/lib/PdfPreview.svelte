@@ -5,7 +5,7 @@
   import { initialPreviewZoom } from '$lib/pdfZoom.js';
 
   const dispatch = createEventDispatcher();
-  const ZOOM_MIN = 0.5;
+  const ZOOM_MIN = 0.1;
   const ZOOM_MAX = 2.5;
   const ZOOM_STEP = 0.25;
   const STAGGER_MS = [0, 25, 45, 60];
@@ -40,11 +40,19 @@
   let marqueeEl = null;
   /** @type {null | { pointerId: number, frame: HTMLElement, x0: number, y0: number, x1: number, y1: number }} */
   let drag = null;
+  /** @type {null | { pointerId: number, x: number, y: number, scrollLeft: number, scrollTop: number, moved: boolean }} */
+  let pan = null;
+  let panning = false;
 
   function cancelDrag() {
     marqueeEl?.remove();
     marqueeEl = null;
     drag = null;
+  }
+
+  function cancelPan() {
+    pan = null;
+    panning = false;
   }
 
   /** @param {PointerEvent} event */
@@ -143,6 +151,52 @@
   }
 
   $: if (!captureActive) cancelDrag();
+  $: if (captureActive) cancelPan();
+
+  /** @param {PointerEvent} event */
+  function startPan(event) {
+    if (captureActive || status !== 'ready' || event.button !== 0 || !viewportEl) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest('button, a, input, textarea, select')) return;
+    pan = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      scrollLeft: viewportEl.scrollLeft,
+      scrollTop: viewportEl.scrollTop,
+      moved: false
+    };
+  }
+
+  /** @param {PointerEvent} event */
+  function movePan(event) {
+    if (!pan || event.pointerId !== pan.pointerId || !viewportEl) return;
+    const dx = event.clientX - pan.x;
+    const dy = event.clientY - pan.y;
+    if (!pan.moved) {
+      if (Math.hypot(dx, dy) < 4) return;
+      pan.moved = true;
+      panning = true;
+      viewportEl.setPointerCapture(event.pointerId);
+    }
+    viewportEl.scrollLeft = pan.scrollLeft - dx;
+    viewportEl.scrollTop = pan.scrollTop - dy;
+  }
+
+  /** @param {PointerEvent} event */
+  function endPan(event) {
+    if (!pan || event.pointerId !== pan.pointerId) return;
+    const moved = pan.moved;
+    cancelPan();
+    if (!moved) return;
+    const blockClick = (clickEvent) => {
+      clickEvent.preventDefault();
+      clickEvent.stopPropagation();
+      window.removeEventListener('click', blockClick, true);
+    };
+    window.addEventListener('click', blockClick, true);
+    setTimeout(() => window.removeEventListener('click', blockClick, true), 0);
+  }
 
   function clampZoom(next) {
     return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(next * 100) / 100));
@@ -458,8 +512,13 @@
 >
   <div
     bind:this={viewportEl}
-    class="min-h-0 flex-1 overflow-auto p-3 pb-14"
+    class="min-h-0 flex-1 overflow-auto p-3 pb-14 {!captureActive && status === 'ready' ? (panning ? 'cursor-grabbing select-none' : 'cursor-grab') : ''}"
+    data-panning={panning ? 'true' : 'false'}
     on:wheel={onWheel}
+    on:pointerdown={startPan}
+    on:pointermove={movePan}
+    on:pointerup={endPan}
+    on:pointercancel={endPan}
   >
     {#if status === 'loading'}
       <p class="px-2 py-6 text-center text-sm text-zinc-600 dark:text-zinc-400">Rendering PDF…</p>
@@ -470,7 +529,7 @@
     <div
       bind:this={host}
       class="mx-auto space-y-3"
-      style="width: {Math.round(zoom * 100)}%; min-width: 100%;"
+      style="width: {Math.round(zoom * 100)}%;"
       on:pointerdown={startCapture}
       on:pointermove={moveCapture}
       on:pointerup={endCapture}

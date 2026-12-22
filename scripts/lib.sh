@@ -308,12 +308,33 @@ start_server() {
   )
 }
 
+# Vite's environment does not source a login shell, so rustup's cargo is
+# often missing from PATH. The toolchain still lives in ~/.cargo/bin.
+cargo_path() {
+  if command -v cargo >/dev/null 2>&1; then
+    printf '%s' "$PATH"
+    return 0
+  fi
+  local bin=${CARGO_HOME:-${HOME:-}/.cargo}/bin
+  if [[ -x "$bin/cargo" ]]; then
+    printf '%s' "$bin:$PATH"
+    return 0
+  fi
+  return 1
+}
+
 build_server() {
   if dry_run; then
     log_line "build-server: dry-run cargo build --release"
     return 0
   fi
-  (cd "$SERVER_DIR" && cargo build --release)
+  local found
+  if ! found=$(cargo_path); then
+    log_line "build-server: cargo was not found"
+    echo "cargo was not found." >&2
+    return 1
+  fi
+  (cd "$SERVER_DIR" && PATH="$found" cargo build --release)
   log_line "build-server: built $SERVER_BIN"
 }
 

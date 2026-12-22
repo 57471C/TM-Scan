@@ -11,6 +11,10 @@ fn default_max_concurrent() -> usize {
     4
 }
 
+fn default_filehold_api() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
     pub intake: PathBuf,
@@ -37,6 +41,26 @@ pub struct Config {
     /// the JSON paths. Templates stay in [`crate::template::TEMPLATE_DIR`].
     #[serde(default)]
     pub base_directory: String,
+    /// When false, processed PDFs are not posted or moved. Omitted means on.
+    #[serde(default = "default_filehold_api")]
+    pub filehold_api: bool,
+}
+
+/// True unless config JSON sets `filehold_api` to false.
+/// A missing file or a value other than false keeps FileHold posts on.
+pub fn filehold_api_enabled() -> bool {
+    let path = std::env::var("TM_SCAN_CONFIG").unwrap_or_else(|_| "config.json".to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => filehold_api_from_config_text(&text),
+        Err(_) => true,
+    }
+}
+
+pub fn filehold_api_from_config_text(text: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return true;
+    };
+    value.get("filehold_api") != Some(&serde_json::Value::Bool(false))
 }
 
 impl Config {
@@ -491,6 +515,7 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.base_directory.is_empty());
+        assert!(cfg.filehold_api);
         cfg.apply_defaults();
         assert_eq!(
             cfg.intake,
@@ -500,6 +525,25 @@ mod tests {
             cfg.processed,
             PathBuf::from("/mnt/k_drive/Temp/TM-Scan/processed")
         );
+    }
+
+    #[test]
+    fn filehold_api_defaults_on_and_only_false_disables_it() {
+        assert!(filehold_api_from_config_text("{}"));
+        assert!(filehold_api_from_config_text(r#"{"filehold_api":true}"#));
+        assert!(filehold_api_from_config_text(r#"{"filehold_api":"off"}"#));
+        assert!(filehold_api_from_config_text("not json"));
+        assert!(!filehold_api_from_config_text(r#"{"filehold_api":false}"#));
+        let disabled: Config = serde_json::from_str(
+            r#"{
+                "intake": "/mnt/k_drive/Temp/TM-Scan/intake",
+                "review": "/mnt/k_drive/Temp/TM-Scan/review",
+                "processed": "/mnt/k_drive/Temp/TM-Scan/processed",
+                "filehold_api": false
+            }"#,
+        )
+        .unwrap();
+        assert!(!disabled.filehold_api);
     }
 
     #[test]

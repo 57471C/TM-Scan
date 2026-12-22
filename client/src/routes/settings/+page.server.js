@@ -2,7 +2,7 @@ import { fail, redirect } from '@sveltejs/kit';
 import { isAdmin } from '$lib/access.js';
 import { adminStatus, readAdminLog, runAdminOp } from '$lib/server/admin.js';
 import { SWP_API_DEFAULTS, SwpConfigError } from '$lib/swpApi.js';
-import { ShareConfigError, loadShareSettings, saveBaseDirectory } from '$lib/server/shareConfig.js';
+import { ShareConfigError, loadShareSettings, saveBaseDirectory, saveFileHoldApi } from '$lib/server/shareConfig.js';
 import { echoSwpField, loadSwpSettings, saveSwpConfig } from '$lib/server/swpApi.js';
 import { userFromCookies } from '$lib/server/users.js';
 
@@ -33,7 +33,8 @@ export async function load({ cookies }) {
     log,
     swp: swp.config,
     swpError: swp.error,
-    share
+    share,
+    fileholdApi: share?.fileholdApi !== false
   };
 }
 
@@ -83,6 +84,25 @@ export const actions = {
         action: 'saveShare',
         error: known ? cause.message : 'Could not save the base directory',
         baseDirectory
+      });
+    }
+  },
+
+  saveFileHoldApi: async ({ request, cookies }) => {
+    const user = await adminUser(cookies);
+    if (!user) return fail(403, { action: 'saveFileHoldApi', error: 'Admin only' });
+    const data = await request.formData();
+    const enabled = String(data.get('enabled') || '');
+    try {
+      const saved = await saveFileHoldApi(enabled);
+      return { action: 'saveFileHoldApi', ok: true, enabled: saved.enabled };
+    } catch (cause) {
+      const known = cause instanceof ShareConfigError || cause?.name === 'ShareConfigError';
+      if (!known) console.error('Could not save the FileHold API setting');
+      return fail(known ? cause.status || 400 : 500, {
+        action: 'saveFileHoldApi',
+        error: known ? cause.message : 'Could not save the FileHold API setting',
+        enabled
       });
     }
   },

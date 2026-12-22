@@ -1516,11 +1516,12 @@ test('clearOrphanCompanions deletes a sidecar that has no PDF', async () => {
   }
 });
 
-test('admin send to intake deletes the sidecar and uses the template intake', async () => {
+test('admin send to intake moves the pdf and deletes the json and csv', async () => {
   const root = await makeShare();
   const prodIn = await mkdtemp(path.join(tmpdir(), 'tm-scan-prod-in-'));
   const prodReview = await mkdtemp(path.join(tmpdir(), 'tm-scan-prod-review-'));
   const prodOut = await mkdtemp(path.join(tmpdir(), 'tm-scan-prod-out-'));
+  const archiveDir = await mkdtemp(path.join(tmpdir(), 'tm-scan-archive-'));
   try {
     await writeFile(
       path.join(root, 'templates', 'Production_jobcard.json'),
@@ -1538,6 +1539,8 @@ test('admin send to intake deletes the sidecar and uses the template intake', as
     );
     await writeFile(path.join(root, 'review', 'scan.csv'), 'old,row\n');
     await writeFile(path.join(root, 'intake', 'scan.json'), '{"stale":true}\n');
+    await writeFile(path.join(root, 'intake', 'scan.csv'), 'stale,csv\n');
+    await writeFile(path.join(root, 'intake', 'busy.json'), '{"keep":true}\n');
 
     await writeFile(path.join(prodReview, 'job.pdf'), '%PDF-1.4 job\n');
     await writeFile(
@@ -1545,25 +1548,30 @@ test('admin send to intake deletes the sidecar and uses the template intake', as
       `${JSON.stringify(sidecar({ template_id: 'Production_jobcard', source_file: 'job.pdf' }))}\n`
     );
     await writeFile(path.join(prodReview, 'job.csv'), 'job,row\n');
-    await writeFile(path.join(prodIn, 'job.json'), '{"stale":true}\n');
-    await writeFile(path.join(prodIn, 'job.csv'), 'stale,csv\n');
 
     await writeFile(path.join(prodOut, 'done.pdf'), '%PDF-1.4 done\n');
     await writeFile(
       path.join(prodOut, 'done.json'),
       `${JSON.stringify(sidecar({ template_id: 'Production_jobcard', source_file: 'done.pdf' }))}\n`
     );
+    await writeFile(path.join(prodOut, 'done.csv'), 'done,row\n');
+
+    await writeFile(path.join(root, 'exceptions', 'odd.pdf'), '%PDF-1.4 odd\n');
+    await writeFile(path.join(root, 'exceptions', 'odd.json'), `${JSON.stringify(sidecar({ source_file: 'odd.pdf' }))}\n`);
+    await writeFile(path.join(archiveDir, 'old.pdf'), '%PDF-1.4 old\n');
+    await writeFile(path.join(archiveDir, 'old.csv'), 'old,row\n');
 
     await writeFile(path.join(root, 'review', 'bare.pdf'), '%PDF-1.4 bare\n');
-    await writeFile(
-      path.join(root, 'review', 'bare.json'),
-      `${JSON.stringify(sidecar({ template_id: null, status: 'unmatched', fields: {}, source_file: 'bare.pdf' }))}\n`
-    );
-    await writeFile(path.join(root, 'review', 'ghost.pdf'), '%PDF-1.4 ghost\n');
-    await writeFile(
-      path.join(root, 'review', 'ghost.json'),
-      `${JSON.stringify(sidecar({ template_id: 'missing-template', source_file: 'ghost.pdf' }))}\n`
-    );
+
+    const share = {
+      root,
+      intake: path.join(root, 'intake'),
+      review: path.join(root, 'review'),
+      exceptions: path.join(root, 'exceptions'),
+      processed: path.join(root, 'processed'),
+      templates: path.join(root, 'templates'),
+      archive: archiveDir
+    };
 
     await assert.rejects(
       () => sendDocumentsToIntake({ root, folder: 'review', filenames: ['scan.pdf'], user: swpUser }),
@@ -1573,66 +1581,93 @@ test('admin send to intake deletes the sidecar and uses the template intake', as
     assert.equal(await readFile(path.join(root, 'review', 'scan.json'), 'utf8') !== '', true);
 
     await assert.rejects(
-      () => sendDocumentsToIntake({ root, folder: 'exceptions', filenames: ['scan.pdf'], user: admin }),
-      (error) => error instanceof ShareError && /review or processed/.test(error.message)
+      () => sendDocumentsToIntake({ root, folder: 'intake', filenames: ['scan.pdf'], user: admin }),
+      (error) => error instanceof ShareError && /review, exceptions, processed, or archive/.test(error.message)
     );
     await assert.rejects(
       () => sendDocumentsToIntake({ root, folder: 'review', filenames: ['../scan.pdf'], user: admin }),
       (error) => error instanceof ShareError && /Choose a document/.test(error.message)
     );
-    await assert.rejects(
-      () => sendDocumentsToIntake({ root, folder: 'review', filenames: ['bare.pdf'], user: admin }),
-      (error) => error instanceof ShareError && /no template/.test(error.message)
-    );
-    await assert.rejects(
-      () => sendDocumentsToIntake({ root, folder: 'review', filenames: ['ghost.pdf'], user: admin }),
-      (error) => error instanceof ShareError && /not found/.test(error.message)
-    );
-    assert.equal(await readFile(path.join(root, 'review', 'bare.pdf'), 'utf8'), '%PDF-1.4 bare\n');
-    assert.equal(await readFile(path.join(root, 'review', 'ghost.json'), 'utf8') !== '', true);
 
     const reviewResult = await sendDocumentsToIntake({
       root,
       folder: 'review',
-      filenames: ['scan.pdf', 'scan.pdf', 'job.pdf'],
+      filenames: ['scan.pdf', 'scan.pdf', 'job.pdf', 'bare.pdf'],
       user: admin
     });
-    assert.deepEqual(reviewResult.sent, ['scan.pdf', 'job.pdf']);
+    assert.deepEqual(reviewResult.sent, ['scan.pdf', 'job.pdf', 'bare.pdf']);
+    assert.deepEqual(reviewResult.stayed, []);
     assert.deepEqual(reviewResult.failed, []);
     assert.equal(await readFile(path.join(root, 'intake', 'scan.pdf'), 'utf8'), '%PDF-1.4 scan\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'scan.json')));
+    await assert.rejects(readFile(path.join(root, 'intake', 'scan.csv')));
     await assert.rejects(readFile(path.join(root, 'review', 'scan.pdf')));
     await assert.rejects(readFile(path.join(root, 'review', 'scan.json')));
     await assert.rejects(readFile(path.join(root, 'review', 'scan.csv')));
-    await assert.rejects(readFile(path.join(root, 'intake', 'scan.json')));
-    assert.equal(await readFile(path.join(prodIn, 'job.pdf'), 'utf8'), '%PDF-1.4 job\n');
+    assert.equal(await readFile(path.join(root, 'intake', 'job.pdf'), 'utf8'), '%PDF-1.4 job\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'job.json')));
+    await assert.rejects(readFile(path.join(root, 'intake', 'job.csv')));
     await assert.rejects(readFile(path.join(prodReview, 'job.pdf')));
     await assert.rejects(readFile(path.join(prodReview, 'job.json')));
     await assert.rejects(readFile(path.join(prodReview, 'job.csv')));
-    await assert.rejects(readFile(path.join(prodIn, 'job.json')));
-    await assert.rejects(readFile(path.join(prodIn, 'job.csv')));
+    await assert.rejects(readFile(path.join(prodIn, 'job.pdf')));
+    assert.equal(await readFile(path.join(root, 'intake', 'bare.pdf'), 'utf8'), '%PDF-1.4 bare\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'bare.json')));
+    assert.equal(await readFile(path.join(root, 'intake', 'busy.json'), 'utf8'), '{"keep":true}\n');
 
     const processedResult = await sendDocumentsToIntake({
-      root,
+      root: share,
       folder: 'processed',
       filenames: ['done.pdf'],
       user: admin
     });
     assert.deepEqual(processedResult.sent, ['done.pdf']);
-    assert.equal(await readFile(path.join(prodIn, 'done.pdf'), 'utf8'), '%PDF-1.4 done\n');
+    assert.equal(await readFile(path.join(root, 'intake', 'done.pdf'), 'utf8'), '%PDF-1.4 done\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'done.json')));
+    await assert.rejects(readFile(path.join(root, 'intake', 'done.csv')));
     await assert.rejects(readFile(path.join(prodOut, 'done.pdf')));
     await assert.rejects(readFile(path.join(prodOut, 'done.json')));
+    await assert.rejects(readFile(path.join(prodOut, 'done.csv')));
+    await assert.rejects(readFile(path.join(prodIn, 'done.pdf')));
+
+    const exceptionsResult = await sendDocumentsToIntake({
+      root: share,
+      folder: 'exceptions',
+      filenames: ['odd.pdf'],
+      user: admin
+    });
+    assert.deepEqual(exceptionsResult.sent, ['odd.pdf']);
+    assert.equal(await readFile(path.join(root, 'intake', 'odd.pdf'), 'utf8'), '%PDF-1.4 odd\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'odd.json')));
+    await assert.rejects(readFile(path.join(root, 'exceptions', 'odd.json')));
+
+    const archiveResult = await sendDocumentsToIntake({
+      root: share,
+      folder: 'archive',
+      filenames: ['old.pdf'],
+      user: admin
+    });
+    assert.deepEqual(archiveResult.sent, ['old.pdf']);
+    assert.equal(await readFile(path.join(root, 'intake', 'old.pdf'), 'utf8'), '%PDF-1.4 old\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'old.csv')));
+    await assert.rejects(readFile(path.join(archiveDir, 'old.pdf')));
+    await assert.rejects(readFile(path.join(archiveDir, 'old.csv')));
 
     await writeFile(path.join(root, 'review', 'scan.pdf'), '%PDF-1.4 again\n');
     await writeFile(
       path.join(root, 'review', 'scan.json'),
       `${JSON.stringify(sidecar({ source_file: 'scan.pdf' }))}\n`
     );
-    await assert.rejects(
-      () => sendDocumentsToIntake({ root, folder: 'review', filenames: ['scan.pdf'], user: admin }),
-      (error) => error instanceof ShareError && /already in intake/.test(error.message)
-    );
+    await writeFile(path.join(root, 'review', 'scan.csv'), 'again,row\n');
+    await writeFile(path.join(root, 'intake', 'scan.csv'), 'intake,row\n');
+    const stayed = await sendDocumentsToIntake({ root, folder: 'review', filenames: ['scan.pdf'], user: admin });
+    assert.deepEqual(stayed.sent, []);
+    assert.deepEqual(stayed.stayed, ['scan.pdf']);
     assert.equal(await readFile(path.join(root, 'review', 'scan.pdf'), 'utf8'), '%PDF-1.4 again\n');
+    await assert.rejects(readFile(path.join(root, 'review', 'scan.json')));
+    await assert.rejects(readFile(path.join(root, 'review', 'scan.csv')));
     assert.equal(await readFile(path.join(root, 'intake', 'scan.pdf'), 'utf8'), '%PDF-1.4 scan\n');
+    await assert.rejects(readFile(path.join(root, 'intake', 'scan.csv')));
 
     const listed = await loadWorkspace(root, 'review', admin);
     assert.equal(listed.documents.some((doc) => doc.filename === 'scan.pdf'), true);
@@ -1642,5 +1677,6 @@ test('admin send to intake deletes the sidecar and uses the template intake', as
     await rm(prodIn, { recursive: true, force: true });
     await rm(prodReview, { recursive: true, force: true });
     await rm(prodOut, { recursive: true, force: true });
+    await rm(archiveDir, { recursive: true, force: true });
   }
 });

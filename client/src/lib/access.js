@@ -3,6 +3,9 @@ import { hasLookupFailure } from './validation.js';
 /** Share folders the review UI is allowed to open. Archive is the admin list at OutPut/-Archive. */
 export const FOLDERS = ['intake', 'review', 'exceptions', 'processed', 'archive', 'templates'];
 
+/** Folders whose checked PDFs can be moved into the share intake folder. */
+export const INTAKE_MOVE_FOLDERS = ['review', 'exceptions', 'processed', 'archive'];
+
 const SIDECAR_KEYS = [
   'template_id',
   'status',
@@ -268,6 +271,12 @@ export function isAdmin(user) {
   if (!user) return false;
   if (user.is_admin === true) return true;
   return Array.isArray(user.templates) && user.templates.includes('*');
+}
+
+/** Processed action bar. Hidden unless an admin has the FileHold API turned off. */
+export function showForceFileHold(user, folder, fileholdApiOff) {
+  if (folder !== 'processed' || fileholdApiOff !== true || !user) return false;
+  return user.admin === true || isAdmin(user);
 }
 
 /** @param {{ username: string, templates?: string[] } | null | undefined} user */

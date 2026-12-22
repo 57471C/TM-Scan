@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { TEMPLATE_DIR } from '../shareLayout.js';
-import { ShareConfigError, activeShare, loadShareSettings, normalizeBaseDirectory, saveBaseDirectory } from './shareConfig.js';
+import {
+  ShareConfigError,
+  activeShare,
+  fileholdApiEnabled,
+  loadShareSettings,
+  normalizeBaseDirectory,
+  saveBaseDirectory,
+  saveFileHoldApi
+} from './shareConfig.js';
 
 const configured = {
   intake: '/mnt/k_drive/Temp/TM-Scan/intake',
@@ -21,6 +29,33 @@ async function tempConfig(extra = {}) {
   await writeFile(file, `${JSON.stringify({ ...configured, ...extra }, null, 2)}\n`);
   return { dir, file };
 }
+
+test('filehold api defaults on and only an explicit false turns it off', async () => {
+  assert.equal(fileholdApiEnabled(null), true);
+  assert.equal(fileholdApiEnabled({}), true);
+  assert.equal(fileholdApiEnabled({ filehold_api: true }), true);
+  assert.equal(fileholdApiEnabled({ filehold_api: 'off' }), true);
+  assert.equal(fileholdApiEnabled({ filehold_api: false }), false);
+
+  const { dir, file } = await tempConfig({ note: 'keep' });
+  try {
+    const settings = await loadShareSettings(file, {});
+    assert.equal(settings.fileholdApi, true);
+    const disabled = await saveFileHoldApi('false', file);
+    assert.equal(disabled.enabled, false);
+    const parsed = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(parsed.filehold_api, false);
+    assert.equal(parsed.intake, configured.intake);
+    assert.equal(parsed.note, 'keep');
+    const saved = await loadShareSettings(file, {});
+    assert.equal(saved.fileholdApi, false);
+    const enabled = await saveFileHoldApi(true, file);
+    assert.equal(enabled.enabled, true);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).filehold_api, true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('a blank base directory is stored without rewriting the other paths', async () => {
   const { dir, file } = await tempConfig({ note: 'keep' });

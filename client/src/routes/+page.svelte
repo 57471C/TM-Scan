@@ -2,7 +2,7 @@
   import { enhance } from '$app/forms';
   import { afterNavigate, beforeNavigate, goto, invalidateAll } from '$app/navigation';
   import { onMount, tick } from 'svelte';
-  import { HR_API_FIELDS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, nextViewAfterDelete, reviewFormFields, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
+  import { HR_API_FIELDS, INTAKE_MOVE_FOLDERS, SWP_API_FIELDS, fieldLabel, fileholdRetryStatus, nextViewAfterDelete, reviewFormFields, showForceFileHold, templateFlowHref, visibleFolders, workspaceHref } from '$lib/access.js';
   import { applyLookupNames, isPartLookupReview, isStaffLookupReview, isSwpReview, lookupPlan, partLookupPlan } from '$lib/swpApi.js';
   import { reviewFileHoldError } from '$lib/filehold.js';
   import { validateReviewFields } from '$lib/validation.js';
@@ -125,7 +125,8 @@
   let moving = false;
   let retrying = false;
   let detecting = false;
-  let sendingIntake = '';
+  let sendingIntake = false;
+  let forcingFileHold = false;
   let moveError = '';
   let theme = 'dark';
   let layoutReady = false;
@@ -740,38 +741,82 @@
     }
   }
 
-  /** @param {string} filename */
-  async function sendToIntake(filename) {
+  async function sendSelectedToIntake() {
+    const files = visibleNames.filter((name) => checked.includes(name));
     if (!data.user?.admin || sendingIntake) return;
-    if (data.folder !== 'review' && data.folder !== 'processed') return;
-    if (!filename) return;
-    sendingIntake = filename;
+    if (!INTAKE_MOVE_FOLDERS.includes(data.folder) || files.length === 0) return;
+    sendingIntake = true;
     moveError = '';
     try {
       const response = await fetch('/api/send-to-intake', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ folder: data.folder, files: [filename] })
+        body: JSON.stringify({ folder: data.folder, files })
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) {
-        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not send this document to intake';
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not send these documents to intake';
         return;
       }
       const sent = Array.isArray(body.sent) ? body.sent.filter((name) => typeof name === 'string') : [];
-      if (!sent.includes(filename)) {
-        moveError = 'Could not send this document to intake';
+      const stayed = Array.isArray(body.stayed) ? body.stayed.filter((name) => typeof name === 'string') : [];
+      const failed = Array.isArray(body.failed) ? body.failed : [];
+      if (sent.length === 0 && stayed.length === 0) {
+        moveError = 'Could not send these documents to intake';
         return;
       }
-      const params = new URLSearchParams({ folder: data.folder, sentIntake: filename });
+      const params = new URLSearchParams({ folder: data.folder });
+      if (sent.length === 1) params.set('sentIntake', sent[0]);
+      else if (sent.length > 1) params.set('sentIntakeCount', String(sent.length));
+      if (stayed.length === 1 && sent.length === 0) params.set('sentIntakeKeptName', stayed[0]);
+      else if (stayed.length > 0) params.set('sentIntakeKept', String(stayed.length));
+      if (failed.length > 0) params.set('sentIntakeFailed', String(failed.length));
       const open = data.selected?.filename || '';
-      if (open && open !== filename) params.set('doc', open);
-      setChecked(checked.filter((name) => name !== filename));
+      if (open && !sent.includes(open)) params.set('doc', open);
+      setChecked([]);
       await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
     } catch {
-      moveError = 'Could not send this document to intake';
+      moveError = 'Could not send these documents to intake';
     } finally {
-      sendingIntake = '';
+      sendingIntake = false;
+    }
+  }
+
+  async function forceSelectedToFileHold() {
+    const files = visibleNames.filter((name) => checked.includes(name));
+    if (!showForceFileHold(data.user, data.folder, data.fileholdApiOff) || forcingFileHold) return;
+    if (files.length === 0) return;
+    forcingFileHold = true;
+    moveError = '';
+    try {
+      const response = await fetch('/api/force-filehold', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ folder: 'processed', files })
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        moveError = typeof body?.message === 'string' && body.message ? body.message : 'Could not send these documents to FileHold';
+        return;
+      }
+      const sent = Array.isArray(body.sent) ? body.sent.filter((name) => typeof name === 'string') : [];
+      const failed = Array.isArray(body.failed) ? body.failed : [];
+      if (sent.length === 0) {
+        moveError = 'Could not send these documents to FileHold';
+        return;
+      }
+      const params = new URLSearchParams({ folder: 'processed' });
+      if (sent.length === 1) params.set('forcedFileHold', sent[0]);
+      else params.set('forcedFileHoldCount', String(sent.length));
+      if (failed.length > 0) params.set('forcedFileHoldFailed', String(failed.length));
+      const open = data.selected?.filename || '';
+      if (open && !sent.includes(open)) params.set('doc', open);
+      setChecked([]);
+      await goto(`/?${params.toString()}`, { invalidateAll: true, keepFocus: true });
+    } catch {
+      moveError = 'Could not send these documents to FileHold';
+    } finally {
+      forcingFileHold = false;
     }
   }
 
@@ -1632,9 +1677,9 @@
               {retrying ? 'Queuing…' : 'Retry failed'}
             </button>
           {/if}
-          {#if selectedCount > 0}
+          {#if selectedCount > 0 || (data.user?.admin && INTAKE_MOVE_FOLDERS.includes(data.folder))}
             <div class="motion-banner flex items-center gap-2">
-              {#if data.folder === 'review'}
+              {#if selectedCount > 0 && data.folder === 'review'}
                 <button
                   class="motion-btn rounded-md border border-emerald-300 px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:cursor-wait disabled:opacity-60 dark:border-emerald-900 dark:text-emerald-300 dark:hover:bg-emerald-950"
                   type="button"
@@ -1645,7 +1690,7 @@
                   {moving ? 'Moving…' : 'Move to processed'}
                 </button>
               {/if}
-              {#if data.folder === 'processed' && selectedRetryNames.length > 0}
+              {#if selectedCount > 0 && data.folder === 'processed' && selectedRetryNames.length > 0}
                 <button
                   class="motion-btn rounded-md border border-amber-300 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-50 disabled:cursor-wait disabled:opacity-60 dark:border-amber-900 dark:text-amber-200 dark:hover:bg-amber-950"
                   type="button"
@@ -1656,7 +1701,7 @@
                   {retrying ? 'Queuing…' : 'Retry selected'}
                 </button>
               {/if}
-              {#if data.folder === 'exceptions'}
+              {#if selectedCount > 0 && data.folder === 'exceptions'}
                 <button
                   class="motion-btn rounded-md border border-sky-300 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-50 disabled:cursor-wait disabled:opacity-60 dark:border-sky-900 dark:text-sky-300 dark:hover:bg-sky-950"
                   type="button"
@@ -1668,18 +1713,44 @@
                   {detecting ? 'Returning…' : 'Retry detect'}
                 </button>
               {/if}
-              <button
-                class="motion-btn rounded-md border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
-                type="button"
-                data-delete-selected
-                title={data.folder === 'exceptions' ? 'Delete the checked PDFs (Del)' : 'Delete the checked PDFs'}
-                on:click={askDeleteSelected}
-              >
-                Delete selected
-                {#if data.folder === 'exceptions'}
-                  <kbd class="ml-1.5 rounded border border-rose-200 bg-rose-50 px-1 py-px font-mono text-[10px] font-normal text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">Del</kbd>
-                {/if}
-              </button>
+              {#if data.user?.admin && INTAKE_MOVE_FOLDERS.includes(data.folder)}
+                <button
+                  class="motion-btn rounded-md border border-sky-300 px-2.5 py-1 text-xs font-medium text-sky-800 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-sky-900 dark:text-sky-300 dark:hover:bg-sky-950"
+                  type="button"
+                  data-send-intake
+                  title="Moves the checked PDFs into intake and deletes their JSON and CSV files"
+                  disabled={selectedCount === 0 || sendingIntake}
+                  on:click={sendSelectedToIntake}
+                >
+                  {sendingIntake ? 'Sending…' : 'Send to Intake'}
+                </button>
+              {/if}
+              {#if showForceFileHold(data.user, data.folder, data.fileholdApiOff)}
+                <button
+                  class="motion-btn rounded-md border border-violet-300 px-2.5 py-1 text-xs font-medium text-violet-900 hover:bg-violet-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-violet-900 dark:text-violet-200 dark:hover:bg-violet-950"
+                  type="button"
+                  data-force-filehold
+                  title="Uploads the checked PDFs to FileHold and moves them to archive. The FileHold API stays off."
+                  disabled={selectedCount === 0 || forcingFileHold}
+                  on:click={forceSelectedToFileHold}
+                >
+                  {forcingFileHold ? 'Sending…' : 'Force to FileHold'}
+                </button>
+              {/if}
+              {#if selectedCount > 0}
+                <button
+                  class="motion-btn rounded-md border border-rose-300 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950"
+                  type="button"
+                  data-delete-selected
+                  title={data.folder === 'exceptions' ? 'Delete the checked PDFs (Del)' : 'Delete the checked PDFs'}
+                  on:click={askDeleteSelected}
+                >
+                  Delete selected
+                  {#if data.folder === 'exceptions'}
+                    <kbd class="ml-1.5 rounded border border-rose-200 bg-rose-50 px-1 py-px font-mono text-[10px] font-normal text-rose-800 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200">Del</kbd>
+                  {/if}
+                </button>
+              {/if}
             </div>
           {/if}
           {#if sortedDocuments.length > PAGE_SIZE}
@@ -1945,18 +2016,6 @@
                   </td>
                   <td class="px-2 py-1 pr-3 text-right" on:click|stopPropagation>
                     <div class="inline-flex items-center justify-end gap-1">
-                    {#if data.user?.admin && (data.folder === 'review' || data.folder === 'processed')}
-                      <button
-                        class="motion-btn whitespace-nowrap rounded-md border border-sky-300 px-1.5 py-0.5 text-[11px] font-medium leading-4 text-sky-800 hover:bg-sky-50 disabled:cursor-wait disabled:opacity-60 dark:border-sky-900 dark:text-sky-300 dark:hover:bg-sky-950"
-                        type="button"
-                        data-send-intake={doc.filename}
-                        title="Deletes the sidecar and moves this PDF back to its template intake."
-                        disabled={Boolean(sendingIntake)}
-                        on:click={() => sendToIntake(doc.filename)}
-                      >
-                        {sendingIntake === doc.filename ? 'Sending…' : 'Send to Intake'}
-                      </button>
-                    {/if}
                     <button
                       class="row-delete-btn motion-btn inline-flex items-center justify-center rounded-md p-1 text-zinc-500 group-hover:opacity-100 hover:bg-rose-500/10 hover:text-rose-700 focus-visible:opacity-100 dark:text-zinc-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
                       type="button"
@@ -2633,6 +2692,10 @@
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Zoom PDF preview</dt>
         <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Ctrl + Scroll</kbd></dd>
+      </div>
+      <div class="flex items-center justify-between gap-4">
+        <dt class="text-zinc-700 dark:text-zinc-300">Pan PDF preview</dt>
+        <dd><kbd class="rounded border border-zinc-300 bg-zinc-50 px-1.5 py-0.5 font-mono text-xs text-zinc-800 shadow-[0_1px_0_rgb(212_212_216)] dark:border-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-100 dark:shadow-[0_1px_0_rgb(9_9_11/0.6)]">Left-drag</kbd></dd>
       </div>
       <div class="flex items-center justify-between gap-4">
         <dt class="text-zinc-700 dark:text-zinc-300">Cancel field capture</dt>

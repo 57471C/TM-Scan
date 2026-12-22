@@ -6,5 +6,6 @@
   "exceptions": "/mnt/fh/InPut/Exceptions",
   "base_directory": "/mnt/fh",
   "poll_interval_secs": 5,
-  "max_concurrent": 4
+  "max_concurrent": 4,
+  "filehold_api": false
 }

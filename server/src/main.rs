@@ -1404,7 +1404,7 @@ async fn send_processed_with(
             // A refusal returns as soon as FileHold answers. The retry timer
             // stays on this sidecar, and the freed slot takes the next PDF.
             running.push(Box::pin(async move {
-                send_one(&pdf, exceptions, archive, templates, upload, now).await;
+                send_one(&pdf, exceptions, archive, templates, upload, now, false).await;
             }));
         }
         if running.is_empty() {
@@ -1432,6 +1432,13 @@ async fn finish_one_filehold<'a>(
     .await;
 }
 
+enum SendOutcome {
+    Archived,
+    Failed(String),
+    Skipped,
+    Excepted,
+}
+
 async fn send_one(
     pdf: &Path,
     exceptions: &Path,
@@ -1439,13 +1446,14 @@ async fn send_one(
     templates: &[template::Template],
     upload: &impl FileHoldUpload,
     now: std::time::SystemTime,
-) {
+    force: bool,
+) -> SendOutcome {
     let json_path = pdf.with_extension("json");
     let bytes = match tokio::fs::read(&json_path).await {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             move_invalid_sidecar(pdf, exceptions, "sidecar is missing").await;
-            return;
+            return SendOutcome::Excepted;
         }
         Err(err) => {
             move_invalid_sidecar(
@@ -1454,42 +1462,58 @@ async fn send_one(
                 &format!("sidecar could not be read ({err})"),
             )
             .await;
-            return;
+            return SendOutcome::Excepted;
         }
     };
     let mut sidecar: template::ReviewSidecar = match serde_json::from_slice(&bytes) {
         Ok(sidecar) => sidecar,
         Err(err) => {
             move_invalid_sidecar(pdf, exceptions, &format!("sidecar is invalid ({err})")).await;
-            return;
+            return SendOutcome::Excepted;
         }
     };
     let Some(template_id) = sidecar.template_id.clone() else {
-        return;
+        return if force {
+            SendOutcome::Failed("No template".to_string())
+        } else {
+            SendOutcome::Skipped
+        };
     };
     let Some(template) = templates.iter().find(|template| template.id == template_id) else {
-        tracing::error!(
-            "FileHold upload failed for {:?}: template {template_id} was not found",
-            pdf
-        );
-        return;
+        let message = format!("template {template_id} was not found");
+        tracing::error!("FileHold upload failed for {:?}: {message}", pdf);
+        return if force {
+            SendOutcome::Failed(message)
+        } else {
+            SendOutcome::Skipped
+        };
     };
     if !template::filehold_configured(template) {
-        return;
+        return if force {
+            SendOutcome::Failed("FileHold upload is not configured".to_string())
+        } else {
+            SendOutcome::Skipped
+        };
     }
     if sidecar.filehold_sent {
-        match move_sent_pair(pdf, archive).await {
+        return match move_sent_pair(pdf, archive).await {
             Ok(archived_name) => {
                 tracing::info!("Moved already accepted {:?} to archive", pdf);
                 note_archived(pdf, sidecar.template_id.as_deref()).await;
                 note_archived_document(pdf, &archived_name, &sidecar).await;
+                SendOutcome::Archived
             }
-            Err(message) => tracing::error!("{message}"),
-        }
-        return;
+            Err(message) => {
+                tracing::error!("{message}");
+                SendOutcome::Failed(message)
+            }
+        };
     }
-    if sidecar.filehold_failed || filehold_retry_waiting(&sidecar, now) {
-        return;
+    // Automatic posts wait out backoff. A force send was chosen by an admin
+    // for this file, so the pause does not apply. The upload loop still passes
+    // force=false and still skips paused files.
+    if !force && (sidecar.filehold_failed || filehold_retry_waiting(&sidecar, now)) {
+        return SendOutcome::Skipped;
     }
     match upload.upload(pdf, template, &sidecar).await {
         Ok(()) => {
@@ -1505,13 +1529,17 @@ async fn send_one(
                     pdf,
                     err
                 );
-                return;
+                return SendOutcome::Failed(
+                    "FileHold accepted the PDF, but the sidecar could not be marked sent"
+                        .to_string(),
+                );
             }
             match move_sent_pair(pdf, archive).await {
                 Ok(archived_name) => {
                     tracing::info!("FileHold accepted {:?}; moved to archive", pdf);
                     note_archived(pdf, sidecar.template_id.as_deref()).await;
                     note_archived_document(pdf, &archived_name, &sidecar).await;
+                    SendOutcome::Archived
                 }
                 Err(message) => {
                     sidecar.filehold_error = Some(message.clone());
@@ -1521,12 +1549,13 @@ async fn send_one(
                         note_processed_document(pdf, &sidecar).await;
                     }
                     tracing::error!("{message}");
+                    SendOutcome::Failed(message)
                 }
             }
         }
         Err(message) => {
             tracing::error!("FileHold upload failed for {:?}: {message}", pdf);
-            record_filehold_failure(&mut sidecar, message, now);
+            record_filehold_failure(&mut sidecar, message.clone(), now);
             if sidecar.filehold_failed {
                 tracing::warn!(
                     "FileHold automatic retries paused for {:?} after {} failed attempts; waiting for a manual retry",
@@ -1539,6 +1568,7 @@ async fn send_one(
             } else {
                 note_processed_document(pdf, &sidecar).await;
             }
+            SendOutcome::Failed(message)
         }
     }
 }
@@ -1771,8 +1801,255 @@ async fn archived_instant(path: &Path) -> Option<std::time::SystemTime> {
     template::parse_iso8601_utc(sidecar.archived_at.as_deref()?)
 }
 
+const FORCE_FILEHOLD_LIMIT: usize = 200;
+
+struct OutboundPlace {
+    dir: PathBuf,
+    exceptions: PathBuf,
+}
+
+struct ForceFailure {
+    file: String,
+    error: String,
+}
+
+struct ForceReport {
+    sent: Vec<String>,
+    failed: Vec<ForceFailure>,
+}
+
+fn force_pdf_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 240 || name != name.trim() {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains("..") || name.contains('\0') {
+        return false;
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        return false;
+    }
+    is_pdf(Path::new(name))
+}
+
+fn push_place(
+    places: &mut Vec<OutboundPlace>,
+    seen: &mut Vec<PathBuf>,
+    dir: PathBuf,
+    exceptions: PathBuf,
+) {
+    if seen.iter().any(|item| item == &dir) {
+        return;
+    }
+    seen.push(dir.clone());
+    places.push(OutboundPlace { dir, exceptions });
+}
+
+/// Share processed first, then each route outbound, then other department
+/// folders beside those outbounds. `-Archive` and dot folders are left out.
+fn outbound_places(
+    processed: &Path,
+    exceptions: &Path,
+    routes: &[template::IntakeRoute],
+) -> Vec<OutboundPlace> {
+    let mut places = Vec::new();
+    let mut seen = Vec::new();
+    push_place(
+        &mut places,
+        &mut seen,
+        processed.to_path_buf(),
+        exceptions.to_path_buf(),
+    );
+    for route in routes {
+        push_place(
+            &mut places,
+            &mut seen,
+            route.outbound.clone(),
+            route.exceptions.clone(),
+        );
+    }
+    let mut parents = Vec::new();
+    for route in routes {
+        let Some(parent) = route.outbound.parent() else {
+            continue;
+        };
+        if parent.as_os_str().is_empty() || parents.iter().any(|item: &PathBuf| item == parent) {
+            continue;
+        }
+        parents.push(parent.to_path_buf());
+    }
+    for parent in parents {
+        let entries = match std::fs::read_dir(&parent) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        let mut names: Vec<_> = entries.filter_map(|entry| entry.ok()).collect();
+        names.sort_by_key(|entry| entry.file_name());
+        for entry in names {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if text.starts_with('.') || text.starts_with('-') {
+                continue;
+            }
+            if text.contains('/') || text.contains('\\') || text.contains("..") {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            push_place(&mut places, &mut seen, path, exceptions.to_path_buf());
+        }
+    }
+    places
+}
+
+fn find_force_pdf<'a>(name: &str, places: &'a [OutboundPlace]) -> Option<(PathBuf, &'a Path)> {
+    for place in places {
+        let path = place.dir.join(name);
+        if path.is_file() {
+            return Some((path, place.exceptions.as_path()));
+        }
+    }
+    None
+}
+
+fn force_report_json(report: &ForceReport) -> String {
+    let failed = report
+        .failed
+        .iter()
+        .map(|item| {
+            serde_json::json!({
+                "file": item.file,
+                "error": item.error,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "sent": report.sent,
+        "failed": failed,
+    })
+    .to_string()
+}
+
+/// Upload the named processed PDFs and move each accepted pair to archive.
+/// Does not read or write `filehold_api`. The automatic loop is unchanged.
+async fn force_filehold_files(
+    names: &[String],
+    places: &[OutboundPlace],
+    archive: &Path,
+    templates: &[template::Template],
+    upload: &impl FileHoldUpload,
+    now: std::time::SystemTime,
+) -> ForceReport {
+    let mut report = ForceReport {
+        sent: Vec::new(),
+        failed: Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    for raw in names {
+        let name = raw.as_str();
+        if name.is_empty() {
+            continue;
+        }
+        if !force_pdf_name(name) {
+            report.failed.push(ForceFailure {
+                file: name.to_string(),
+                error: "Document not found".to_string(),
+            });
+            continue;
+        }
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        if report.sent.len() + report.failed.len() >= FORCE_FILEHOLD_LIMIT {
+            report.failed.push(ForceFailure {
+                file: name.to_string(),
+                error: "Too many documents selected".to_string(),
+            });
+            continue;
+        }
+        let Some((path, exceptions)) = find_force_pdf(name, places) else {
+            report.failed.push(ForceFailure {
+                file: name.to_string(),
+                error: "Document not found".to_string(),
+            });
+            continue;
+        };
+        match send_one(
+            path.as_path(),
+            exceptions,
+            archive,
+            templates,
+            upload,
+            now,
+            true,
+        )
+        .await
+        {
+            SendOutcome::Archived => report.sent.push(name.to_string()),
+            SendOutcome::Failed(error) => report.failed.push(ForceFailure {
+                file: name.to_string(),
+                error,
+            }),
+            SendOutcome::Skipped => report.failed.push(ForceFailure {
+                file: name.to_string(),
+                error: "FileHold upload was skipped".to_string(),
+            }),
+            SendOutcome::Excepted => report.failed.push(ForceFailure {
+                file: name.to_string(),
+                error: "Sidecar could not be read".to_string(),
+            }),
+        }
+    }
+    report
+}
+
+/// One-shot upload for named processed PDFs. Runs without the scanner lock
+/// and leaves `filehold_api` as it is, so the automatic loop stays off.
+async fn force_filehold_command(names: &[String]) -> Result<ForceReport> {
+    if names.is_empty() {
+        anyhow::bail!("Choose a document");
+    }
+    let cfg = config::Config::load()?;
+    let template_dir = PathBuf::from(template::TEMPLATE_DIR);
+    let templates = template::load_templates(&template_dir)?;
+    let routes = template::intake_routes(
+        &templates,
+        &cfg.intake,
+        &cfg.review,
+        &cfg.exceptions,
+        &cfg.processed,
+    );
+    let places = outbound_places(&cfg.processed, &cfg.exceptions, &routes);
+    Ok(force_filehold_files(
+        names,
+        &places,
+        &cfg.archive,
+        &templates,
+        &LiveUpload,
+        std::time::SystemTime::now(),
+    )
+    .await)
+}
+
+/// One contiguous copy of the command name. Release compares split the
+/// literal into registers, and the review app looks for these bytes before
+/// it will start the binary.
+#[used]
+static FORCE_FILEHOLD_MARKER: [u8; 14] = *b"force-filehold";
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("force-filehold") {
+        tracing_subscriber::fmt::init();
+        let report = force_filehold_command(&args[1..]).await?;
+        println!("{}", force_report_json(&report));
+        return Ok(());
+    }
+
     tracing_subscriber::fmt::init();
 
     // Before the first intake scan and before the poll loop. A second process
@@ -1928,8 +2205,20 @@ async fn filehold_upload_loop(
     templates: Vec<template::Template>,
     poll_interval_secs: u64,
 ) {
+    let mut announced: Option<bool> = None;
     while !stop_requested() {
-        send_outbounds(&routes, &archive, &templates).await;
+        let enabled = config::filehold_api_enabled();
+        if announced != Some(enabled) {
+            if enabled {
+                tracing::info!("FileHold API is enabled");
+            } else {
+                tracing::info!("FileHold API is disabled; processed documents stay in place");
+            }
+            announced = Some(enabled);
+        }
+        if enabled {
+            send_outbounds(&routes, &archive, &templates).await;
+        }
         if stop_requested() {
             break;
         }
@@ -3458,6 +3747,129 @@ mod tests {
         .await;
         assert_eq!(*upload.calls.lock().unwrap(), 1);
         assert!(processed.join("TAKEN-4.PDF").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn force_filehold_uploads_the_selected_pdf_and_moves_the_pair_to_archive() {
+        let root = scratch("force");
+        let processed = root.join("processed");
+        let other = root.join("department");
+        let archive = root.join("archive");
+        let exceptions = root.join("exceptions");
+        std::fs::create_dir_all(&other).unwrap();
+        let config = root.join("config.json");
+        std::fs::write(&config, b"{\"filehold_api\":false,\"note\":\"keep\"}\n").unwrap();
+        let mut paused = invoice_sidecar(false);
+        paused.filehold_attempts = 5;
+        paused.filehold_failed = true;
+        paused.filehold_error = Some("FileHold upload failed (HTTP 500)".into());
+        write_pair(&processed, "keep-me.PDF", &invoice_sidecar(false));
+        write_pair(&processed, "paused.PDF", &paused);
+        std::fs::write(processed.join("paused.csv"), b"paused-row\n").unwrap();
+        write_pair(&other, "dept.PDF", &invoice_sidecar(false));
+        let upload = NamedUpload {
+            fail: "keep-me.PDF".into(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        let places = vec![
+            super::OutboundPlace {
+                dir: processed.clone(),
+                exceptions: exceptions.clone(),
+            },
+            super::OutboundPlace {
+                dir: other.clone(),
+                exceptions: exceptions.clone(),
+            },
+        ];
+        let now = clock(1_700_000_000);
+        let report = super::force_filehold_files(
+            &[
+                "paused.PDF".into(),
+                "dept.PDF".into(),
+                "keep-me.PDF".into(),
+                "../secret.PDF".into(),
+                "paused.PDF".into(),
+                "missing.PDF".into(),
+            ],
+            &places,
+            &archive,
+            &templates,
+            &upload,
+            now,
+        )
+        .await;
+        assert_eq!(
+            report.sent,
+            ["paused.PDF".to_string(), "dept.PDF".to_string()]
+        );
+        assert_eq!(report.failed.len(), 3);
+        assert_eq!(report.failed[0].file, "keep-me.PDF");
+        assert_eq!(report.failed[1].file, "../secret.PDF");
+        assert_eq!(report.failed[1].error, "Document not found");
+        assert_eq!(report.failed[2].file, "missing.PDF");
+        assert_eq!(
+            upload.calls.lock().unwrap().as_slice(),
+            ["paused.PDF", "dept.PDF", "keep-me.PDF"]
+        );
+        assert!(archive.join("paused.PDF").is_file());
+        assert!(archive.join("paused.json").is_file());
+        assert_eq!(
+            std::fs::read(archive.join("paused.csv")).unwrap(),
+            b"paused-row\n"
+        );
+        assert!(!processed.join("paused.PDF").exists());
+        assert!(!processed.join("paused.json").exists());
+        assert!(!processed.join("paused.csv").exists());
+        let saved = read_sidecar(&archive.join("paused.json"));
+        assert!(saved.filehold_sent);
+        assert!(!saved.filehold_failed);
+        assert!(archive.join("dept.PDF").is_file());
+        assert!(archive.join("dept.json").is_file());
+        assert!(processed.join("keep-me.PDF").is_file());
+        assert!(processed.join("keep-me.json").is_file());
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            b"{\"filehold_api\":false,\"note\":\"keep\"}\n"
+        );
+        assert!(!super::force_pdf_name("nested/file.PDF"));
+        assert!(super::force_pdf_name("dept.PDF"));
+        let json = super::force_report_json(&report);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["sent"][0], "paused.PDF");
+        assert_eq!(parsed["failed"][1]["error"], "Document not found");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn force_filehold_marker_is_the_command_name() {
+        assert_eq!(super::FORCE_FILEHOLD_MARKER, *b"force-filehold");
+    }
+
+    #[test]
+    fn outbound_places_skip_archive_buckets() {
+        let root = scratch("places");
+        let processed = root.join("processed");
+        let parent = root.join("OutPut");
+        let hr = parent.join("HR");
+        let archive = parent.join("-Archive");
+        let hidden = parent.join(".hidden");
+        std::fs::create_dir_all(&hr).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        let routes = vec![super::template::IntakeRoute {
+            intake: root.join("intake"),
+            review: root.join("review"),
+            exceptions: root.join("exceptions"),
+            outbound: hr.clone(),
+            template_indexes: vec![],
+        }];
+        let places = super::outbound_places(&processed, &root.join("exceptions"), &routes);
+        let dirs: Vec<_> = places.iter().map(|place| place.dir.clone()).collect();
+        assert!(dirs.contains(&processed));
+        assert!(dirs.contains(&hr));
+        assert!(!dirs.iter().any(|dir| dir == &archive || dir == &hidden));
         let _ = std::fs::remove_dir_all(&root);
     }
 

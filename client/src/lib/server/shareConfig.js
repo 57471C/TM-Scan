@@ -173,10 +173,11 @@ export async function loadShareSettings(file = configFilePath(), env = process.e
   try {
     const parsed = JSON.parse(await readFile(file, 'utf8'));
     const share = await resolveParsed(parsed, env);
-    return { ...share, error: '' };
+    return { ...share, fileholdApi: fileholdApiEnabled(parsed), error: '' };
   } catch {
     return {
       ...legacyShare(env),
+      fileholdApi: true,
       error: 'config.json could not be read.'
     };
   }
@@ -206,5 +207,37 @@ export function saveBaseDirectory(value, file = configFilePath()) {
     await chmod(tmp, mode);
     await rename(tmp, file);
     return { baseDirectory };
+  });
+}
+
+/** Missing or non-false keeps FileHold posts on. */
+export function fileholdApiEnabled(parsed) {
+  return !parsed || typeof parsed !== 'object' || parsed.filehold_api !== false;
+}
+
+/**
+ * Write only `filehold_api` back into config.json. Other keys stay as they are.
+ * @param {unknown} value
+ * @param {string} [file]
+ */
+export function saveFileHoldApi(value, file = configFilePath()) {
+  const enabled = value === true || value === 'true' || value === '1' || value === 'on';
+  return withLock(file, async () => {
+    let parsed;
+    try {
+      parsed = JSON.parse(await readFile(file, 'utf8'));
+    } catch {
+      throw new ShareConfigError('config.json could not be read', 500);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ShareConfigError('config.json could not be read', 500);
+    }
+    const mode = (await stat(file)).mode & 0o777;
+    parsed.filehold_api = enabled;
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await writeFile(tmp, `${JSON.stringify(parsed, null, 2)}\n`, { mode });
+    await chmod(tmp, mode);
+    await rename(tmp, file);
+    return { enabled };
   });
 }
