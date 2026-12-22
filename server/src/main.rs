@@ -80,7 +80,9 @@ const OCR_PREVIEW_CHARS: usize = 2000;
 /// New PDFs taken from one intake folder on each pass.
 const PDFS_PER_PASS: usize = 10;
 /// Outbound FileHold posts at once. They run off the intake poll, so a timeout
-/// does not hold the next batch. Two is the cap; one slow call leaves the other slot free.
+/// does not hold the next batch. Two is the cap. A finished call, including a
+/// refusal, frees its slot for the next PDF. That document's own retry wait
+/// does not hold the slot.
 const FILEHOLD_CONCURRENCY: usize = 2;
 /// One immediate attempt plus four backed-off retries. The next failure pauses automatic retries.
 const MAX_FILEHOLD_ATTEMPTS: u32 = 5;
@@ -1299,7 +1301,8 @@ async fn write_template_csv(
 }
 
 /// Post processed PDFs that have not been sent. A success moves the PDF and
-/// sidecar to archive. A failure stays in processed until its backoff elapses.
+/// sidecar to archive. A failure stays in processed until its own backoff
+/// elapses, and the next PDF starts without waiting for that attempt.
 /// After five failures, automatic retries pause until a manual retry.
 async fn send_processed(
     processed: &Path,
@@ -1368,7 +1371,7 @@ async fn send_processed_with(
     exceptions: &Path,
     archive: &Path,
     templates: &[template::Template],
-    upload: &impl FileHoldUpload,
+    upload: &(impl FileHoldUpload + Sync),
     now: std::time::SystemTime,
 ) {
     // Same lock as intake publish, so this list is only complete PDF pairs.
@@ -1380,31 +1383,53 @@ async fn send_processed_with(
     };
     pdfs.sort();
     let mut pdfs = pdfs.into_iter();
+    let mut running: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>> =
+        Vec::new();
+    let mut logged_stop = false;
     loop {
-        if stop_requested() {
-            tracing::info!(
-                "Stop requested; leaving the rest of {}",
-                processed.display()
-            );
+        while running.len() < FILEHOLD_CONCURRENCY {
+            if stop_requested() {
+                if !logged_stop {
+                    tracing::info!(
+                        "Stop requested; leaving the rest of {}",
+                        processed.display()
+                    );
+                    logged_stop = true;
+                }
+                break;
+            }
+            let Some(pdf) = pdfs.next() else {
+                break;
+            };
+            // A refusal returns as soon as FileHold answers. The retry timer
+            // stays on this sidecar, and the freed slot takes the next PDF.
+            running.push(Box::pin(async move {
+                send_one(&pdf, exceptions, archive, templates, upload, now).await;
+            }));
+        }
+        if running.is_empty() {
             break;
         }
-        let Some(first) = pdfs.next() else {
-            break;
-        };
-        let second = if FILEHOLD_CONCURRENCY >= 2 {
-            pdfs.next()
-        } else {
-            None
-        };
-        if let Some(second) = second {
-            tokio::join!(
-                send_one(&first, exceptions, archive, templates, upload, now),
-                send_one(&second, exceptions, archive, templates, upload, now),
-            );
-        } else {
-            send_one(&first, exceptions, archive, templates, upload, now).await;
-        }
+        finish_one_filehold(&mut running).await;
     }
+}
+
+/// Wait until one in-flight upload finishes, then drop it so its slot can be reused.
+async fn finish_one_filehold<'a>(
+    jobs: &mut Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>>,
+) {
+    std::future::poll_fn(|cx| {
+        let mut index = 0;
+        while index < jobs.len() {
+            if std::future::Future::poll(jobs[index].as_mut(), cx).is_ready() {
+                drop(jobs.swap_remove(index));
+                return std::task::Poll::Ready(());
+            }
+            index += 1;
+        }
+        std::task::Poll::Pending
+    })
+    .await;
 }
 
 async fn send_one(
@@ -1894,8 +1919,9 @@ async fn main() -> Result<()> {
 }
 
 /// Posts outbound PDFs until stop. The intake poll does not await this function.
-/// Each pass posts the files already in outbound, two at a time, then waits
-/// out the intake poll before looking again.
+/// Each pass keeps two uploads in flight. A refusal frees its slot for the next
+/// PDF and leaves that document on its own retry timer. The pass then waits out
+/// the intake poll before looking again.
 async fn filehold_upload_loop(
     routes: Vec<template::IntakeRoute>,
     archive: PathBuf,
@@ -2702,6 +2728,145 @@ mod tests {
             assert!(archive.join(name).exists(), "{name} was not archived");
             assert!(!processed.join(name).exists(), "{name} stayed in processed");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct GatedFailUpload {
+        hold: String,
+        release: std::sync::Arc<AtomicBool>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl super::FileHoldUpload for GatedFailUpload {
+        fn upload<'a>(
+            &'a self,
+            pdf: &'a std::path::Path,
+            _template: &'a super::template::Template,
+            _sidecar: &'a super::template::ReviewSidecar,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            let name = pdf
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            self.calls.lock().expect("calls").push(name.clone());
+            let hold = self.hold.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                if name == hold {
+                    while !release.load(std::sync::atomic::Ordering::SeqCst) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Err(
+                        "Metadata field 'Work Area' does not have the choice 'Sales (SAL)'"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn filehold_refusal_does_not_block_the_queue() {
+        let root = scratch("filehold-refuse");
+        let processed = root.join("processed");
+        let archive = root.join("archive");
+        for name in ["a-fail.PDF", "b-ready.PDF", "c-ready.PDF"] {
+            write_pair(&processed, name, &invoice_sidecar(false));
+        }
+        let release = std::sync::Arc::new(AtomicBool::new(false));
+        let upload = GatedFailUpload {
+            hold: "a-fail.PDF".into(),
+            release: release.clone(),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let templates = [load_template("Accounts_AccountsAP.json")];
+        let exceptions = root.join("exceptions");
+        let now = clock(1_700_000_000);
+        let send = super::send_processed_with(
+            &processed,
+            &exceptions,
+            &archive,
+            &templates,
+            &upload,
+            now,
+        );
+        tokio::pin!(send);
+        let mut saw_later = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            tokio::select! {
+                _ = &mut send => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "later documents waited for the failing upload"
+                    );
+                    let calls = upload.calls.lock().expect("calls").clone();
+                    if !saw_later
+                        && calls.iter().any(|name| name == "b-ready.PDF")
+                        && calls.iter().any(|name| name == "c-ready.PDF")
+                    {
+                        assert!(
+                            !release.load(std::sync::atomic::Ordering::SeqCst),
+                            "the failing upload finished before later documents started"
+                        );
+                        saw_later = true;
+                        release.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        assert!(saw_later, "later documents did not start while the refusal was in flight");
+        assert!(archive.join("b-ready.PDF").exists());
+        assert!(archive.join("c-ready.PDF").exists());
+        assert!(processed.join("a-fail.PDF").exists());
+        assert!(!archive.join("a-fail.PDF").exists());
+        let saved = read_sidecar(&processed.join("a-fail.json"));
+        assert_eq!(saved.filehold_attempts, 1);
+        assert!(!saved.filehold_failed);
+        assert_eq!(
+            saved.filehold_error.as_deref(),
+            Some("Metadata field 'Work Area' does not have the choice 'Sales (SAL)'")
+        );
+        let next =
+            super::template::parse_iso8601_utc(saved.filehold_next_retry_at.as_deref().unwrap())
+                .unwrap();
+        assert_eq!(next, now + std::time::Duration::from_secs(10));
+
+        let calls_after = upload.calls.lock().expect("calls").len();
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now,
+        )
+        .await;
+        assert_eq!(upload.calls.lock().expect("calls").len(), calls_after);
+        assert_eq!(
+            read_sidecar(&processed.join("a-fail.json")).filehold_attempts,
+            1
+        );
+
+        super::send_processed_with(
+            &processed,
+            &root.join("exceptions"),
+            &archive,
+            &templates,
+            &upload,
+            now + std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(
+            read_sidecar(&processed.join("a-fail.json")).filehold_attempts,
+            2
+        );
+        assert!(processed.join("a-fail.PDF").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
